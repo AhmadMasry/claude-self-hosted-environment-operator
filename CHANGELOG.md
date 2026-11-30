@@ -5,7 +5,11 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
-Nothing yet.
+### Changed
+
+- Dependencies: the release workflow's `action-gh-release` 3.0.5; indirect `google.golang.org/genproto`
+  modules refreshed. `golang.org/x/exp` stays where it is: its newest revision would move
+  `golang.org/x/tools` from a tagged release to an untagged commit.
 
 ## [0.4.1] - 2026-11-27
 
