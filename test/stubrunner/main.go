@@ -31,6 +31,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -87,6 +88,7 @@ var hookEnv = []string{
 	"CLAUDE_RUNNER_POOL_ID=ccpool_e2e",
 	"CLAUDE_RUNNER_CLIENT_PLATFORM=web_claude_ai",
 	"CLAUDE_RUNNER_ACCOUNT_ID=user_e2e",
+	"CLAUDE_RUNNER_SPAWN_REASON=session_created",
 }
 
 // checkOrchestratorMounts checks the environment secret and that
@@ -111,8 +113,37 @@ func checkOrchestratorMounts(args []string) (string, error) {
 	return hook, nil
 }
 
-// runHooks writes the work order and runs the hook twice in sequence, piping
-// its output to stdout. The work order itself is never printed.
+// hookRetries is how often a hook run that exits 1 is run again, and
+// hookRetryDelay the wait before each: the real orchestrator re-offers a
+// session whose hook reports a retryable failure.
+const (
+	hookRetries    = 5
+	hookRetryDelay = 3 * time.Second
+)
+
+// runHook runs the hook once, piping its output to stdout, and returns its
+// exit code, or -1 when it could not be run.
+func runHook(ctx context.Context, hook string, n int) int {
+	//nolint:gosec // hook path comes from the orchestrator's own --hooks-dir argument
+	cmd := exec.CommandContext(ctx, hook)
+	cmd.Env = append(os.Environ(), hookEnv...)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stdout
+	err := cmd.Run()
+	if err == nil {
+		return 0
+	}
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+		return exitErr.ExitCode()
+	}
+	fmt.Println("stub-orchestrator: hook run", n, "error:", err)
+	return -1
+}
+
+// runHooks writes the work order and runs the hook twice in sequence, the
+// second run being the redelivery of the same order. A run that ends with the
+// retryable exit code 1, as a hook does when the API server cannot be reached
+// yet, is repeated a few times. The work order itself is never printed.
 func runHooks(ctx context.Context, hook string) {
 	select {
 	case <-ctx.Done():
@@ -124,19 +155,15 @@ func runHooks(ctx context.Context, hook string) {
 		return
 	}
 	for n := 1; n <= 2; n++ {
-		//nolint:gosec // hook path comes from the orchestrator's own --hooks-dir argument
-		cmd := exec.CommandContext(ctx, hook)
-		cmd.Env = append(os.Environ(), hookEnv...)
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stdout
-		code := 0
-		if err := cmd.Run(); err != nil {
-			if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
-				code = exitErr.ExitCode()
-			} else {
-				fmt.Println("stub-orchestrator: hook run", n, "error:", err)
-				code = -1
+		code := runHook(ctx, hook, n)
+		for retry := 1; code == 1 && retry <= hookRetries; retry++ {
+			fmt.Printf("stub-orchestrator: hook run %d attempt %d exit 1, retrying\n", n, retry)
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(hookRetryDelay):
 			}
+			code = runHook(ctx, hook, n)
 		}
 		fmt.Printf("stub-orchestrator: hook run %d exit %d\n", n, code)
 	}
@@ -181,6 +208,31 @@ func stopServer(srv *http.Server) {
 	_ = srv.Shutdown(shutdownCtx)
 }
 
+// runSessionStart stands in for the start of a session: like the real runner
+// it runs the checkout hook, when the hooks directory has one, and then the
+// wrapper, and prints how each exited and what it wrote. A real runner stops
+// at the first failure; the stub runs both so a test can see each.
+func runSessionStart(args []string) {
+	steps := []struct{ name, path string }{{"wrapper", argValue(args, "--exec-path", "")}}
+	if dir := argValue(args, "--hooks-dir", ""); dir != "" {
+		steps = append([]struct{ name, path string }{{"checkout", filepath.Join(dir, "checkout")}}, steps...)
+	}
+	for _, step := range steps {
+		if _, err := os.Stat(step.path); step.path == "" || err != nil {
+			continue
+		}
+		//nolint:gosec // the paths come from the runner's own --hooks-dir and --exec-path arguments
+		out, err := exec.Command(step.path).CombinedOutput()
+		code := 0
+		if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+			code = exitErr.ExitCode()
+		} else if err != nil {
+			code = -1
+		}
+		fmt.Printf("stub-runner: %s exited %d: %s\n", step.name, code, strings.TrimSpace(string(out)))
+	}
+}
+
 // runRunner stands in for the runner and returns the process exit code.
 func runRunner(args []string) int {
 	if err := checkMounts(args); err != nil {
@@ -195,6 +247,12 @@ func runRunner(args []string) int {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 	fmt.Println("[self-hosted-runner] stub listening on", port, "args:", args)
+	if os.Getenv("STUB_RUN_SESSION_START") != "" {
+		runSessionStart(args)
+		fmt.Println("stub-runner: session start done, exiting 0")
+		stopServer(srv)
+		return 0
+	}
 	if n, err := strconv.Atoi(os.Getenv("STUB_EXIT_AFTER_SECONDS")); err == nil && n > 0 {
 		select {
 		case <-ctx.Done():

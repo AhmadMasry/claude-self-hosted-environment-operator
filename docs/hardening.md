@@ -33,7 +33,9 @@ does not change that.
   If it were compromised it could mint work orders and mount Secrets into runner pods; the admission
   policy below confines what it can write.
 - **Runner pods.** They run model-directed code for anyone who can dispatch to the environment, or, with
-  `spec.authorization`, for the accounts on the environment's [access list](authorization.md). They get
+  `spec.authorization`, for the accounts on the environment's [access list](authorization.md). With
+  `authorization.refusal: InSession`, an account that is not on the list gets a refusal pod, which runs
+  Anthropic's runner and the operator's own binary and no session code. They get
   no ServiceAccount token by default, cannot escalate privileges, and in on-demand mode hold only a
   single-use work order.
 - **The operator.** The manager holds cluster-wide read on Secrets and ConfigMaps (unless scoped with

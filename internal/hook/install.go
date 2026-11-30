@@ -27,6 +27,11 @@ import (
 // an init container can populate the orchestrator's hooks directory from a
 // distroless image that has no shell or cp.
 func Install(dir string) error {
+	return installSelf(dir, "spawn-runner")
+}
+
+// installSelf copies the running binary into dir as name, mode 0555.
+func installSelf(dir, name string) error {
 	self, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("locate own executable: %w", err)
@@ -36,7 +41,7 @@ func Install(dir string) error {
 		return err
 	}
 	defer func() { _ = src.Close() }()
-	tmp, err := os.CreateTemp(dir, ".spawn-runner-*")
+	tmp, err := os.CreateTemp(dir, "."+name+"-*")
 	if err != nil {
 		return fmt.Errorf("create temp file in %s: %w", dir, err)
 	}
@@ -44,7 +49,7 @@ func Install(dir string) error {
 		_ = os.Remove(tmp.Name())
 		return err
 	}
-	if err := os.Rename(tmp.Name(), filepath.Join(dir, "spawn-runner")); err != nil {
+	if err := os.Rename(tmp.Name(), filepath.Join(dir, name)); err != nil {
 		_ = os.Remove(tmp.Name())
 		return err
 	}

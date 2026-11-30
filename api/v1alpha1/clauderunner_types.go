@@ -73,6 +73,13 @@ type ClaudeRunnerSpec struct {
 	// AccountID is the tagged account ID of the session creator. Never an email.
 	// +optional
 	AccountID string `json:"accountID,omitempty"`
+	// Refused is set by the hook when the environment's access list refuses
+	// the session's creator and the environment delivers refusals in the
+	// session (authorization.refusal: InSession). The runner's pod never
+	// starts Claude: it reports the refusal to the session and exits, and the
+	// runner ends as Failed with reason Unauthorized.
+	// +optional
+	Refused bool `json:"refused,omitempty"`
 	// WorkOrderSecretRef names the Secret that holds the single-use work-order JWT.
 	WorkOrderSecretRef LocalObjectRef `json:"workOrderSecretRef"`
 }

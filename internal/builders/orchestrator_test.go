@@ -105,6 +105,14 @@ func TestOrchestratorRBAC(t *testing.T) {
 	env.Spec.Authorization = &selfhostedv1alpha1.AuthorizationSpec{AllowedAccountsFrom: selfhostedv1alpha1.AccountListSource{
 		ConfigMapKeyRef: selfhostedv1alpha1.ConfigMapKeyRef{Name: "platform-access", Key: "accounts"}}}
 	role = OrchestratorRole(env)
+	env.Spec.OnDemand.MaxConcurrentRunners = 0
+	if slices.Contains(OrchestratorRole(env).Rules[1].Verbs, "list") {
+		t.Fatal("an access list refused at spawn needs no list on clauderunners")
+	}
+	env.Spec.Authorization.Refusal = selfhostedv1alpha1.RefusalInSession
+	if !slices.Contains(OrchestratorRole(env).Rules[1].Verbs, "list") {
+		t.Fatal("refusal in the session must grant list on clauderunners: the hook counts refusal runners")
+	}
 	wantList := rbacv1.PolicyRule{APIGroups: []string{""}, Resources: []string{"configmaps"}, Verbs: []string{verbGet}, ResourceNames: []string{"platform-access"}}
 	if len(role.Rules) != 4 || !equalRule(role.Rules[3], wantList) {
 		t.Fatalf("an access list must add get on that one ConfigMap and nothing else: %+v", role.Rules)

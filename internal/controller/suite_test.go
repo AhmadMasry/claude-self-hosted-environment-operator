@@ -229,7 +229,7 @@ var _ = BeforeSuite(func() {
 	Expect(envReconciler.SetupWithManager(k8sManager)).To(Succeed())
 	runnerReader = &accessListReader{Reader: k8sManager.GetAPIReader()}
 	runnerReconciler = &ClaudeRunnerReconciler{
-		Client: runnerClient, Reader: runnerReader, Scheme: k8sManager.GetScheme(), Clock: clock.Now,
+		Client: runnerClient, Reader: runnerReader, Scheme: k8sManager.GetScheme(), Clock: clock.Now, HookImage: testHookImage,
 		//nolint:staticcheck // the events.k8s.io replacement changes the API; migrate separately
 		Recorder: k8sManager.GetEventRecorderFor("claude-selfhosted-operator-test"),
 	}

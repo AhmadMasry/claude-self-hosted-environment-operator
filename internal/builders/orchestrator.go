@@ -77,13 +77,16 @@ func OrchestratorServiceAccount(env *selfhostedv1alpha1.ClaudeEnvironment) *core
 }
 
 // OrchestratorRole grants exactly what the hook does: read the environment,
-// create ClaudeRunners (and list them only when a concurrency cap applies),
-// create the work-order Secret then hand it to the ClaudeRunner, and read the
-// one ConfigMap that holds the access list when the environment has one.
+// create ClaudeRunners (and list them only when it has to count them: for a
+// concurrency cap, or for the bound on refusal runners), create the
+// work-order Secret then hand it to the ClaudeRunner, and read the one
+// ConfigMap that holds the access list when the environment has one.
 func OrchestratorRole(env *selfhostedv1alpha1.ClaudeEnvironment) *rbacv1.Role {
 	const get = "get"
 	runnerVerbs := []string{"create", get}
-	if env.Spec.OnDemand != nil && env.Spec.OnDemand.MaxConcurrentRunners > 0 {
+	capped := env.Spec.OnDemand != nil && env.Spec.OnDemand.MaxConcurrentRunners > 0
+	refusesInSession := env.Spec.Authorization != nil && env.Spec.Authorization.Refusal == selfhostedv1alpha1.RefusalInSession
+	if capped || refusesInSession {
 		runnerVerbs = append(runnerVerbs, "list")
 	}
 	rules := []rbacv1.PolicyRule{

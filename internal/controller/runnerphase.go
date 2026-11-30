@@ -60,6 +60,8 @@ func derivePhase(pod *corev1.Pod, now time.Time) phaseResult {
 		if cs != nil && cs.State.Terminated != nil {
 			t := cs.State.Terminated
 			res.Message = truncate(redact.String(fmt.Sprintf("exit code %d (%s): %s", t.ExitCode, t.Reason, fatalLine(t.Message))))
+		} else if ic := failedInitContainer(pod); ic != "" {
+			res.Message = "pod failed: " + ic
 		} else {
 			res.Message = "pod failed: " + pod.Status.Reason
 		}
@@ -80,6 +82,18 @@ func derivePhase(pod *corev1.Pod, now time.Time) phaseResult {
 		}
 	}
 	return res
+}
+
+// failedInitContainer names the init container that failed, with how, or ""
+// when none did: a pod whose init container fails never starts its runner.
+func failedInitContainer(pod *corev1.Pod) string {
+	for i := range pod.Status.InitContainerStatuses {
+		ics := &pod.Status.InitContainerStatuses[i]
+		if t := ics.State.Terminated; t != nil && t.ExitCode != 0 {
+			return fmt.Sprintf("init container %s exited with code %d (%s)", ics.Name, t.ExitCode, t.Reason)
+		}
+	}
+	return ""
 }
 
 func terminatedAt(cs *corev1.ContainerStatus, now time.Time) *metav1.Time {

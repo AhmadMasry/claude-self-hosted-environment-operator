@@ -8,7 +8,8 @@ secret, and each incoming session spawns one runner pod with a single-use work o
 
 For an environment named `<env>` it creates a ServiceAccount, Role, RoleBinding and Deployment, all named
 `<env>-orchestrator`. The Role grants `get` on its own `claudeenvironments` object, `create, get` on `clauderunners`
-(plus `list` only when `maxConcurrentRunners` is above 0), `create, patch, delete` on `secrets`, and, when
+(plus `list` only when the hook has to count runners: with `maxConcurrentRunners` above 0, or with
+`authorization.refusal: InSession`), `create, patch, delete` on `secrets`, and, when
 `spec.authorization` is set, `get` on the one ConfigMap that holds the [access list](authorization.md).
 Because the manager can only grant what it holds, the manager itself needs `create, patch, delete` on Secrets.
 
@@ -85,7 +86,9 @@ Restricting who may use an environment is a feature of on-demand mode only, beca
 session begin with a spawn request that names its creator. `spec.authorization` names a ConfigMap of allowed
 Anthropic account IDs; the hook refuses any other creator before anything is created, and the ClaudeRunner
 controller stops a running session whose account is removed from the list. It requires
-`orchestrator.minIdle: 0`: a standby runner is started before any session exists. See
+`orchestrator.minIdle: 0`: a standby runner is started before any session exists. With
+`authorization.refusal: InSession` a refused creator gets a short-lived refusal pod instead, which fails the
+session with the reason so that the person's client stops and shows it. See
 [access lists](authorization.md).
 
 ## Hook contract
@@ -93,9 +96,15 @@ controller stops a running session whose account is removed from the list. It re
 The orchestrator runs the hook once per work order. In order:
 
 1. If the environment has an [access list](authorization.md) and it does not allow the session creator's
-   account ID, exit 2 with outcome `denied`. Nothing is created. In Audit mode the hook continues.
+   account ID, exit 2 with outcome `denied`. Nothing is created. In Audit mode the hook continues. With
+   `authorization.refusal: InSession` the hook also continues, and the ClaudeRunner it creates in step 4 is
+   marked `spec.refused: true`, when the spawn reason is `session_created`, `requeued`, `resumed` or
+   `runner_lost` and fewer than five refusal runners of the environment are unfinished (a soft bound, like
+   the cap in step 3). Any other reason is refused here: above all `runner_reported_failure`, Anthropic's
+   retry after the refusal pod has reported, and `runner_lost` for a session that already had a refusal
+   runner.
 2. If the ClaudeRunner for the order (`<prefix>-<orderID>`, see above) exists, exit 0 with outcome `redelivered`.
-3. If `maxConcurrentRunners` is reached, exit 1 with outcome `at_capacity`. The cap is soft: concurrent hook runs can briefly overshoot it.
+3. If `maxConcurrentRunners` is reached, exit 1 with outcome `at_capacity`. The cap is soft: concurrent hook runs can briefly overshoot it. Refusal runners neither count towards the cap nor wait for it.
 4. Create Secret `<orderID>-work-order` (key `jwt`), then the ClaudeRunner, and make the ClaudeRunner owner of the Secret.
 5. If the runner create fails with a non-retryable error, delete the Secret.
 
@@ -108,8 +117,10 @@ deadline is `onDemand.orchestrator.hookTimeoutSeconds` (minimum 15, default 60) 
 5 seconds, so it finishes before the orchestrator kills it; the operator passes the timeout as
 `CLAUDE_OPERATOR_HOOK_TIMEOUT_SECONDS`, and the hook assumes 60 when the variable is absent. The hook writes
 one JSON line to stdout with `ts`, `orderID`, `sessionID`, `accountID`, `attempt`, `outcome`,
-`authorization` (`allowed`, `denied` or `audit_denied`, only with an access list), `exitCode`, `runner`,
-`warning`, `error`; token values are redacted. It reads `CLAUDE_OPERATOR_ENVIRONMENT`,
+`authorization` (`allowed`, `denied` or `audit_denied`, only with an access list), `refusal` (`hook` or
+`session`, for a refused creator), `spawnReason`, `exitCode`, `runner`, `warning`, `error`; token values
+are redacted. From Anthropic's variables it reads the work order, the IDs, the client platform, the
+repository URL, the account ID and `CLAUDE_RUNNER_SPAWN_REASON`. It reads `CLAUDE_OPERATOR_ENVIRONMENT`,
 `CLAUDE_OPERATOR_NAMESPACE`, `CLAUDE_OPERATOR_MAX_CONCURRENT_RUNNERS` and
 `CLAUDE_OPERATOR_HOOK_TIMEOUT_SECONDS`; do not set these names in `onDemand.orchestrator.env`, which would
 override them. It never reads
@@ -128,7 +139,7 @@ ClaudeRunners are created by the hook, never by users. Phases: `Pending`, `Runni
 | `PodLost` | The runner pod disappeared (evicted or deleted) before it finished; it is never re-created, because its work order is single-use |
 | `EnvironmentMissing` | The ClaudeEnvironment no longer exists |
 | `EnvironmentMismatch` | The ClaudeRunner is not controlled by the on-demand ClaudeEnvironment its `environmentRef` names; no pod is created |
-| `Unauthorized` | The environment's [access list](authorization.md) does not allow the runner's account. No pod is created; a pod that was running is deleted |
+| `Unauthorized` | The environment's [access list](authorization.md) does not allow the runner's account. No pod is created; a pod that was running is deleted. A refusal runner (`spec.refused: true`) ends with this reason once its pod has finished; the message says so when the pod failed before it could report |
 
 The JWT is mounted at `/etc/claude/environment-secret`, the same volume path as in fixed mode. The
 finalizer `claude.cloudeng.ps/runner-pod` makes deletion remove the pod first.

@@ -188,7 +188,9 @@ The list shows Mode, Ready, Replicas and Age. Conditions on `.status.conditions`
 - **Access.** Anthropic lets every member of the organization use every environment. Access lists are a
   feature of on-demand mode: `spec.authorization` names a ConfigMap of allowed account IDs, a session from
   any other account gets no pod, and a running session is stopped when its account is removed from the
-  list. `mode: Audit` reports without refusing. Not available on fixed fleets or with standby runners
+  list. `mode: Audit` reports without refusing. A refused person's client keeps waiting by default;
+  `refusal: InSession` makes it stop and show the reason, at the cost of a short-lived pod that never runs
+  Claude. Not available on fixed fleets or with standby runners
   (`onDemand.orchestrator.minIdle`); a fixed fleet can be locked to one account with
   `runner.settings.lockToAccount`. Off by default; see [access lists](docs/authorization.md).
 - **Validation.** `runner.image` needs a tag or digest and may not be `:latest`. `baseDir` and

@@ -243,7 +243,9 @@ type OrchestratorSpec struct {
 }
 
 // HookInstallerSpec configures the install-hook init container, which copies
-// the spawn-runner hook from the operator image and exits.
+// the spawn-runner hook from the operator image and exits. A refusal pod's
+// install-refusal init container, which copies the same binary, uses the same
+// resources.
 type HookInstallerSpec struct {
 	// Resources replaces the operator's defaults (requests 10m CPU and 16Mi
 	// memory, limits 50m and 32Mi), for example to satisfy a namespace
@@ -285,6 +287,21 @@ const (
 	AuthorizationAudit AuthorizationMode = "Audit"
 )
 
+// AuthorizationRefusal says how a refused session is turned away.
+// +kubebuilder:validation:Enum=AtSpawn;InSession
+type AuthorizationRefusal string
+
+const (
+	// RefusalAtSpawn refuses in the spawn-runner hook. Nothing is created in
+	// the cluster. Anthropic marks the session Failed and shows the reason in
+	// the environment's Activity tab; the person's own client keeps waiting.
+	RefusalAtSpawn AuthorizationRefusal = "AtSpawn"
+	// RefusalInSession starts a short-lived pod that never runs Claude: it
+	// reports the reason to the session and exits, so the person's client
+	// stops and shows it. Anthropic's automatic retry is refused at the hook.
+	RefusalInSession AuthorizationRefusal = "InSession"
+)
+
 // AccountListSource says where the allowed account IDs are kept.
 type AccountListSource struct {
 	// ConfigMapKeyRef names a ConfigMap key in the environment's namespace that
@@ -305,6 +322,18 @@ type AuthorizationSpec struct {
 	// +kubebuilder:default=Enforce
 	// +optional
 	Mode AuthorizationMode `json:"mode,omitempty"`
+	// Refusal says how a session is turned away in Enforce mode. AtSpawn, the
+	// default, refuses in the spawn-runner hook: nothing is created, and the
+	// person's client keeps waiting while the reason is in the environment's
+	// Activity tab. InSession makes the person's client stop and show the
+	// reason: the operator starts a short-lived pod that never runs Claude and
+	// fails the session with the reason. It costs one such pod for each new
+	// session or message from an account that is not on the list, about five
+	// at a time for an environment (a soft bound); beyond that, and for
+	// Anthropic's automatic retries, the hook refuses as with AtSpawn.
+	// +kubebuilder:default=AtSpawn
+	// +optional
+	Refusal AuthorizationRefusal `json:"refusal,omitempty"`
 	// AllowedAccountsFrom names the list of account IDs allowed to use the
 	// environment.
 	AllowedAccountsFrom AccountListSource `json:"allowedAccountsFrom"`

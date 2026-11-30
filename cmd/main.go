@@ -204,7 +204,8 @@ func main() {
 		Reader: mgr.GetAPIReader(),
 		Scheme: mgr.GetScheme(),
 		//nolint:staticcheck // the events.k8s.io replacement changes the API; migrate separately
-		Recorder: mgr.GetEventRecorderFor("claude-selfhosted-operator"),
+		Recorder:  mgr.GetEventRecorderFor("claude-selfhosted-operator"),
+		HookImage: o.hookImage,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "clauderunner")
 		os.Exit(1)

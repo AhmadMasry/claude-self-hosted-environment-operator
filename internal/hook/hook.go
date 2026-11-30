@@ -60,9 +60,12 @@ type Result struct {
 	// Authorization is allowed, denied or audit_denied; empty when the
 	// environment has no access list or it could not be read.
 	Authorization string
-	RunnerName    string
-	Warning       string // non-fatal follow-up problems, e.g. the owner hand-off patch failed
-	Err           error
+	// Refused says the runner submitted or found is a refusal runner: its pod
+	// reports the refusal to the session and never runs Claude.
+	Refused    bool
+	RunnerName string
+	Warning    string // non-fatal follow-up problems, e.g. the owner hand-off patch failed
+	Err        error
 }
 
 // NewScheme has the core and operator types the hook touches.
@@ -73,18 +76,48 @@ func NewScheme() *runtime.Scheme {
 	return s
 }
 
+// maxRefusalRunners bounds the refusal runners of one environment that have
+// not finished. They are outside maxConcurrentRunners, so refusals never take
+// one of its slots from an allowed session; beyond the bound a refusal falls
+// back to the hook.
+const maxRefusalRunners = 5
+
+// refusalSpawnReasons are the spawn requests a refusal runner answers when the
+// environment delivers refusals in the session: the ones a person's action
+// caused, and the loss of a runner, which is how a session ends when its
+// account is taken off the list. Every other reason is refused in the hook,
+// above all runner_reported_failure, Anthropic's own retry after a refusal
+// runner has reported: answering that with a pod would loop.
+var refusalSpawnReasons = map[string]bool{
+	"session_created":     true,
+	"requeued":            true,
+	"resumed":             true,
+	spawnReasonRunnerLost: true,
+}
+
+const spawnReasonRunnerLost = "runner_lost"
+
+// refusesInSession reports whether a refused request gets a refusal runner
+// instead of a refusal in the hook.
+func refusesInSession(env *selfhostedv1alpha1.ClaudeEnvironment, spawnReason string) bool {
+	a := env.Spec.Authorization
+	return a != nil && a.Refusal == selfhostedv1alpha1.RefusalInSession && refusalSpawnReasons[spawnReason]
+}
+
 // Run checks the session creator against the environment's access list, when
 // it has one, and then performs the spawn. A refused creator ends the run
 // before anything is created: the exit code tells Anthropic not to retry, and
-// the message is shown with the failed session. A list that cannot be read
-// refuses nobody for good: in Enforce mode the run ends retryable, in Audit
-// mode it goes on with a warning.
+// the message is shown with the failed session. When the environment delivers
+// refusals in the session, a refused creator gets a refusal runner instead,
+// whose pod reports the reason to the session and never runs Claude. A list
+// that cannot be read refuses nobody for good: in Enforce mode the run ends
+// retryable, in Audit mode it goes on with a warning.
 func Run(ctx context.Context, c client.Client, in Input, jwt []byte, traceparent string) Result {
 	env := &selfhostedv1alpha1.ClaudeEnvironment{}
 	if err := c.Get(ctx, types.NamespacedName{Name: in.Environment, Namespace: in.Namespace}, env); err != nil {
 		return failure(fmt.Errorf("get ClaudeEnvironment %s/%s: %w", in.Namespace, in.Environment, err))
 	}
-	authorization, warning := "", ""
+	authorization, warning, refusal := "", "", ""
 	if env.Spec.Authorization != nil {
 		enforced := authz.Enforced(env)
 		d, err := authz.Check(ctx, c, env, in.AccountID)
@@ -98,14 +131,18 @@ func Run(ctx context.Context, c client.Client, in Input, jwt []byte, traceparent
 			warning = "could not read the access list: " + err.Error()
 		case d.Allowed:
 			authorization = AuthorizationAllowed
+		case enforced && refusesInSession(env, in.SpawnReason):
+			authorization, refusal = AuthorizationDenied, d.Message
 		case enforced:
-			return Result{ExitCode: ExitNonRetryable, Outcome: "denied", Authorization: AuthorizationDenied, Err: errors.New(d.Message)}
+			return denied(d.Message)
 		default:
 			authorization = AuthorizationAuditDenied
 		}
 	}
-	res := spawn(ctx, c, in, env, jwt, traceparent)
-	res.Authorization = authorization
+	res := spawn(ctx, c, in, env, jwt, traceparent, refusal)
+	if res.Authorization == "" {
+		res.Authorization = authorization
+	}
 	if warning != "" && res.Warning != "" {
 		warning += "; " + res.Warning
 	}
@@ -115,22 +152,38 @@ func Run(ctx context.Context, c client.Client, in Input, jwt []byte, traceparent
 	return res
 }
 
+// denied is the refusal in the hook: nothing is created and Anthropic does not retry.
+func denied(message string) Result {
+	return Result{ExitCode: ExitNonRetryable, Outcome: "denied", Authorization: AuthorizationDenied, Err: errors.New(message)}
+}
+
 // spawn performs the single idempotent spawn: create the work-order Secret,
 // then the ClaudeRunner named builders.RunnerName(env, orderID), then hand the
-// Secret to the ClaudeRunner for garbage collection.
-func spawn(ctx context.Context, c client.Client, in Input, env *selfhostedv1alpha1.ClaudeEnvironment, jwt []byte, traceparent string) Result {
+// Secret to the ClaudeRunner for garbage collection. A non-empty refusal makes
+// it a refusal runner, when one of the environment's refusal slots is free;
+// otherwise the request is refused here with that message.
+func spawn(ctx context.Context, c client.Client, in Input, env *selfhostedv1alpha1.ClaudeEnvironment, jwt []byte, traceparent, refusal string) Result {
+	refused := refusal != ""
 	name := builders.RunnerName(env, in.OrderID)
 	existing := &selfhostedv1alpha1.ClaudeRunner{}
 	switch err := c.Get(ctx, types.NamespacedName{Name: name, Namespace: in.Namespace}, existing); {
 	case err == nil:
-		res := Result{ExitCode: ExitSubmitted, Outcome: "redelivered", RunnerName: name}
+		res := Result{ExitCode: ExitSubmitted, Outcome: "redelivered", RunnerName: name, Refused: existing.Spec.Refused}
 		res.Warning = handOffSecret(ctx, c, existing, builders.WorkOrderSecretName(in.OrderID))
 		return res
 	case !apierrors.IsNotFound(err):
 		return failure(fmt.Errorf("get ClaudeRunner %s/%s: %w", in.Namespace, name, err))
 	}
 
-	if in.MaxConcurrentRunners > 0 {
+	switch {
+	case refused:
+		// The verdict stands whatever happens here; only its delivery changes.
+		if why := refusalRunnerUnavailable(ctx, c, in); why != "" {
+			res := denied(refusal)
+			res.Warning = "refused in the hook, " + why
+			return res
+		}
+	case in.MaxConcurrentRunners > 0:
 		active, err := countActiveRunners(ctx, c, in.Namespace, in.Environment)
 		if err != nil {
 			return failure(fmt.Errorf("list ClaudeRunners: %w", err))
@@ -171,6 +224,7 @@ func spawn(ctx context.Context, c client.Client, in Input, env *selfhostedv1alph
 			ClientPlatform:     in.ClientPlatform,
 			PrimaryRepoURL:     in.PrimaryRepoURL,
 			AccountID:          in.AccountID,
+			Refused:            refused,
 			WorkOrderSecretRef: selfhostedv1alpha1.LocalObjectRef{Name: secretName},
 		},
 	}
@@ -179,7 +233,7 @@ func spawn(ctx context.Context, c client.Client, in Input, env *selfhostedv1alph
 	}
 	if err := c.Create(ctx, runner); err != nil {
 		if apierrors.IsAlreadyExists(err) {
-			return Result{ExitCode: ExitSubmitted, Outcome: "redelivered", RunnerName: name}
+			return Result{ExitCode: ExitSubmitted, Outcome: "redelivered", RunnerName: name, Refused: refused}
 		}
 		res := failure(fmt.Errorf("create ClaudeRunner: %w", err))
 		if res.ExitCode == ExitNonRetryable {
@@ -193,7 +247,7 @@ func spawn(ctx context.Context, c client.Client, in Input, env *selfhostedv1alph
 
 	// Hand the Secret to the ClaudeRunner so it is collected with it. Best
 	// effort: the environment owner reference already guarantees collection.
-	return Result{ExitCode: ExitSubmitted, Outcome: "submitted", RunnerName: name,
+	return Result{ExitCode: ExitSubmitted, Outcome: "submitted", RunnerName: name, Refused: refused,
 		Warning: handOffSecret(ctx, c, runner, secretName)}
 }
 
@@ -225,6 +279,39 @@ func controllerRef(owner metav1.Object, kind string) *metav1.OwnerReference {
 	return ref
 }
 
+// refusalRunnerUnavailable says why this refused request gets no refusal
+// runner, or "" when it gets one. The environment's refusal runners that have
+// not finished are bounded by maxRefusalRunners; the bound is soft, since
+// concurrent hook runs each count before they create. And a runner_lost
+// request is answered once for a session: when the session already had a
+// refusal runner, that is the runner that was lost, and answering its loss
+// with another would repeat for as long as they keep getting lost.
+func refusalRunnerUnavailable(ctx context.Context, c client.Client, in Input) string {
+	list := &selfhostedv1alpha1.ClaudeRunnerList{}
+	if err := c.List(ctx, list, client.InNamespace(in.Namespace), client.MatchingLabels{selfhostedv1alpha1.LabelEnvironment: in.Environment}); err != nil {
+		return "could not count refusal runners: " + err.Error()
+	}
+	active := 0
+	for i := range list.Items {
+		r := &list.Items[i]
+		if !r.Spec.Refused {
+			continue
+		}
+		if in.SpawnReason == spawnReasonRunnerLost && in.SessionID != "" && r.Spec.SessionID == in.SessionID {
+			return "the session's refusal runner was lost"
+		}
+		if !r.Status.Phase.IsTerminal() {
+			active++
+		}
+	}
+	if active >= maxRefusalRunners {
+		return fmt.Sprintf("%d refusal runners are active", active)
+	}
+	return ""
+}
+
+// countActiveRunners counts the environment's runners that have not finished,
+// leaving out refusal runners, which have a bound of their own.
 func countActiveRunners(ctx context.Context, c client.Client, namespace, environment string) (int, error) {
 	list := &selfhostedv1alpha1.ClaudeRunnerList{}
 	if err := c.List(ctx, list, client.InNamespace(namespace), client.MatchingLabels{selfhostedv1alpha1.LabelEnvironment: environment}); err != nil {
@@ -232,7 +319,7 @@ func countActiveRunners(ctx context.Context, c client.Client, namespace, environ
 	}
 	n := 0
 	for i := range list.Items {
-		if !list.Items[i].Status.Phase.IsTerminal() {
+		if !list.Items[i].Spec.Refused && !list.Items[i].Status.Phase.IsTerminal() {
 			n++
 		}
 	}

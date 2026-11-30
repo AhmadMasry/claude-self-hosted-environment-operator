@@ -104,7 +104,8 @@ from a cache:
 1. **The spawn-runner hook**, when Anthropic asks the orchestrator for a runner. A refused creator ends the
    hook with exit code 2 before anything is created: no Secret, no ClaudeRunner, no pod. Exit code 2 tells
    Anthropic not to retry. A session that is resumed asks for a new runner, so it passes through the hook
-   again.
+   again. With `refusal: InSession` the hook creates a refusal runner instead; see
+   [What a refused session looks like](#what-a-refused-session-looks-like).
 2. **The ClaudeRunner controller**, before it creates the pod and on every later pass of a runner whose pod
    is still alive. It is the component that starts pods, so no ClaudeRunner gets a pod without passing the
    check. A refused runner ends as `Failed` with reason `Unauthorized`, and its pod is deleted.
@@ -121,17 +122,27 @@ stopped over a list the environment no longer names.
 
 ## What a refused session looks like
 
-The session shows **Failed**. Anthropic keeps the reason as the session's spawn error, taken from the last
-512 characters the hook wrote to its standard error, and shows it when the session is expanded in the
-environment's **Activity** tab. The hook writes one of these lines:
+`spec.authorization.refusal` chooses between two ways of turning a session away. Who is refused is the
+same in both; what differs is what the person sees and what the cluster runs to show it.
+
+### `AtSpawn`, the default: refused before anything exists
+
+The spawn-runner hook refuses the request, and nothing is created in the cluster.
+
+The session shows **Failed** in the environment's **Activity** tab on the admin page. Anthropic keeps the
+reason as the session's spawn error, taken from the last 512 characters the hook wrote to its standard
+error. The hook writes one of these lines:
 
     error: account user_01ABC... is not on this self-hosted environment's access list; ask the environment's administrators to add this account ID
     error: this session has no user account ID, and this self-hosted environment serves only the accounts on its access list
     error: this self-hosted environment's access list is unavailable, so every session is refused; ask the environment's administrators
 
 These three lines name the account ID, so it can be added to the list, and nothing about the cluster.
-Anthropic's documentation does not say whether the person who started the session sees the spawn error in
-their own session view, so expect to look it up in the Activity tab or in the orchestrator's log.
+
+The person's own client is not told. In a test with Claude Desktop, a session refused this way kept
+waiting, for the first message and for a follow-up message alike. Use this mode when nothing at all may
+start for an account that is not on the list, and tell people where to ask for access some other way, for
+example with a status message on the environment (Cloud environments page in the admin settings).
 
 A refused session stays blocked until its user sends it a new message or an Owner selects **Retry** in the
 Activity tab. Either one sends a new spawn request, which is checked again. The block is per session:
@@ -139,16 +150,89 @@ refusals do not slow down or pause the environment for the accounts on the list.
 own metrics count them, `queue_circuit_broken_sessions` and `sessions_given_up_total{cause="hook_declined"}`,
 so an alert on blocked sessions also fires for refusals.
 
+### `InSession`: the person's client stops and shows the reason
+
+```yaml
+spec:
+  authorization:
+    refusal: InSession
+    allowedAccountsFrom:
+      configMapKeyRef: {name: prod-access, key: accounts}
+```
+
+Anthropic shows a person an error only when a runner fails their session; a refusal in the hook never
+reaches the client. So in this mode the operator answers a refused account with a **refusal pod**: a runner
+that picks the session up, reports the reason, and fails it.
+
+1. The hook creates a ClaudeRunner marked `spec.refused: true` instead of refusing.
+2. The controller starts the refusal pod. It is your runner pod with the operator's own binary in the two
+   places the runner calls before Claude: as the `checkout` hook and as the wrapper. An init container
+   copies the binary from the operator image.
+3. The runner picks up the session. The checkout step reports `Access denied: account user_... is not on
+   this self-hosted environment's access list; ...` and fails, before any repository is cloned. For a
+   session without a repository the wrapper does the same. Claude never starts.
+4. The runner reports the failed session and exits. Anthropic then asks for another runner on its own; the
+   hook refuses that request as in `AtSpawn`, so there is one pod for one attempt and no loop.
+
+Checked against a real environment:
+
+- A new session from an account that is not on the list was picked up by the refusal pod and failed at the
+  checkout step two seconds later, with the `Access denied: ...` line as the reason. Anthropic's retry
+  arrived about twenty seconds after that and was refused in the hook, and nothing followed.
+- A running session whose account was taken off the list was stopped, Anthropic asked for a new runner, and
+  a refusal pod answered it the same way.
+- In Claude Desktop, a session refused by the wrapper stopped within seconds as **Failed** ("Failed after 1
+  attempt") and showed the `Access denied: ...` line under its details. The headline and the surrounding
+  wording are Anthropic's; only that line is the operator's.
+
+A follow-up message in the same session gets a refusal pod again.
+
+What a refusal pod is:
+
+| Same as a runner pod of the environment | Different |
+| :- | :- |
+| The runner image, env, volumes, init containers and sidecars, ServiceAccount, resources, node selection and image pull settings. The runner may need any of them to reach Anthropic (proxy settings, CA bundles, a proxy sidecar), and none of them is under the session creator's control | Claude never starts: the operator's binary is the checkout hook and the wrapper |
+| | `runner.wrapperScript`, `runner.lifecycleHooks` and `runner.hostConfig` are not mounted, and the git transport settings are dropped, since nothing is cloned |
+| | One more init container, `install-refusal`, from the operator image, pulled with the runner's and the orchestrator's image pull secrets |
+| | A deadline: the time a runner pod is given to start (`onDemand.orchestrator.expectedSpawnSeconds`) plus three minutes |
+
+No code that the session's creator controls runs in it. Its ClaudeRunner ends as `Failed` with reason
+`Unauthorized` once the pod has finished, and the pod is kept until the runner's TTL like any finished
+runner. It carries the label `claude.cloudeng.ps/refusal=true`. If the pod never gets to report (it cannot
+be scheduled, an image cannot be pulled, it is evicted), the runner ends as `SpawnTimeout` or `PodLost`, or
+as `Unauthorized` with a note that the pod failed; the person's client then keeps waiting as with
+`AtSpawn`, and Anthropic's follow-up request is refused in the hook.
+
+What it costs, and the bounds on it:
+
+- **One short-lived pod for each attempt** by an account that is not on the list: each new session and each
+  new message. It requests the resources of a runner pod for the seconds it lives, and runs the
+  environment's init containers first. In the test the refusal came two seconds after the runner picked
+  the session up, and the runner had deregistered about twenty seconds later.
+- **About five refusal pods at a time for an environment.** When five refusal runners have not finished,
+  the hook refuses as in `AtSpawn` until one does. The bound is soft, like `onDemand.maxConcurrentRunners`:
+  hook runs that arrive together can overshoot it by a few. Refusal runners are outside
+  `maxConcurrentRunners`, so they never take one of its slots from an allowed session and never wait for
+  one. A namespace ResourceQuota does count them: size it for five more runner pods, or stay with `AtSpawn`.
+- **Only requests a person caused get a pod**: a new session, a new message, and the loss of a runner,
+  which is how a session ends when its account is taken off the list. The loss of a refusal pod itself is
+  not answered with another. Anthropic's automatic retries, a request without a reason (an older Claude
+  Code that does not pass `CLAUDE_RUNNER_SPAWN_REASON`) and any reason the operator does not know are
+  refused in the hook.
+
+In Audit mode nobody is refused, so the setting has no effect there.
+
 ## Removing access
 
 Edit the ConfigMap in place and remove the line. The change applies at once:
 
-- a new or resumed session from that account is refused by the hook;
+- a new or resumed session from that account is refused;
 - a session of that account that is running is stopped: the controller marks its ClaudeRunner `Failed` with
   reason `Unauthorized` and deletes the pod. Work the session had not pushed is lost with the pod. The
-  runner drains and deregisters, Anthropic asks for a new runner for the session, and the hook refuses that
-  request, so the session ends as Failed with the message above. In a test against a real environment the
-  runner was marked `Unauthorized` within a second of the edit and its pod was gone three seconds later.
+  runner drains and deregisters, and Anthropic asks for a new runner for the session. With `AtSpawn` the
+  hook refuses that request; with `refusal: InSession` a refusal pod answers it, so the person's client
+  shows why the session ended. In a test against a real environment the runner was marked `Unauthorized`
+  within a second of the edit and its pod was gone three seconds later.
 
 Deleting the ConfigMap refuses everyone and stops every running session of the environment. Change the list
 by editing it, not by deleting and recreating it (`kubectl replace --force` does the latter).
@@ -216,6 +300,9 @@ Run in Audit mode until the events stop naming people who should have access, th
   whoever can create ClaudeRunners in the namespace chooses the account ID they carry. The hook is the
   only intended creator, and the [admission policy](on-demand.md#admission-policy) ties each ClaudeRunner the
   orchestrator's identity creates to its own environment and work order.
+- **The people who are not on the list, with `refusal: InSession`.** Each of their attempts starts a
+  refusal pod. It runs nothing they control, and about five run at a time for an environment, but they
+  can keep those five busy, each with the resources of a runner pod. With `AtSpawn` they can start nothing.
 - **The people on the list.** Inside a session they can do whatever the runner pod can do. The list decides
   who gets a session, not what a session may reach; see [hardening](hardening.md) for that.
 
@@ -223,13 +310,14 @@ Run in Audit mode until the events stop naming people who should have access, th
 
 | Where | What it records |
 | :- | :- |
-| Orchestrator log, one JSON line per hook run | `accountID`, `authorization` (`allowed`, `denied`, `audit_denied`), `outcome` (`denied` for a refusal), `sessionID`, `orderID` |
-| ClaudeRunner | `spec.accountID` for every session that ran; `status.reason: Unauthorized` and a Warning event `Unauthorized` when the controller refused or stopped it; Warning event `UnauthorizedAudit` in Audit mode |
+| Orchestrator log, one JSON line per hook run | `accountID`, `authorization` (`allowed`, `denied`, `audit_denied`), `outcome` (`denied` for a refusal in the hook), `refusal` (`hook` or `session`: how a refusal was delivered), `spawnReason`, `sessionID`, `orderID` |
+| ClaudeRunner | `spec.accountID` for every session that ran; `spec.refused: true` for a refusal runner; `status.reason: Unauthorized` and a Warning event `Unauthorized` when the controller refused or stopped it, or when a refusal pod has reported; Warning event `UnauthorizedAudit` in Audit mode |
 | ClaudeEnvironment | Condition `AccessRestricted`; `Degraded` with `AccessListMissing`, `AccessListInvalid` or `EnvironmentKeyShared` |
-| Metrics | `claude_operator_runners_total{outcome="unauthorized"}` counts the runners the controller refused or stopped. Refusals by the hook create no runner and appear in the orchestrator log only |
+| Metrics | `claude_operator_runners_total{outcome="unauthorized"}` counts the runners the controller refused or stopped, and the refusal runners. Refusals in the hook create no runner and appear in the orchestrator log only |
 
 No email address is read, stored or logged at any point.
 
     kubectl -n claude-prod logs deploy/prod-orchestrator -c orchestrator | grep '"authorization":"denied"'
+    kubectl -n claude-prod get pods -l claude.cloudeng.ps/refusal=true    # refusal pods still kept
     kubectl -n claude-prod get crun -o wide            # ACCOUNT and REASON columns
     kubectl -n claude-prod get events --field-selector reason=Unauthorized

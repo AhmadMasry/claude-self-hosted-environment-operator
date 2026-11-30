@@ -347,6 +347,9 @@ func (r *ClaudeEnvironmentReconciler) reportAccessList(ctx context.Context, env 
 		noun = "account"
 	}
 	msg := fmt.Sprintf("%d %s allowed by ConfigMap %q key %q", list.Len(), noun, ref.Name, ref.Key)
+	if enforced && env.Spec.Authorization.Refusal == selfhostedv1alpha1.RefusalInSession {
+		msg += "; refusals are shown in the session"
+	}
 	if enforced {
 		pass.set(selfhostedv1alpha1.ConditionAccessRestricted, metav1.ConditionTrue, selfhostedv1alpha1.ReasonAccessListEnforced, msg)
 	} else {

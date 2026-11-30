@@ -5,7 +5,28 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
-Nothing yet.
+### Added
+
+- `spec.authorization.refusal: InSession` makes a refused person's client stop and show the reason. With the
+  default, `AtSpawn`, the hook refuses and nothing is created, but Anthropic reports that only in the
+  environment's Activity tab and the person's client keeps waiting. With `InSession` the operator answers a
+  refused account with a short-lived refusal pod: the environment's runner pod with the operator's binary
+  as the checkout hook and the wrapper. The runner picks the session up, the checkout step refuses before
+  any clone, and the session fails with `Access denied: ...`. Claude and the environment's wrapper script,
+  lifecycle hooks and host config never run in it. Anthropic's automatic retry is refused in the hook, about
+  five refusal runners can be unfinished at a time for an environment (a soft bound), and they are outside
+  `maxConcurrentRunners`.
+  See [docs/authorization.md](docs/authorization.md#what-a-refused-session-looks-like).
+- `ClaudeRunner.spec.refused` marks a refusal runner; its pod carries the label
+  `claude.cloudeng.ps/refusal=true`.
+- The hook's log line carries `spawnReason` and, for a refused creator, `refusal` (`hook` or `session`).
+- A runner whose pod failed in an init container says which one and how (`pod failed: init container
+  <name> exited with code <n> (<reason>)`) instead of an empty `pod failed:`.
+
+### Changed
+
+- The orchestrator Role also gets `list` on ClaudeRunners with `authorization.refusal: InSession`, to count
+  refusal runners.
 
 ## [0.4.1] - 2026-11-27
 
