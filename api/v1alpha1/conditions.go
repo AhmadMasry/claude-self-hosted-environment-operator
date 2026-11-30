@@ -83,10 +83,15 @@ const (
 	// refuse, started because the mode is Audit.
 	ReasonUnauthorizedAudit = "UnauthorizedAudit"
 
-	LabelOrderID          = "claude.cloudeng.ps/order-id"
-	LabelSessionID        = "claude.cloudeng.ps/session-id"
-	AnnotationTraceparent = "claude.cloudeng.ps/traceparent"
-	RunnerFinalizer       = "claude.cloudeng.ps/runner-pod"
+	LabelOrderID = "claude.cloudeng.ps/order-id"
+	// LabelRefusal marks the pod of a refused ClaudeRunner: it reports the
+	// refusal to the session and never runs Claude.
+	LabelRefusal = "claude.cloudeng.ps/refusal"
+	// AnnotationRefusalMessage carries the reason a refusal pod reports.
+	AnnotationRefusalMessage = "claude.cloudeng.ps/refusal-message"
+	LabelSessionID           = "claude.cloudeng.ps/session-id"
+	AnnotationTraceparent    = "claude.cloudeng.ps/traceparent"
+	RunnerFinalizer          = "claude.cloudeng.ps/runner-pod"
 
 	WorkOrderSecretKey    = "jwt"
 	WorkOrderSecretSuffix = "-work-order"

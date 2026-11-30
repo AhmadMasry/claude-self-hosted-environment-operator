@@ -142,6 +142,12 @@ var _ = Describe("ClaudeEnvironment CEL validation", func() {
 			e.Spec.OnDemand = &selfhostedv1alpha1.OnDemandSpec{}
 			e.Spec.Authorization = accessListSpec("Deny")
 		}, "spec.authorization.mode"),
+		Entry("access list refusal outside AtSpawn and InSession", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Fixed = nil
+			e.Spec.OnDemand = &selfhostedv1alpha1.OnDemandSpec{}
+			e.Spec.Authorization = accessListSpec(selfhostedv1alpha1.AuthorizationEnforce)
+			e.Spec.Authorization.Refusal = "InPod"
+		}, "spec.authorization.refusal"),
 		Entry("access list without a ConfigMap name", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
 			e.Spec.Fixed = nil
 			e.Spec.OnDemand = &selfhostedv1alpha1.OnDemandSpec{}

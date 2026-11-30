@@ -97,6 +97,22 @@ spec:
                     - Enforce
                     - Audit
                     type: string
+                  refusal:
+                    default: AtSpawn
+                    description: |-
+                      Refusal says how a session is turned away in Enforce mode. AtSpawn, the
+                      default, refuses in the spawn-runner hook: nothing is created, and the
+                      person's client keeps waiting while the reason is in the environment's
+                      Activity tab. InSession makes the person's client stop and show the
+                      reason: the operator starts a short-lived pod that never runs Claude and
+                      fails the session with the reason. It costs one such pod for each new
+                      session or message from an account that is not on the list, about five
+                      at a time for an environment (a soft bound); beyond that, and for
+                      Anthropic's automatic retries, the hook refuses as with AtSpawn.
+                    enum:
+                    - AtSpawn
+                    - InSession
+                    type: string
                 required:
                 - allowedAccountsFrom
                 type: object

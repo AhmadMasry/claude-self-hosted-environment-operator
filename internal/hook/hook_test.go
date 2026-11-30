@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"strings"
 	"testing"
@@ -63,7 +64,7 @@ func TestParseEnv(t *testing.T) {
 	env := map[string]string{
 		"CLAUDE_RUNNER_WORK_ORDER_FILE": "/tmp/wo", "CLAUDE_RUNNER_ORDER_ID": "o1", "CLAUDE_RUNNER_SESSION_ID": "s1",
 		"CLAUDE_RUNNER_SESSION_UUID": "u1", "CLAUDE_RUNNER_ATTEMPT": "2", "CLAUDE_RUNNER_CLIENT_PLATFORM": "ios",
-		"CLAUDE_RUNNER_PRIMARY_REPO_URL": "https://r", "CLAUDE_RUNNER_ACCOUNT_ID": "user_9",
+		"CLAUDE_RUNNER_PRIMARY_REPO_URL": "https://r", "CLAUDE_RUNNER_ACCOUNT_ID": "user_9", "CLAUDE_RUNNER_SPAWN_REASON": reasonRequeued,
 		"CLAUDE_RUNNER_ACCOUNT_EMAIL":         "someone@example.com",
 		selfhostedv1alpha1.EnvHookEnvironment: "platform", selfhostedv1alpha1.EnvHookNamespace: "claude",
 		selfhostedv1alpha1.EnvHookMaxConcurrentRunners: "3",
@@ -72,7 +73,8 @@ func TestParseEnv(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if in.OrderID != "o1" || in.Attempt != 2 || in.MaxConcurrentRunners != 3 || in.Namespace != "claude" || in.AccountID != "user_9" {
+	if in.OrderID != "o1" || in.Attempt != 2 || in.MaxConcurrentRunners != 3 || in.Namespace != "claude" || in.AccountID != "user_9" ||
+		in.SpawnReason != reasonRequeued {
 		t.Fatalf("parsed wrong: %+v", in)
 	}
 	for _, missing := range []string{"CLAUDE_RUNNER_WORK_ORDER_FILE", "CLAUDE_RUNNER_ORDER_ID", selfhostedv1alpha1.EnvHookEnvironment, selfhostedv1alpha1.EnvHookNamespace} {
@@ -506,5 +508,241 @@ func TestWriteLogRecordsTheAccessDecision(t *testing.T) {
 	WriteLog(&buf, in, Result{Outcome: outcomeSubmitted})
 	if strings.Contains(buf.String(), email) || strings.Contains(buf.String(), `"authorization"`) {
 		t.Fatalf("an email must never be logged, and no verdict without an access list: %s", buf.String())
+	}
+}
+
+const (
+	reasonSessionCreated = "session_created"
+	reasonRequeued       = "requeued"
+	outcomeRedelivered   = "redelivered"
+	inSession            = selfhostedv1alpha1.RefusalInSession
+)
+
+// envRefusingInSession enforces an access list and delivers refusals in the session.
+func envRefusingInSession() *selfhostedv1alpha1.ClaudeEnvironment {
+	env := envWithAccessList(selfhostedv1alpha1.AuthorizationEnforce)
+	env.Spec.Authorization.Refusal = inSession
+	return env
+}
+
+// activeRunner is a runner of the test environment that has not finished.
+func activeRunner(name string, refused bool) *selfhostedv1alpha1.ClaudeRunner {
+	return &selfhostedv1alpha1.ClaudeRunner{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: testNS, Labels: map[string]string{selfhostedv1alpha1.LabelEnvironment: testEnvName}},
+		Spec: selfhostedv1alpha1.ClaudeRunnerSpec{EnvironmentRef: selfhostedv1alpha1.LocalObjectRef{Name: testEnvName}, OrderID: name,
+			Refused: refused, WorkOrderSecretRef: selfhostedv1alpha1.LocalObjectRef{Name: name + "-work-order"}},
+		Status: selfhostedv1alpha1.ClaudeRunnerStatus{Phase: selfhostedv1alpha1.RunnerRunning},
+	}
+}
+
+func refusedRunner(t *testing.T, c client.Client) *selfhostedv1alpha1.ClaudeRunner {
+	t.Helper()
+	runner := &selfhostedv1alpha1.ClaudeRunner{}
+	if err := c.Get(context.Background(), types.NamespacedName{Name: builders.RunnerName(envObj(), testOrder), Namespace: testNS}, runner); err != nil {
+		t.Fatal(err)
+	}
+	return runner
+}
+
+func TestRunRefusesInSession(t *testing.T) {
+	cases := []struct {
+		name, reason string
+		refusal      selfhostedv1alpha1.AuthorizationRefusal
+		wantRunner   bool
+	}{
+		{"new session", reasonSessionCreated, inSession, true},
+		{"new message to a blocked session", reasonRequeued, inSession, true},
+		{"new message to a paused session", "resumed", inSession, true},
+		{"runner lost, as when its account left the list", "runner_lost", inSession, true},
+		{"Anthropic's retry after the refusal runner reported", "runner_reported_failure", inSession, false},
+		{"standby request", "prewarm", inSession, false},
+		{"a reason this version does not know", "something_new", inSession, false},
+		{"no reason passed", "", inSession, false},
+		{"refusal at spawn", reasonSessionCreated, selfhostedv1alpha1.RefusalAtSpawn, false},
+		{"refusal unset", reasonSessionCreated, "", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := envRefusingInSession()
+			env.Spec.Authorization.Refusal = tc.refusal
+			c := newClient(env, accessList("user_2\n"))
+			in := input()
+			in.SpawnReason = tc.reason
+			res := Run(context.Background(), c, in, []byte("eyJ.fake.jwt"), "")
+			if res.Authorization != AuthorizationDenied {
+				t.Fatalf("the account is refused either way: %+v", res)
+			}
+			if !tc.wantRunner {
+				if res.ExitCode != ExitNonRetryable || res.Outcome != outcomeDenied || res.Refused || res.Err == nil {
+					t.Fatalf("want a refusal in the hook: %+v", res)
+				}
+				if n := spawned(t, c); n != 0 {
+					t.Fatalf("a refusal in the hook must create nothing, found %d objects", n)
+				}
+				return
+			}
+			if res.ExitCode != ExitSubmitted || res.Outcome != outcomeSubmitted || !res.Refused || res.Err != nil {
+				t.Fatalf("want a refusal runner: %+v", res)
+			}
+			if runner := refusedRunner(t, c); !runner.Spec.Refused || runner.Spec.AccountID != listedAccount {
+				t.Fatalf("the runner must be marked refused and carry the account: %+v", runner.Spec)
+			}
+			if n := spawned(t, c); n != 2 {
+				t.Fatalf("want the work-order Secret and the refusal runner, found %d objects", n)
+			}
+		})
+	}
+}
+
+func TestRunInSessionRefusalLeavesAllowedAndAuditedSessionsAlone(t *testing.T) {
+	in := input()
+	in.SpawnReason = reasonSessionCreated
+
+	c := newClient(envRefusingInSession(), accessList("user_1\n"))
+	if res := Run(context.Background(), c, in, []byte("j"), ""); res.ExitCode != ExitSubmitted || res.Refused || res.Authorization != AuthorizationAllowed {
+		t.Fatalf("a listed account gets an ordinary runner: %+v", res)
+	}
+	if refusedRunner(t, c).Spec.Refused {
+		t.Fatal("a listed account's runner must not be marked refused")
+	}
+
+	audit := envRefusingInSession()
+	audit.Spec.Authorization.Mode = selfhostedv1alpha1.AuthorizationAudit
+	c = newClient(audit, accessList("user_2\n"))
+	if res := Run(context.Background(), c, in, []byte("j"), ""); res.ExitCode != ExitSubmitted || res.Refused || res.Authorization != AuthorizationAuditDenied {
+		t.Fatalf("audit mode refuses nobody, in the session or elsewhere: %+v", res)
+	}
+}
+
+func TestRunRefusalRunnersHaveTheirOwnBound(t *testing.T) {
+	ctx := context.Background()
+	in := input()
+	in.SpawnReason = reasonSessionCreated
+
+	objs := make([]client.Object, 0, maxRefusalRunners+3)
+	objs = append(objs, envRefusingInSession(), accessList("user_2\n"))
+	for i := range maxRefusalRunners - 1 {
+		objs = append(objs, activeRunner(fmt.Sprintf("refusal-%d", i), true))
+	}
+	// Neither a finished refusal runner nor an ordinary one takes a refusal slot.
+	done := activeRunner("refusal-done", true)
+	done.Status.Phase = selfhostedv1alpha1.RunnerFailed
+	objs = append(objs, done, activeRunner("ordinary", false))
+	c := newClient(objs...)
+	if res := Run(ctx, c, in, []byte("j"), ""); res.ExitCode != ExitSubmitted || !res.Refused {
+		t.Fatalf("the last free slot must be used: %+v", res)
+	}
+
+	in.OrderID = "order-next"
+	res := Run(ctx, c, in, []byte("j"), "")
+	if res.ExitCode != ExitNonRetryable || res.Outcome != outcomeDenied || res.Refused || !strings.Contains(res.Warning, "refusal runners are active") {
+		t.Fatalf("with every slot taken the refusal falls back to the hook: %+v", res)
+	}
+	if err := c.Get(ctx, types.NamespacedName{Name: builders.RunnerName(envObj(), "order-next"), Namespace: testNS}, &selfhostedv1alpha1.ClaudeRunner{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("no runner may be created beyond the bound: %v", err)
+	}
+}
+
+func TestRunAnswersTheLossOfARunnerOncePerSession(t *testing.T) {
+	ctx := context.Background()
+	in := input()
+	in.SpawnReason = "runner_lost"
+
+	// A session stopped because its account left the list: its runner was an
+	// ordinary one, and so is the refusal runner of another session.
+	stopped := activeRunner("stopped", false)
+	stopped.Spec.SessionID, stopped.Status.Phase = testSession, selfhostedv1alpha1.RunnerFailed
+	other := activeRunner("other-refusal", true)
+	other.Spec.SessionID = "session_other"
+	c := newClient(envRefusingInSession(), accessList("user_2\n"), stopped, other)
+	if res := Run(ctx, c, in, []byte("j"), ""); res.ExitCode != ExitSubmitted || !res.Refused {
+		t.Fatalf("the person must be shown why the session ended: %+v", res)
+	}
+
+	// The refusal runner itself is lost: answering that with another would repeat.
+	in.OrderID = "order-after-loss"
+	res := Run(ctx, c, in, []byte("j"), "")
+	if res.ExitCode != ExitNonRetryable || res.Outcome != outcomeDenied || res.Refused || !strings.Contains(res.Warning, "refusal runner was lost") {
+		t.Fatalf("a lost refusal runner must be answered in the hook: %+v", res)
+	}
+
+	// A new message in that session is the person acting again.
+	in.OrderID, in.SpawnReason = "order-new-message", reasonRequeued
+	if res := Run(ctx, c, in, []byte("j"), ""); res.ExitCode != ExitSubmitted || !res.Refused {
+		t.Fatalf("a new message gets a refusal runner again: %+v", res)
+	}
+}
+
+func TestRunRefusalRunnersTakeNoSlotFromAllowedSessions(t *testing.T) {
+	in := input()
+	in.MaxConcurrentRunners = 1
+	c := newClient(envRefusingInSession(), accessList("user_1\n"), activeRunner("refusal-0", true))
+	if res := Run(context.Background(), c, in, []byte("j"), ""); res.ExitCode != ExitSubmitted || res.Refused {
+		t.Fatalf("a refusal runner must not count towards maxConcurrentRunners: %+v", res)
+	}
+
+	// And a refusal does not wait for capacity: it has its own bound.
+	in = input()
+	in.MaxConcurrentRunners, in.SpawnReason = 1, reasonSessionCreated
+	c = newClient(envRefusingInSession(), accessList("user_2\n"), activeRunner("ordinary", false))
+	if res := Run(context.Background(), c, in, []byte("j"), ""); res.ExitCode != ExitSubmitted || !res.Refused {
+		t.Fatalf("a full environment must still refuse in the session: %+v", res)
+	}
+}
+
+func TestRunRedeliveryOfARefusedOrder(t *testing.T) {
+	ctx := context.Background()
+	in := input()
+	in.SpawnReason = reasonSessionCreated
+	c := newClient(envRefusingInSession(), accessList("user_2\n"))
+	if res := Run(ctx, c, in, []byte("j"), ""); res.ExitCode != ExitSubmitted || !res.Refused {
+		t.Fatalf("got %+v", res)
+	}
+	res := Run(ctx, c, in, []byte("j"), "")
+	if res.ExitCode != ExitSubmitted || res.Outcome != outcomeRedelivered || !res.Refused || res.Authorization != AuthorizationDenied {
+		t.Fatalf("a redelivered refused order must find its refusal runner: %+v", res)
+	}
+	if n := spawned(t, c); n != 2 {
+		t.Fatalf("a redelivery must not create a second runner, found %d objects", n)
+	}
+}
+
+func TestRunRefusalFallsBackToTheHookWhenRunnersCannotBeCounted(t *testing.T) {
+	forbidden := apierrors.NewForbidden(schema.GroupResource{Resource: "clauderunners"}, "", errors.New("no"))
+	c := fake.NewClientBuilder().WithScheme(NewScheme()).WithObjects(envRefusingInSession(), accessList("user_2\n")).
+		WithInterceptorFuncs(interceptor.Funcs{List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			return forbidden
+		}}).Build()
+	in := input()
+	in.SpawnReason = reasonSessionCreated
+	res := Run(context.Background(), c, in, []byte("j"), "")
+	if res.ExitCode != ExitNonRetryable || res.Outcome != outcomeDenied || !strings.Contains(res.Warning, "could not count refusal runners") {
+		t.Fatalf("the verdict stands, delivered by the hook: %+v", res)
+	}
+	key := types.NamespacedName{Name: builders.RunnerName(envObj(), testOrder), Namespace: testNS}
+	if err := c.Get(context.Background(), key, &selfhostedv1alpha1.ClaudeRunner{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("no runner may be created: %v", err)
+	}
+}
+
+func TestWriteLogRecordsHowARefusalWasDelivered(t *testing.T) {
+	in := input()
+	in.SpawnReason = reasonSessionCreated
+	for want, res := range map[string]Result{
+		`"refusal":"session"`: {ExitCode: ExitSubmitted, Outcome: outcomeSubmitted, Authorization: AuthorizationDenied, Refused: true},
+		`"refusal":"hook"`:    {ExitCode: ExitNonRetryable, Outcome: outcomeDenied, Authorization: AuthorizationDenied, Err: errors.New("no")},
+	} {
+		var buf bytes.Buffer
+		WriteLog(&buf, in, res)
+		for _, field := range []string{want, `"spawnReason":"session_created"`, `"authorization":"denied"`} {
+			if !strings.Contains(buf.String(), field) {
+				t.Fatalf("log misses %s: %s", field, buf.String())
+			}
+		}
+	}
+	var buf bytes.Buffer
+	WriteLog(&buf, input(), Result{ExitCode: ExitSubmitted, Outcome: outcomeSubmitted, Authorization: AuthorizationAllowed})
+	if strings.Contains(buf.String(), `"refusal"`) || strings.Contains(buf.String(), `"spawnReason"`) {
+		t.Fatalf("an allowed session without a reason logs neither field: %s", buf.String())
 	}
 }

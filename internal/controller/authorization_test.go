@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -32,6 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	selfhostedv1alpha1 "github.com/AhmadMasry/claude-self-hosted-environment-operator/api/v1alpha1"
+	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/builders"
 	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/metrics"
 	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/metrics/metricstest"
 )
@@ -59,6 +61,23 @@ func restrictedEnv(ns string, mode selfhostedv1alpha1.AuthorizationMode) *selfho
 	env := onDemandEnvObj(ns)
 	env.Spec.Authorization = accessListSpec(mode)
 	return env
+}
+
+// refusingInSession enforces an access list and delivers refusals in the session.
+func refusingInSession(ns string) *selfhostedv1alpha1.ClaudeEnvironment {
+	env := restrictedEnv(ns, selfhostedv1alpha1.AuthorizationEnforce)
+	env.Spec.Authorization.Refusal = selfhostedv1alpha1.RefusalInSession
+	return env
+}
+
+// startRefusedRunner creates the work order and the refusal runner the hook
+// would for bob, an account the access list refuses.
+func startRefusedRunner(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, order string) types.NamespacedName {
+	ExpectWithOffset(1, k8sClient.Create(ctx, hookWorkOrder(env, order))).To(Succeed())
+	r := ownedBy(runnerObj(env.Namespace, order), env)
+	r.Spec.AccountID, r.Spec.Refused = bob, true
+	ExpectWithOffset(1, k8sClient.Create(ctx, r)).To(Succeed())
+	return client.ObjectKeyFromObject(r)
 }
 
 // startRunner creates the work order and the ClaudeRunner the hook would for account.
@@ -229,6 +248,142 @@ var _ = Describe("Access list", func() {
 			e.Spec.Authorization.Mode = selfhostedv1alpha1.AuthorizationEnforce
 		})
 		Expect(expectStopped(ctx, key)).To(ContainSubstring("account " + bob + " is not on"))
+	})
+
+	It("reports a refusal in the session with a pod that never runs Claude", func() {
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, envSecret(ns, "environment-secret"))).To(Succeed())
+		Expect(k8sClient.Create(ctx, accessList(ns, alice))).To(Succeed())
+		env := refusingInSession(ns)
+		env.Spec.Runner.WrapperScript = &selfhostedv1alpha1.ConfigMapKeyRef{Name: "wrapper", Key: "wrapper.sh"}
+		Expect(k8sClient.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "wrapper", Namespace: ns},
+			Data: map[string]string{"wrapper.sh": "exec \"$@\""}})).To(Succeed())
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		key := startRefusedRunner(ctx, env, "order-refused")
+
+		pod := &corev1.Pod{}
+		Eventually(func() error { return k8sClient.Get(ctx, key, pod) }, timeout, interval).Should(Succeed())
+		Expect(pod.Labels).To(HaveKeyWithValue(selfhostedv1alpha1.LabelRefusal, "true"))
+		Expect(pod.Spec.InitContainers[0].Name).To(Equal(builders.RefusalInitContainerName))
+		Expect(pod.Spec.InitContainers[0].Image).To(Equal(testHookImage))
+		Expect(pod.Spec.InitContainers[0].Args).To(ConsistOf("--install-refusal", builders.RefusalInstallDir, ContainSubstring("account "+bob+" is not on")))
+		Expect(pod.Spec.Containers[0].Args).To(ContainElements("--exec-path", builders.RefusalMountPath+"/"+builders.RefusalWrapperName,
+			"--hooks-dir", builders.RefusalMountPath+"/"+builders.RefusalHooksDirName))
+		Expect(pod.Spec.Containers[0].Args).NotTo(ContainElement(ContainSubstring(builders.WrapperMountPath)), "the environment's own wrapper must not run")
+		Expect(pod.Spec.ActiveDeadlineSeconds).To(HaveValue(Equal(builders.RefusalDeadlineSeconds(env))))
+
+		By("letting the pod run: it is not a session to stop, also when the list changes")
+		setPodPhase(ctx, key, corev1.PodRunning, nil)
+		Eventually(runnerPhase(ctx, key), timeout, interval).Should(Equal(selfhostedv1alpha1.RunnerRunning))
+		setAccessList(ctx, ns, "# nobody")
+		Consistently(runnerPhase(ctx, key), "2s", interval).Should(Equal(selfhostedv1alpha1.RunnerRunning))
+		Expect(k8sClient.Get(ctx, key, &corev1.Pod{})).To(Succeed())
+
+		By("ending as Unauthorized once the pod has reported, however the pod itself exited")
+		setPodPhase(ctx, key, corev1.PodSucceeded, &corev1.ContainerStateTerminated{ExitCode: 0, FinishedAt: metav1.Now()})
+		Eventually(runnerPhase(ctx, key), timeout, interval).Should(Equal(selfhostedv1alpha1.RunnerFailed))
+		got := &selfhostedv1alpha1.ClaudeRunner{}
+		Expect(k8sClient.Get(ctx, key, got)).To(Succeed())
+		Expect(got.Status.Reason).To(Equal(selfhostedv1alpha1.ReasonUnauthorized))
+		Expect(got.Status.Message).To(ContainSubstring("account " + bob + " is not on"))
+		Consistently(func() error { return k8sClient.Get(ctx, key, &corev1.Pod{}) }, "2s", interval).Should(Succeed(), "the finished pod is kept until the TTL")
+		Expect(metricstest.RunnersTotal(ns, envName, metrics.OutcomeCreated)).To(Equal(1.0))
+		Expect(metricstest.RunnersTotal(ns, envName, metrics.OutcomeUnauthorized)).To(Equal(1.0))
+		Expect(metricstest.RunnersTotal(ns, envName, metrics.OutcomeFailed)).To(Equal(1.0))
+		Expect(metricstest.RunnersTotal(ns, envName, metrics.OutcomeSucceeded)).To(Equal(0.0))
+		Eventually(eventMessages(ctx, ns, selfhostedv1alpha1.ReasonUnauthorized), timeout, interval).Should(ContainElement(ContainSubstring("account " + bob + " is not on")))
+
+		By("giving the hook what it needs to count refusal runners, and saying so on the environment")
+		Eventually(func() ([]string, error) {
+			role := &rbacv1.Role{}
+			if err := k8sClient.Get(ctx, types.NamespacedName{Name: orchestratorObjName, Namespace: ns}, role); err != nil {
+				return nil, err
+			}
+			return role.Rules[1].Verbs, nil
+		}, timeout, interval).Should(ContainElement("list"))
+		Eventually(condition(ctx, client.ObjectKeyFromObject(env), selfhostedv1alpha1.ConditionAccessRestricted), timeout, interval).Should(
+			HaveField("Message", ContainSubstring("refusals are shown in the session")))
+	})
+
+	It("refuses a runner the hook refused even when its account is on the list by now", func() {
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, accessList(ns, alice, bob))).To(Succeed())
+		env := refusingInSession(ns)
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		key := startRefusedRunner(ctx, env, "order-late")
+
+		pod := &corev1.Pod{}
+		Eventually(func() error { return k8sClient.Get(ctx, key, pod) }, timeout, interval).Should(Succeed())
+		Expect(pod.Labels).To(HaveKeyWithValue(selfhostedv1alpha1.LabelRefusal, "true"))
+		Expect(pod.Spec.InitContainers[0].Args[2]).To(And(ContainSubstring("send a new message to try again"), Not(ContainSubstring(bob))))
+		Expect(pod.Spec.Containers[0].Args).To(ContainElement(builders.RefusalMountPath + "/" + builders.RefusalWrapperName))
+	})
+
+	It("says so when the refusal pod fails before it can report", func() {
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, accessList(ns, alice))).To(Succeed())
+		env := refusingInSession(ns)
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		key := startRefusedRunner(ctx, env, "order-oom")
+		pod := &corev1.Pod{}
+		Eventually(func() error { return k8sClient.Get(ctx, key, pod) }, timeout, interval).Should(Succeed())
+
+		// The installer is killed: the pod fails and its runner never starts.
+		pod.Status.Phase = corev1.PodFailed
+		pod.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: builders.RefusalInitContainerName,
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 137, Reason: "OOMKilled"}}}}
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: builders.RunnerContainerName,
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "PodInitializing"}}}}
+		Expect(k8sClient.Status().Update(ctx, pod)).To(Succeed())
+
+		Eventually(runnerPhase(ctx, key), timeout, interval).Should(Equal(selfhostedv1alpha1.RunnerFailed))
+		got := &selfhostedv1alpha1.ClaudeRunner{}
+		Expect(k8sClient.Get(ctx, key, got)).To(Succeed())
+		Expect(got.Status.Reason).To(Equal(selfhostedv1alpha1.ReasonUnauthorized))
+		Expect(got.Status.Message).To(And(ContainSubstring("account "+bob+" is not on"),
+			ContainSubstring("the refusal pod failed (pod failed: init container install-refusal exited with code 137 (OOMKilled))"),
+			ContainSubstring("the session may not show this")))
+	})
+
+	It("says so when a refusal pod never starts, and removes it", func() {
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, accessList(ns, alice))).To(Succeed())
+		env := refusingInSession(ns)
+		env.Spec.OnDemand.Orchestrator.ExpectedSpawnSeconds = 30
+		env.Spec.OnDemand.Orchestrator.HookTimeoutSeconds = 15
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		key := startRefusedRunner(ctx, env, "order-stuck")
+		pod := &corev1.Pod{}
+		Eventually(func() error { return k8sClient.Get(ctx, key, pod) }, timeout, interval).Should(Succeed())
+		Expect(pod.Spec.ActiveDeadlineSeconds).To(HaveValue(Equal(int64(30+180))), "the deadline follows the time a runner pod is given to start")
+		Eventually(runnerPhase(ctx, key), timeout, interval).Should(Equal(selfhostedv1alpha1.RunnerPending))
+
+		clock.Shift(2 * time.Minute)
+		DeferCleanup(func() { clock.Shift(0) })
+		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			cur := &selfhostedv1alpha1.ClaudeRunner{}
+			if err := k8sClient.Get(ctx, key, cur); err != nil {
+				return err
+			}
+			cur.Annotations = map[string]string{"test/spawn-deadline": "passed"}
+			return k8sClient.Update(ctx, cur)
+		})).To(Succeed())
+
+		Eventually(runnerPhase(ctx, key), timeout, interval).Should(Equal(selfhostedv1alpha1.RunnerFailed))
+		got := &selfhostedv1alpha1.ClaudeRunner{}
+		Expect(k8sClient.Get(ctx, key, got)).To(Succeed())
+		Expect(got.Status.Reason).To(Equal(selfhostedv1alpha1.ReasonSpawnTimeout))
+		Expect(got.Status.Message).To(And(HavePrefix("refusal pod did not start within 30 seconds"), ContainSubstring("was not shown in the session")))
+		Eventually(func() bool { return apierrors.IsNotFound(k8sClient.Get(ctx, key, &corev1.Pod{})) }, timeout, interval).Should(BeTrue())
+	})
+
+	It("starts nothing for an unlisted account whose runner is not marked refused, whatever the refusal setting", func() {
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, accessList(ns, alice))).To(Succeed())
+		env := refusingInSession(ns)
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		Expect(expectStopped(ctx, startRunner(ctx, env, "order-unmarked", bob))).To(ContainSubstring("account " + bob + " is not on"))
+		Expect(metricstest.RunnersTotal(ns, envName, metrics.OutcomeCreated)).To(Equal(0.0))
 	})
 
 	It("flags an environment key that another environment in the namespace also uses", func() {

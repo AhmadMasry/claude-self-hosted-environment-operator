@@ -50,5 +50,6 @@ spec:
   # to see who would be refused.
   # authorization:
   #   mode: Enforce
+  #   refusal: InSession      # the refused person's client stops and shows why; default AtSpawn starts nothing
   #   allowedAccountsFrom:
   #     configMapKeyRef: {name: platform-access, key: accounts}

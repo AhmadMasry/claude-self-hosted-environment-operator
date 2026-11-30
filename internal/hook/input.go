@@ -27,14 +27,18 @@ import (
 // Input is everything the hook reads from its environment. The account email
 // is deliberately not read: it is personally identifiable and never stored.
 type Input struct {
-	WorkOrderFile        string
-	OrderID              string
-	SessionID            string
-	SessionUUID          string
-	Attempt              int32
-	ClientPlatform       string
-	PrimaryRepoURL       string
-	AccountID            string
+	WorkOrderFile  string
+	OrderID        string
+	SessionID      string
+	SessionUUID    string
+	Attempt        int32
+	ClientPlatform string
+	PrimaryRepoURL string
+	AccountID      string
+	// SpawnReason is why Anthropic asked for a runner: session_created,
+	// requeued, runner_reported_failure and so on. Empty when the
+	// orchestrator does not pass it.
+	SpawnReason          string
 	Environment          string
 	Namespace            string
 	MaxConcurrentRunners int
@@ -64,6 +68,7 @@ func ParseEnv(getenv func(string) string) (Input, error) {
 		ClientPlatform: getenv("CLAUDE_RUNNER_CLIENT_PLATFORM"),
 		PrimaryRepoURL: getenv("CLAUDE_RUNNER_PRIMARY_REPO_URL"),
 		AccountID:      getenv("CLAUDE_RUNNER_ACCOUNT_ID"),
+		SpawnReason:    getenv("CLAUDE_RUNNER_SPAWN_REASON"),
 		Environment:    getenv(selfhostedv1alpha1.EnvHookEnvironment),
 		Namespace:      getenv(selfhostedv1alpha1.EnvHookNamespace),
 	}

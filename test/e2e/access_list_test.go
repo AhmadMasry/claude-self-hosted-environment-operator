@@ -20,6 +20,7 @@ limitations under the License.
 package e2e
 
 import (
+	"fmt"
 	"os/exec"
 	"strings"
 	"time"
@@ -56,7 +57,27 @@ func accessListSpecs() {
 			Expect(err).NotTo(HaveOccurred())
 		})
 		AfterAll(func() {
+			// A ClaudeRunner keeps a finalizer the manager removes. One left
+			// behind here would outlive the manager and block the removal of
+			// the CRDs when the suite undeploys it.
+			_, _ = kubectlACL("delete", "clauderunners", "--all", "--wait=true", "--timeout=120s")
 			_, _ = utils.Run(exec.Command("kubectl", "delete", "ns", aclNamespace, "--wait=false"))
+		})
+
+		// The suite's own failure dump covers the manager's namespace only.
+		AfterEach(func() {
+			if !CurrentSpecReport().Failed() {
+				return
+			}
+			for _, args := range [][]string{
+				{"get", "claudeenvironments,clauderunners,deployments,pods,roles", "-o", "wide"},
+				{"get", "events", "--sort-by=.lastTimestamp"},
+				{"logs", "deploy/open-orchestrator", "-c", "orchestrator", "--tail=40"},
+				{"logs", "deploy/closed-orchestrator", "-c", "orchestrator", "--tail=40"},
+			} {
+				out, err := kubectlACL(args...)
+				_, _ = fmt.Fprintf(GinkgoWriter, "---- kubectl -n %s %s\n%s\n%v\n", aclNamespace, strings.Join(args, " "), out, err)
+			}
 		})
 
 		It("starts a runner for an account on the list", func() {
@@ -122,6 +143,53 @@ func accessListSpecs() {
 				_, err := kubectlACL("get", "clauderunner", openRunner)
 				g.Expect(err).To(HaveOccurred())
 				g.Expect(err.Error()).To(Or(ContainSubstring("NotFound"), ContainSubstring("not found")))
+			}, time.Minute, 3*time.Second).Should(Succeed())
+		})
+
+		It("reports the refusal in the session when the environment asks for it", func() {
+			const refusedRunner = "closed-e2e-order-1"
+			sa := "system:serviceaccount:" + aclNamespace + ":closed-orchestrator"
+			_, err := kubectlACL("patch", "claudeenvironment", "closed", "--type=merge", "-p",
+				`{"spec":{"authorization":{"refusal":"InSession"},"runner":{"env":[{"name":"STUB_RUN_SESSION_START","value":"1"}]}}}`)
+			Expect(err).NotTo(HaveOccurred())
+			By("granting the hook the count it needs before it runs again")
+			Eventually(func(g Gomega) {
+				out, _ := kubectlACL("auth", "can-i", "list", "clauderunners.claude.cloudeng.ps", "--as", sa)
+				g.Expect(strings.TrimSpace(out)).To(Equal("yes"))
+			}, time.Minute, 2*time.Second).Should(Succeed())
+			_, err = kubectlACL("rollout", "restart", "deploy/closed-orchestrator")
+			Expect(err).NotTo(HaveOccurred())
+			_, err = kubectlACL("rollout", "status", "deploy/closed-orchestrator", "--timeout=180s")
+			Expect(err).NotTo(HaveOccurred())
+
+			By("answering the refused account with a refusal runner instead of a refusal in the hook")
+			Eventually(func(g Gomega) {
+				out, err := kubectlACL("get", "clauderunner", refusedRunner, "-o", "jsonpath={.spec.refused}/{.status.phase}/{.status.reason}")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(strings.TrimSpace(out)).To(Equal("true/Failed/Unauthorized"))
+			}, 3*time.Minute, 3*time.Second).Should(Succeed())
+			out, err := kubectlACL("get", "clauderunner", refusedRunner, "-o", "jsonpath={.status.message}")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(out).To(ContainSubstring("account user_e2e is not on this self-hosted environment's access list"))
+
+			By("running the operator's refusal, not Claude, at checkout and as the wrapper")
+			out, err = kubectlACL("get", "pod", refusedRunner, "-o",
+				`jsonpath={.metadata.labels.claude\.cloudeng\.ps/refusal}/{.spec.initContainers[0].name}/{.spec.initContainers[0].image}/{.status.phase}`)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(strings.TrimSpace(out)).To(Equal("true/install-refusal/" + managerImage + "/Succeeded"))
+			logs, err := kubectlACL("logs", refusedRunner, "-c", "runner")
+			Expect(err).NotTo(HaveOccurred())
+			const denial = "exited 1: Access denied: account user_e2e is not on this self-hosted environment's access list"
+			Expect(logs).To(ContainSubstring("stub-runner: checkout " + denial))
+			Expect(logs).To(ContainSubstring("stub-runner: wrapper " + denial))
+
+			By("recording how the refusal was delivered")
+			Eventually(func(g Gomega) {
+				logs, err := kubectlACL("logs", "deploy/closed-orchestrator", "-c", "orchestrator")
+				g.Expect(err).NotTo(HaveOccurred())
+				g.Expect(logs).To(ContainSubstring(`"refusal":"session"`))
+				g.Expect(logs).To(ContainSubstring(`"spawnReason":"session_created"`))
+				g.Expect(logs).To(ContainSubstring("hook run 2 exit 0"))
 			}, time.Minute, 3*time.Second).Should(Succeed())
 		})
 	})

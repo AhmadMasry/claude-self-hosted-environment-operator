@@ -16,7 +16,9 @@ limitations under the License.
 
 // Command spawn-runner is the orchestrator's spawn-runner hook. It also serves
 // as its own installer (--install) and as the orchestrator readiness probe
-// (--probe-connected) so the user's image needs no extra tooling.
+// (--probe-connected) so the user's image needs no extra tooling. In a refusal
+// pod it is installed under two more names (--install-refusal) and, started
+// under either, reports the refusal to the session and fails.
 package main
 
 import (
@@ -36,8 +38,21 @@ import (
 var version = "dev"
 
 func main() {
+	if hook.IsRefusalCommand(os.Args[0]) {
+		self, err := os.Executable()
+		if err != nil {
+			self = os.Args[0]
+		}
+		os.Exit(hook.Refuse(os.Stderr, self))
+	}
 	args := os.Args[1:]
 	switch {
+	case len(args) == 3 && args[0] == "--install-refusal":
+		if err := hook.InstallRefusal(args[1], args[2]); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			os.Exit(1)
+		}
+		return
 	case len(args) == 2 && args[0] == "--install":
 		if err := hook.Install(args[1]); err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)

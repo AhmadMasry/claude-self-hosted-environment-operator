@@ -98,6 +98,14 @@ spec:
               primaryRepoURL:
                 description: PrimaryRepoURL is the primary repository URL from CLAUDE_RUNNER_PRIMARY_REPO_URL.
                 type: string
+              refused:
+                description: |-
+                  Refused is set by the hook when the environment's access list refuses
+                  the session's creator and the environment delivers refusals in the
+                  session (authorization.refusal: InSession). The runner's pod never
+                  starts Claude: it reports the refusal to the session and exits, and the
+                  runner ends as Failed with reason Unauthorized.
+                type: boolean
               sessionID:
                 description: SessionID is the session ID from CLAUDE_RUNNER_SESSION_ID.
                 type: string

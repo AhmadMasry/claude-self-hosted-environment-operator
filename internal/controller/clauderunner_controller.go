@@ -61,11 +61,19 @@ type ClaudeRunnerReconciler struct {
 	Reader   client.Reader
 	Scheme   *runtime.Scheme
 	Recorder record.EventRecorder
+	// HookImage is the operator's own image. The init container of a refusal
+	// pod copies the binary that reports the refusal from it.
+	HookImage string
 	// Clock is the time source; nil means time.Now.
 	Clock Clock
 }
 
 func (r *ClaudeRunnerReconciler) now() time.Time { return tick(r.Clock) }
+
+// refusalFallback is the reason a refusal pod reports when the access list no
+// longer refuses the account the hook refused. The hook's decision stands for
+// this work order; a new message is checked again.
+const refusalFallback = "this session's account was not on this self-hosted environment's access list when the session was requested; send a new message to try again"
 
 // +kubebuilder:rbac:groups=claude.cloudeng.ps,resources=clauderunners,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=claude.cloudeng.ps,resources=clauderunners/status,verbs=get;update;patch
@@ -120,7 +128,10 @@ func (r *ClaudeRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 func (r *ClaudeRunnerReconciler) reconcile(ctx context.Context, runner *selfhostedv1alpha1.ClaudeRunner) (ctrl.Result, error) {
 	if runner.Status.Phase.IsTerminal() {
-		if runner.Status.Reason == selfhostedv1alpha1.ReasonSpawnTimeout || runner.Status.Reason == selfhostedv1alpha1.ReasonUnauthorized {
+		stopped := runner.Status.Reason == selfhostedv1alpha1.ReasonSpawnTimeout ||
+			// A refused runner's pod ended by itself and is kept until the TTL.
+			(runner.Status.Reason == selfhostedv1alpha1.ReasonUnauthorized && !runner.Spec.Refused)
+		if stopped {
 			// The pass that stopped the runner may have failed to delete the pod.
 			if _, err := r.deleteOwnPod(ctx, runner); err != nil {
 				return ctrl.Result{}, err
@@ -139,34 +150,12 @@ func (r *ClaudeRunnerReconciler) reconcile(ctx context.Context, runner *selfhost
 	}
 	wasRunning := runner.Status.Phase == selfhostedv1alpha1.RunnerRunning
 	hadPod := runner.Status.PodName != ""
-	var pod *corev1.Pod
-	if !hadPod {
-		if msg := ownerMismatch(runner, env); msg != "" {
-			r.fail(runner, selfhostedv1alpha1.ReasonEnvironmentMismatch, msg)
-			return ctrl.Result{}, nil
-		}
-		if res, stopped, aerr := r.checkAccess(ctx, env, runner); stopped || aerr != nil {
-			return res, aerr
-		}
-		if res, wait, werr := r.awaitWorkOrder(ctx, env, runner); wait || werr != nil {
-			return res, werr
-		}
-		r.auditAccess(ctx, env, runner)
-		if pod, err = r.createPod(ctx, env, runner); err != nil || pod == nil {
-			return ctrl.Result{}, err
-		}
-	} else {
-		if pod, err = r.existingPod(ctx, runner); err != nil {
-			return ctrl.Result{}, err
-		}
-		if pod == nil {
-			// Never re-create: the pod carried a single-use work order.
-			r.fail(runner, lostReason(runner.Status.Reason), fmt.Sprintf("runner pod %s disappeared before it finished", runner.Status.PodName))
-			return ctrl.Result{}, nil
-		}
+	pod, res, err := r.podFor(ctx, env, runner)
+	if pod == nil || err != nil {
+		return res, err
 	}
 	ph := derivePhase(pod, r.now())
-	if hadPod && !ph.Phase.IsTerminal() {
+	if hadPod && !ph.Phase.IsTerminal() && !runner.Spec.Refused {
 		// A session that is still running ends when its account leaves the
 		// list. A pod that has already finished keeps its own outcome.
 		if res, stopped, aerr := r.checkAccess(ctx, env, runner); stopped || aerr != nil {
@@ -176,6 +165,20 @@ func (r *ClaudeRunnerReconciler) reconcile(ctx context.Context, runner *selfhost
 	runner.Status.PodName = runner.Name
 	if ph.StartedAt != nil {
 		runner.Status.StartedAt = ph.StartedAt
+	}
+	if runner.Spec.Refused && ph.Phase.IsTerminal() {
+		// The pod's whole job was to report the refusal. However it ended,
+		// the runner is one the access list refused.
+		runner.Status.FinishedAt = ph.FinishedAt
+		msg := pod.Annotations[selfhostedv1alpha1.AnnotationRefusalMessage]
+		if msg == "" {
+			msg = refusalFallback
+		}
+		if ph.Phase == selfhostedv1alpha1.RunnerFailed {
+			// The runner exits 0 once it has reported a failed session.
+			msg += "; the refusal pod failed (" + ph.Message + "), so the session may not show this"
+		}
+		return r.conclude(ctx, runner, selfhostedv1alpha1.ReasonUnauthorized, msg, metrics.OutcomeUnauthorized, false)
 	}
 	if ph.Phase == selfhostedv1alpha1.RunnerFailed {
 		runner.Status.FinishedAt = ph.FinishedAt
@@ -193,8 +196,11 @@ func (r *ClaudeRunnerReconciler) reconcile(ctx context.Context, runner *selfhost
 			return ctrl.Result{RequeueAfter: deadline.Sub(now) + time.Second}, nil
 		}
 		msg := fmt.Sprintf("pod did not start within %d seconds (%s: %s)", spawnSeconds(env), ph.Reason, ph.Message)
+		if runner.Spec.Refused {
+			msg = "refusal " + msg + "; the refusal was not shown in the session"
+		}
 		logf.FromContext(ctx).Info("Runner spawn timed out", "pod", pod.Name)
-		return r.stop(ctx, runner, selfhostedv1alpha1.ReasonSpawnTimeout, msg, metrics.OutcomeSpawnTimeout)
+		return r.conclude(ctx, runner, selfhostedv1alpha1.ReasonSpawnTimeout, msg, metrics.OutcomeSpawnTimeout, true)
 	case selfhostedv1alpha1.RunnerRunning:
 		if !wasRunning {
 			metrics.ObserveSpawn(runner.Namespace, runner.Spec.EnvironmentRef.Name, spawnDuration(runner, pod, r.now()))
@@ -210,11 +216,53 @@ func (r *ClaudeRunnerReconciler) reconcile(ctx context.Context, runner *selfhost
 	}
 }
 
-// stop fails the runner with reason and deletes its pod, counting outcome next
-// to the failure. Failed is stored before the pod goes and counted only once
-// stored, so neither a lost update here nor one after the delete counts it
-// twice: every later pass sees a terminal runner.
-func (r *ClaudeRunnerReconciler) stop(ctx context.Context, runner *selfhostedv1alpha1.ClaudeRunner, reason, msg, outcome string) (ctrl.Result, error) {
+// podFor returns the runner's pod: the one recorded in its status, or a new
+// one once the runner has passed the checks that come before a pod exists. A
+// nil pod means the caller returns res and err: the runner is waiting, was
+// failed, or the pass hit an error.
+func (r *ClaudeRunnerReconciler) podFor(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment,
+	runner *selfhostedv1alpha1.ClaudeRunner) (*corev1.Pod, ctrl.Result, error) {
+	if runner.Status.PodName != "" {
+		pod, err := r.existingPod(ctx, runner)
+		if err == nil && pod == nil {
+			// Never re-create: the pod carried a single-use work order.
+			r.fail(runner, lostReason(runner.Status.Reason), fmt.Sprintf("runner pod %s disappeared before it finished", runner.Status.PodName))
+		}
+		return pod, ctrl.Result{}, err
+	}
+	if msg := ownerMismatch(runner, env); msg != "" {
+		r.fail(runner, selfhostedv1alpha1.ReasonEnvironmentMismatch, msg)
+		return nil, ctrl.Result{}, nil
+	}
+	// A refused runner is past the check: the hook refused its account, and
+	// all its pod does is report that to the session.
+	if !runner.Spec.Refused {
+		if res, stopped, err := r.checkAccess(ctx, env, runner); stopped || err != nil {
+			return nil, res, err
+		}
+	}
+	if runner.Spec.Refused && r.HookImage == "" {
+		// Nothing to report the refusal with: the runner is refused all the same.
+		res, err := r.conclude(ctx, runner, selfhostedv1alpha1.ReasonUnauthorized,
+			"the access list refused this session's account; the refusal could not be shown in the session, because the operator has no image of its own configured (--hook-image)",
+			metrics.OutcomeUnauthorized, false)
+		return nil, res, err
+	}
+	if res, wait, err := r.awaitWorkOrder(ctx, env, runner); wait || err != nil {
+		return nil, res, err
+	}
+	if !runner.Spec.Refused {
+		r.auditAccess(ctx, env, runner)
+	}
+	pod, err := r.createPod(ctx, env, runner)
+	return pod, ctrl.Result{}, err
+}
+
+// conclude fails the runner with reason, counting outcome next to the
+// failure, and deletes its pod when deletePod is set. Failed is stored before
+// anything else and counted only once stored, so a lost update never counts
+// it twice: every later pass sees a terminal runner.
+func (r *ClaudeRunnerReconciler) conclude(ctx context.Context, runner *selfhostedv1alpha1.ClaudeRunner, reason, msg, outcome string, deletePod bool) (ctrl.Result, error) {
 	r.markFailed(runner, reason, msg)
 	if err := r.Status().Update(ctx, runner); err != nil {
 		if apierrors.IsConflict(err) {
@@ -225,8 +273,10 @@ func (r *ClaudeRunnerReconciler) stop(ctx context.Context, runner *selfhostedv1a
 	metrics.CountRunner(runner.Namespace, runner.Spec.EnvironmentRef.Name, metrics.OutcomeFailed)
 	metrics.CountRunner(runner.Namespace, runner.Spec.EnvironmentRef.Name, outcome)
 	r.Recorder.Event(runner, corev1.EventTypeWarning, reason, msg)
-	if _, err := r.deleteOwnPod(ctx, runner); err != nil {
-		return ctrl.Result{}, err
+	if deletePod {
+		if _, err := r.deleteOwnPod(ctx, runner); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	return r.expire(ctx, runner)
 }
@@ -269,7 +319,7 @@ func (r *ClaudeRunnerReconciler) checkAccess(ctx context.Context, env *selfhoste
 	}
 	logf.FromContext(ctx).Info("Access list refuses the runner",
 		"accountID", redact.String(runner.Spec.AccountID), "podExists", runner.Status.PodName != "")
-	res, err = r.stop(ctx, runner, selfhostedv1alpha1.ReasonUnauthorized, d.Message, metrics.OutcomeUnauthorized)
+	res, err = r.conclude(ctx, runner, selfhostedv1alpha1.ReasonUnauthorized, d.Message, metrics.OutcomeUnauthorized, true)
 	return res, true, err
 }
 
@@ -424,11 +474,17 @@ func (r *ClaudeRunnerReconciler) createPod(ctx context.Context, env *selfhostedv
 	if !apierrors.IsNotFound(err) {
 		return nil, err
 	}
-	hostConfigKeys, err := r.hostConfigKeys(ctx, env)
-	if err != nil {
-		return nil, err
+	kind := "runner"
+	if runner.Spec.Refused {
+		kind = "refusal"
+		pod = r.refusalPod(ctx, env, runner)
+	} else {
+		hostConfigKeys, err := r.hostConfigKeys(ctx, env)
+		if err != nil {
+			return nil, err
+		}
+		pod = builders.OnDemandRunnerPod(env, runner, builders.ConfigHash(env, nil, nil), hostConfigKeys)
 	}
-	pod = builders.OnDemandRunnerPod(env, runner, builders.ConfigHash(env, nil, nil), hostConfigKeys)
 	if err := controllerutil.SetControllerReference(runner, pod, r.Scheme); err != nil {
 		return nil, err
 	}
@@ -448,10 +504,30 @@ func (r *ClaudeRunnerReconciler) createPod(ctx context.Context, env *selfhostedv
 		}
 		return r.adopt(runner, existing), nil
 	}
-	logf.FromContext(ctx).Info("Created runner pod", "pod", pod.Name)
+	logf.FromContext(ctx).Info("Created "+kind+" pod", "pod", pod.Name)
 	metrics.CountRunner(runner.Namespace, runner.Spec.EnvironmentRef.Name, metrics.OutcomeCreated)
-	r.Recorder.Event(runner, corev1.EventTypeNormal, "PodCreated", "created runner pod "+pod.Name)
+	r.Recorder.Event(runner, corev1.EventTypeNormal, "PodCreated", "created "+kind+" pod "+pod.Name)
 	return pod, nil
+}
+
+// refusalPod builds the pod of a refused runner: it reports why the access
+// list refused the account and never runs Claude. The reason is read from the
+// list as it is now; when it cannot be read, or no longer refuses the account,
+// the pod reports a general reason instead: only its wording depends on the
+// list, the refusal was decided by the hook.
+func (r *ClaudeRunnerReconciler) refusalPod(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment,
+	runner *selfhostedv1alpha1.ClaudeRunner) *corev1.Pod {
+	msg := refusalFallback
+	if env.Spec.Authorization != nil {
+		d, err := authz.Check(ctx, r.Reader, env, runner.Spec.AccountID)
+		switch {
+		case err != nil:
+			logf.FromContext(ctx).Error(err, "Failed to read the access list for the refusal's wording, using a general reason")
+		case !d.Allowed:
+			msg = d.Message
+		}
+	}
+	return builders.RefusalRunnerPod(env, runner, builders.ConfigHash(env, nil, nil), r.HookImage, msg)
 }
 
 // adopt returns pod when runner controls it, and otherwise fails the runner
