@@ -516,4 +516,76 @@ var _ = Describe("ClaudeEnvironment protected warm pool", func() {
 		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) { e.Spec.Runner.NetworkPolicy.Enabled = false })
 		Eventually(gone(checkKey, &networkingv1.NetworkPolicy{}), timeout, interval).Should(BeTrue())
 	})
+
+	// liveStandby starts a standby runner on the pool and waits for its pod.
+	liveStandby := func(key types.NamespacedName, order string) types.NamespacedName {
+		env := &selfhostedv1alpha1.ClaudeEnvironment{}
+		ExpectWithOffset(1, k8sClient.Get(ctx, key, env)).To(Succeed())
+		rk := startStandby(ctx, env, order)
+		EventuallyWithOffset(1, func() error { return k8sClient.Get(ctx, rk, &corev1.Pod{}) }, timeout, interval).Should(Succeed())
+		setPodPhase(ctx, rk, corev1.PodRunning, nil)
+		EventuallyWithOffset(1, runnerPhase(ctx, rk), timeout, interval).Should(Equal(selfhostedv1alpha1.RunnerRunning))
+		return rk
+	}
+	present := func(key types.NamespacedName, obj client.Object) func() error {
+		return func() error { return k8sClient.Get(ctx, key, obj) }
+	}
+	// expectRunnerRBACKept checks for a while that the runner ServiceAccount, Role and RoleBinding stay.
+	expectRunnerRBACKept := func(key types.NamespacedName) {
+		ConsistentlyWithOffset(1, func(g Gomega) {
+			for _, obj := range []client.Object{&corev1.ServiceAccount{}, &rbacv1.Role{}, &rbacv1.RoleBinding{}} {
+				g.Expect(k8sClient.Get(ctx, key, obj)).To(Succeed(), "%T", obj)
+			}
+		}, "2s", interval).Should(Succeed())
+	}
+	finish := func(rk types.NamespacedName) {
+		setPodPhase(ctx, rk, corev1.PodSucceeded, &corev1.ContainerStateTerminated{ExitCode: 0, FinishedAt: metav1.Now()})
+		EventuallyWithOffset(1, runnerPhase(ctx, rk), timeout, interval).Should(Equal(selfhostedv1alpha1.RunnerSucceeded))
+	}
+
+	It("keeps the runner ServiceAccount, Role and RoleBinding at minIdle 0 while a standby runner has not ended, and removes them once the last standby runner has ended", func() {
+		ns := newNamespace(ctx)
+		key := createPool(ns, nil)
+		first, second := liveStandby(key, "order-standby-1"), liveStandby(key, "order-standby-2")
+
+		By("keeping them at minIdle 0 while a standby runner has not ended")
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) { e.Spec.OnDemand.Orchestrator.MinIdle = 0 })
+		expectRunnerRBACKept(runnerKey(ns))
+		finish(first)
+		expectRunnerRBACKept(runnerKey(ns))
+
+		By("removing them once the last standby runner has ended")
+		finish(second)
+		expectRunnerRBACGone(runnerKey(ns))
+	})
+
+	It("keeps the check's NetworkPolicy under the same condition", func() {
+		ns := newNamespace(ctx)
+		key := createPool(ns, func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Runner.NetworkPolicy = &selfhostedv1alpha1.NetworkPolicySpec{Enabled: true, EgressCIDRs: []string{testEgressCIDR}}
+		})
+		checkKey := types.NamespacedName{Name: envName + "-egress-apiserver-check", Namespace: ns}
+		Eventually(present(checkKey, &networkingv1.NetworkPolicy{}), timeout, interval).Should(Succeed())
+		rk := liveStandby(key, "order-standby-np")
+
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) { e.Spec.OnDemand.Orchestrator.MinIdle = 0 })
+		Consistently(present(checkKey, &networkingv1.NetworkPolicy{}), "2s", interval).Should(Succeed())
+		finish(rk)
+		Eventually(gone(checkKey, &networkingv1.NetworkPolicy{}), timeout, interval).Should(BeTrue())
+	})
+
+	It("still removes them at once when the access list is removed", func() {
+		ns := newNamespace(ctx)
+		key := createPool(ns, func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Runner.NetworkPolicy = &selfhostedv1alpha1.NetworkPolicySpec{Enabled: true, EgressCIDRs: []string{testEgressCIDR}}
+		})
+		checkKey := types.NamespacedName{Name: envName + "-egress-apiserver-check", Namespace: ns}
+		Eventually(present(checkKey, &networkingv1.NetworkPolicy{}), timeout, interval).Should(Succeed())
+		rk := liveStandby(key, "order-standby-unlisted")
+
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) { e.Spec.Authorization = nil })
+		expectRunnerRBACGone(runnerKey(ns))
+		Eventually(gone(checkKey, &networkingv1.NetworkPolicy{}), timeout, interval).Should(BeTrue())
+		Expect(runnerPhase(ctx, rk)()).To(Equal(selfhostedv1alpha1.RunnerRunning), "the standby runner had not ended")
+	})
 })

@@ -279,7 +279,11 @@ func (r *ClaudeEnvironmentReconciler) reconcileNetworkPolicy(ctx context.Context
 	}
 	// The pods that run the access check reach the API server too; a warm
 	// pool's on-demand pods stay without the route.
-	if builders.RunsAccessCheck(env) {
+	keep, err := r.needsRunnerAccess(ctx, env)
+	if err != nil {
+		return r.applyFailed(env, pass, "NetworkPolicy", err)
+	}
+	if keep {
 		err = r.apply(ctx, env, builders.AccessCheckNetworkPolicy(env, obj))
 	} else {
 		err = r.deleteIfOwned(ctx, env, check)
@@ -706,14 +710,47 @@ func (r *ClaudeEnvironmentReconciler) applyOrchestratorRBAC(ctx context.Context,
 	return nil
 }
 
+// needsRunnerAccess reports whether the pods that run the access check need
+// their ServiceAccount, Role, RoleBinding and NetworkPolicy: while the
+// environment has an access list and either runs the check
+// (builders.RunsAccessCheck) or still has a standby runner that has not
+// ended. A standby runner's pod keeps the check when minIdle drops to 0, so
+// its rights stay until it ends. The environment is reconciled when one of its
+// runners changes phase or is deleted.
+func (r *ClaudeEnvironmentReconciler) needsRunnerAccess(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment) (bool, error) {
+	if env.Spec.Authorization == nil {
+		return false, nil
+	}
+	if builders.RunsAccessCheck(env) {
+		return true, nil
+	}
+	if env.Spec.OnDemand == nil {
+		return false, nil
+	}
+	list := &selfhostedv1alpha1.ClaudeRunnerList{}
+	if err := r.List(ctx, list, client.InNamespace(env.Namespace), client.MatchingLabels{selfhostedv1alpha1.LabelEnvironment: env.Name}); err != nil {
+		return false, fmt.Errorf("list standby runners: %w", err)
+	}
+	for i := range list.Items {
+		if list.Items[i].Spec.Standby && !list.Items[i].Status.Phase.IsTerminal() {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 // reconcileRunnerRBAC gives the pods that run the access check their
-// ServiceAccount, Role and RoleBinding when builders.RunsAccessCheck(env), and
+// ServiceAccount, Role and RoleBinding while needsRunnerAccess holds, and
 // otherwise removes the ones the environment owns. The ServiceAccount is the
 // operator's only while the pod template names none of its own; one left from
 // before is removed.
 func (r *ClaudeEnvironmentReconciler) reconcileRunnerRBAC(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass) error {
 	om := metav1.ObjectMeta{Name: builders.RunnerRBACName(env), Namespace: env.Namespace}
-	if !builders.RunsAccessCheck(env) {
+	keep, err := r.needsRunnerAccess(ctx, env)
+	if err != nil {
+		return err
+	}
+	if !keep {
 		for _, obj := range []client.Object{&rbacv1.RoleBinding{ObjectMeta: om}, &rbacv1.Role{ObjectMeta: om}, &corev1.ServiceAccount{ObjectMeta: om}} {
 			if err := r.deleteIfOwned(ctx, env, obj); err != nil {
 				return err
