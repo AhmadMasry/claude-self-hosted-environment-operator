@@ -195,6 +195,46 @@ var _ = Describe("Admission policy runner-locks", Ordered, func() {
 		expectDenied(unbound.Create(ctx, lock(string(pod.UID), pod.Name, ownerOf(pod.Name, pod.UID))))
 	})
 
+	It("rejects an owner reference with the pod's name and UID but another kind or apiVersion", func() {
+		secret := ownerOf(pod.Name, pod.UID)
+		secret.Kind = "Secret"
+		apps := ownerOf(pod.Name, pod.UID)
+		apps.APIVersion = "apps/v1"
+		for _, owner := range []metav1.OwnerReference{secret, apps} {
+			expectDenied(podClient.Create(ctx, lock(string(pod.UID), pod.Name, owner)))
+		}
+	})
+
+	It("rejects a pod-bound token of a ServiceAccount in another namespace", func() {
+		const otherNS = "lock-policy-other"
+		Expect(k8sClient.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: otherNS}})).To(Succeed())
+		otherSA := &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: runnerSA, Namespace: otherNS}}
+		Expect(k8sClient.Create(ctx, otherSA)).To(Succeed())
+		By("giving it the rights in the lock's namespace, so that only the policy can refuse it")
+		Expect(k8sClient.Create(ctx, &rbacv1.RoleBinding{
+			ObjectMeta: metav1.ObjectMeta{Name: runnerSA + "-other", Namespace: ns},
+			RoleRef:    rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: "Role", Name: runnerSA},
+			Subjects:   []rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: otherSA.Name, Namespace: otherNS}},
+		})).To(Succeed())
+		otherPod := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "prod-runner-other", Namespace: otherNS},
+			Spec: corev1.PodSpec{
+				ServiceAccountName: otherSA.Name,
+				Containers:         []corev1.Container{{Name: builders.RunnerContainerName, Image: runnerImage}},
+			},
+		}
+		Expect(k8sClient.Create(ctx, otherPod)).To(Succeed())
+		bound := ownerOf(otherPod.Name, otherPod.UID)
+		req := &authenticationv1.TokenRequest{Spec: authenticationv1.TokenRequestSpec{
+			ExpirationSeconds: ptr.To[int64](600),
+			BoundObjectRef:    &authenticationv1.BoundObjectReference{Kind: bound.Kind, APIVersion: bound.APIVersion, Name: bound.Name, UID: bound.UID},
+		}}
+		Expect(k8sClient.SubResource("token").Create(ctx, otherSA, req)).To(Succeed())
+		Expect(req.Status.Token).NotTo(BeEmpty(), "the TokenRequest returned no token")
+
+		expectDenied(clientFor(req.Status.Token).Create(ctx, lock(string(otherPod.UID), otherPod.Name, ownerOf(otherPod.Name, otherPod.UID))))
+	})
+
 	It("does not apply to a user that is not a ServiceAccount", func() {
 		Expect(k8sClient.Create(ctx, lock("any-name", "any"))).To(Succeed())
 	})
