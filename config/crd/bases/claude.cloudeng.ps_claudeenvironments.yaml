@@ -7019,6 +7019,15 @@ spec:
                 a standby runner serves whoever dispatches next'
               rule: '!has(self.authorization) || !has(self.onDemand) || !has(self.onDemand.orchestrator.minIdle)
                 || self.onDemand.orchestrator.minIdle == 0'
+            - message: 'authorization cannot be combined with --lock-to-account (runner.settings.lockToAccount,
+                runner.extraArgs or SELF_HOSTED_RUNNER_LOCK_TO_ACCOUNT in runner.env):
+                a pre-locked runner serves one account, so the list could act on that
+                account only'
+              rule: '!has(self.authorization) || ((!has(self.runner.settings.lockToAccount)
+                || size(self.runner.settings.lockToAccount) == 0) && (!has(self.runner.extraArgs)
+                || !self.runner.extraArgs.exists(a, a == ''--lock-to-account'' ||
+                a.startsWith(''--lock-to-account=''))) && (!has(self.runner.env) ||
+                !self.runner.env.exists(e, e.name == ''SELF_HOSTED_RUNNER_LOCK_TO_ACCOUNT'')))'
           status:
             description: ClaudeEnvironmentStatus defines the observed state of ClaudeEnvironment.
             properties:
