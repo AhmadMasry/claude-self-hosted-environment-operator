@@ -176,7 +176,7 @@ The list shows Mode, Ready, Replicas and Age. Conditions on `.status.conditions`
 | `Progressing` | A rollout or scale change is under way |
 | `Degraded` | Something needs attention, for example `ConfigMapMissing`, `GracePeriodTooShort`, `RunnerFailedStart`, `HookImageUnset` |
 | `SecretOnRunners` | The Secret is mounted on runner pods; `False/OnDemandSecretOnOrchestrator` in on-demand mode |
-| `AccessRestricted` | Present with `spec.authorization`: `True/AccessListEnforced` when only listed accounts run, `False/AccessListAudited` in Audit mode, `False/AccessCheckPending` while a fixed fleet still has runner pods without the access check |
+| `AccessRestricted` | Present with `spec.authorization`: `True/AccessListEnforced` when only listed accounts run, `False/AccessListAudited` in Audit mode, `False/AccessCheckPending` in Enforce mode while a fixed fleet still has runner pods without the access check |
 
 ## Configuration notes
 

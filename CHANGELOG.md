@@ -56,9 +56,9 @@ All notable changes to this project are recorded here. The format follows
 
 - The init containers that install the operator's binary (`install-hook`, `install-refusal` and the new
   `install-access-check`) could be OOMKilled under their default 32Mi memory limit when the node's disk was
-  busy. A refusal pod or a standby pod whose installer was killed was lost; an orchestrator pod restarted
-  it. The copy is now written in chunks and synced to
-  disk; the defaults are unchanged. This also affects on-demand environments of earlier versions.
+  busy. The kubelet retried the installer of an orchestrator pod (its restart policy is Always), while a
+  standby or refusal pod whose installer was killed was lost. The copy is now written in chunks
+  and synced to disk; the defaults are unchanged. The defect is present in earlier versions too.
 
 ## [0.5.0] - 2026-11-30
 

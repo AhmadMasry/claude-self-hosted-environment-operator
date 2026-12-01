@@ -237,7 +237,11 @@ There is no `list`, `update`, `patch` or `delete`, and nothing on Pods or Secret
 `<env>-runner` is bound to the ServiceAccount the runner pods use: `podTemplate.serviceAccountName`
 when the environment names one, else a ServiceAccount `<env>-runner` the operator creates. The
 namespace's `default` ServiceAccount is never given these rights: a pod template that names
-`default` counts as naming none, and its pods run as `<env>-runner`.
+`default` counts as naming none, and its pods run as `<env>-runner`. A ServiceAccount the pod
+template names keeps whatever else is bound to it, and the check mounts its token into the pod,
+whatever `automountServiceAccountToken` says, where session code can read it. Such a ServiceAccount
+should therefore hold no other Kubernetes rights; the rights in the table above are the whole of
+the token's rights only for the `<env>-runner` ServiceAccount the operator creates.
 
 These objects, and the NetworkPolicy of section 4.4, exist while the environment has an access
 list and either runs the check or still has a standby runner that has not ended. Scaling a pool
@@ -258,7 +262,8 @@ The policy needs Kubernetes 1.30, like the existing two, and follows the same sw
 (`admissionPolicy.enabled`). Without it, RBAC alone lets a runner pod create a lock under any
 name. What still holds then: a pod cannot change its own lock, which exists before its session
 code runs; it cannot list locks or pods, so it does not know another pod's UID; and the operator
-ignores and removes a lock whose name is not the UID of a live runner pod. What is lost: the API
+ignores a lock whose name is not the UID of a live runner pod, and removes it when it carries the
+environment's label. What is lost: the API
 server no longer proves who wrote a lock. The docs will say to keep the policy on for protected
 fleets and pools.
 
@@ -453,7 +458,8 @@ without edits, and the real-environment on-demand test is re-run before release.
 | Member not on the list | Run a session | The check refuses before Claude starts; none of their code runs | Their repository is cloned into the pod first |
 | Member not on the list | Use up capacity with many sessions | `maxConcurrentRunners` caps a pool's pods | Each attempt occupies a runner for about 20 s and Anthropic repeats it (section 8) |
 | Listed member's session code | Write a lock for another pod | Admission policy; lock names are pod UIDs, which it cannot list | Nothing, with the policy on |
-| Listed member's session code | Change or delete its own lock, so a later removal is missed | The lock is immutable and written before Claude starts; no update or delete right | Nothing |
+| Listed member's session code | Change or delete its own lock, so a later removal is missed | The lock is immutable and written before Claude starts; the `<env>-runner` token has no update or delete right | Nothing, unless a ServiceAccount named in the pod template holds such a right through another binding |
+| Listed member's session code | Use any other right of the pod's token | With `<env>-runner`, the token has no other right | A ServiceAccount the pod template names brings every right bound to it, since the check mounts its token: give it no other Kubernetes rights (section 4.3) |
 | Listed member's session code | Read the access list | Allowed: it holds the right the check needs | Sessions can see the listed account IDs. They are not email addresses |
 | Listed member's session code | Leave something in the pod for the next owner | One pod, one account; a fleet pod is replaced after its runner exits | Sessions of the same account share a pod, as today |
 | Listed member, fixed fleet | Copy the environment key and run a runner elsewhere | Nothing. A fixed fleet keeps the key in the pod (`SecretOnRunners` reports it) | Removing them from the list does not undo it: rotate the key. A warm pool does not have this problem; its pods hold a single-use work order |
@@ -652,3 +658,4 @@ text; this list says what changed and why, for review.
 | 4.8 | `AccessRestricted` is False with reason `AccessCheckPending` until the pods have been counted on that pass | A pass that stopped early, for example on a missing Secret, reported True while pods without the check were still serving |
 | 4.1 | The diagnostic line ends with `unrecorded=true` when Audit mode started a session without a lock | Section 9 asks for the missing record to show |
 | 4.7 | The `--lock-to-account` rule cannot see a variable set through `podTemplate` `envFrom` | CRD validation does not read ConfigMaps or Secrets; the docs say so |
+| 4.3, 7 | A ServiceAccount the pod template names keeps its other bindings, and the check mounts its token into the pod: it should hold no other Kubernetes rights | The first design counted only the Role's rights, which are the token's whole rights only for the `<env>-runner` ServiceAccount the operator creates |

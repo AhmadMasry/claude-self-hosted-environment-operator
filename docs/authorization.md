@@ -68,9 +68,9 @@ from selecting it: that part belongs to Anthropic.
    `status: "True"`, reason `AccessListEnforced` and the message `2 accounts allowed by ConfigMap
    "prod-access" key "accounts"` mean the list is read and enforced. On a fixed fleet the message ends with
    `; the check runs in the runner pods`, on a warm pool with `; the check runs in standby runner pods`.
-   While a fixed fleet rolls out the check, the condition is `False` with reason `AccessCheckPending` and
-   the message `<n> of <total> runner pods do not run the access check yet`; those pods still serve every
-   account.
+   In Enforce mode, while a fixed fleet rolls out the check, the condition is `False` with reason
+   `AccessCheckPending` and the message `<n> of <total> runner pods do not run the access check yet`; those
+   pods still serve every account. In Audit mode it stays `AccessListAudited`.
 
 Without `spec.authorization` nothing changes: every member of the organization can use the environment.
 
@@ -117,7 +117,7 @@ copied into a status, an event or a log, because a mistyped entry is often an em
 | :- | :- | :- | :- |
 | Where the decision is made | In the spawn-runner hook, before anything is created | In the standby runner pod, by the [access check](#fixed-fleets-and-warm-pools-the-access-check), before Claude starts. A session that reaches the hook because no standby runner was idle is checked by the hook, as on-demand | In every runner pod, by the access check, before Claude starts |
 | What exists before a refusal | Nothing (`AtSpawn`), or a refusal pod that clones nothing (`InSession`) | A standby pod, which has cloned the session's repository | A runner pod, which has cloned the session's repository |
-| What the person sees | `AtSpawn`: nothing, their client keeps waiting. `InSession`: their client stops and shows the reason | Their client stops and shows the reason | Their client stops and shows the reason |
+| What the person sees | `AtSpawn`: nothing, their client keeps waiting. `InSession`: their client stops and shows the reason | Their client stops and shows the reason. A session that reaches the hook because no standby runner was idle is handled as on-demand: with `AtSpawn` the client keeps waiting | Their client stops and shows the reason |
 | Can Anthropic's retries be cut off | Yes: the hook ends them with exit code 2 | No: a standby runner takes queued work without asking | No: a runner takes queued work without asking |
 | Stopping a session when its account is removed | The ClaudeRunner controller deletes the pod | The ClaudeRunner controller ends the standby runner and deletes its pod | The ClaudeEnvironment controller deletes the pod |
 | Runner pods hold a Kubernetes API token | No | Standby pods: yes, with the rights below | Yes, with the rights below |
@@ -164,8 +164,9 @@ standby runner pods of a protected warm pool:
    runner as `--exec-path`.
 3. The check verifies the session's token with Anthropic's verifier (`claude self-hosted-runner
    decode-token`, which checks the signature and expiry), then checks the claims the verifier leaves out:
-   `iss` is `ccr`, `ccr:role` is `session_worker`, `act.sub` starts with `user:`, and `ccr:account_id` is a
-   `user_...` ID equal to `act.sub` without `user:`. The token's `aud` is not checked.
+   `iss` is `ccr`, `ccr:role` is `session_worker`, `act.sub` starts with `user:` (or `agent:` with no
+   account ID, an agent session), and `ccr:account_id` is a `user_...` ID equal to `act.sub` without
+   `user:`. The token's `aud` is not checked.
 4. It reads the list from the API server and applies the [rules](#rules) the hook applies.
 5. It writes the pod's **lock**, a ClaudeRunnerLock that records which account the pod serves, for an
    allowed and for a refused session alike.
@@ -181,9 +182,12 @@ Two rules hold on every pod that runs the check:
   second session of the same account starts (with `runner.capacity` above 1, for example); a session of
   another account waits, without starting Claude, for the pod to be replaced.
 - **A fixed-fleet pod serves one account for its whole life.** After its runner has served or refused a
-  session it exits, and the operator replaces the pod instead of letting the kubelet restart the runner in
-  it. The operator decides that the runner has exited from the runner container's start and exit times
-  against the lock's `checkedAt`. A runner that fails before any lock exists has served nobody and is left
+  session it exits. The kubelet restarts the runner in the same pod about a second later, and the operator
+  then deletes the pod; the Deployment starts a fresh one. A session the restarted runner has already taken
+  in the meantime, even one of the same, listed account, is interrupted by the delete and handed to another
+  runner (7 seconds in the spike for this feature). A session of another account is held by the check until
+  the pod is gone. The operator decides that the runner has exited from the runner container's start and
+  exit times against the lock's `checkedAt`. A runner that fails before any lock exists has served nobody and is left
   to the kubelet's restart back-off, as without a list.
 
 When a lock's account is taken off the list, the operator stops the session: on a fixed fleet it deletes the
@@ -240,16 +244,19 @@ reach the hook, stay as they are.
   `onDemand.orchestrator.hookInstaller.resources`, and its standby pods also get the orchestrator's image
   pull secrets, to pull the operator's image.
 - **A Kubernetes API token**, in a projected volume: bound to the pod, valid for 600 seconds and rotated by
-  the kubelet, with the cluster CA and the pod's name and UID. `automountServiceAccountToken` stays as the
-  environment sets it.
+  the kubelet, with the cluster CA and the pod's name and UID. It is mounted whatever
+  `automountServiceAccountToken` says, which stays as the environment sets it for the default mount.
 - **The ServiceAccount `<env>-runner`**, which the operator creates, unless `podTemplate.serviceAccountName`
   names another. A template that names `default` counts as naming none. Image pull secrets or
   workload-identity annotations attached to the namespace's `default` ServiceAccount therefore no longer
   apply to these pods: set `podTemplate.imagePullSecrets`, or name a ServiceAccount of your own, which the
-  operator then binds the Role to without creating one.
+  operator then binds the Role to without creating one. A ServiceAccount you name keeps every other right
+  bound to it, and the check mounts its token into the pod, where session code can read it: give it no
+  other Kubernetes rights.
 - **The Role `<env>-runner`**, bound to that ServiceAccount: `get` on the one ConfigMap that holds the list,
-  by name, and `create` and `get` on `clauderunnerlocks`. Nothing else. Session code in the pod can read the
-  token, so it can read the list too: the account IDs on it, which are never email addresses.
+  by name, and `create` and `get` on `clauderunnerlocks`. With the operator's `<env>-runner` ServiceAccount
+  the token can do nothing else. Session code in the pod can read the token, so it can read the list too:
+  the account IDs on it, which are never email addresses.
 - **The NetworkPolicy `<env>-egress-apiserver-check`**, with `runner.networkPolicy.enabled`, which lets
   these pods reach the API server.
 - **The label `claude.cloudeng.ps/access-check=true`.**
@@ -368,8 +375,9 @@ In Audit mode nobody is refused, so the setting has no effect there.
 
 ### On a fixed fleet or a warm pool
 
-The access check refuses in the session, so the person's client always stops and shows the `Access denied:
-...` line. `authorization.refusal` has no effect on a fixed fleet, which has no spawn hook; the API server
+The access check refuses in the session, so the person's client stops and shows the `Access denied: ...`
+line. On a warm pool this holds for sessions a standby runner takes; a session that reaches the hook is
+refused as on an on-demand environment. `authorization.refusal` has no effect on a fixed fleet, which has no spawn hook; the API server
 fills in its default, so the field cannot be rejected there. On a warm pool it applies only to the sessions
 that reach the hook because no standby runner was idle.
 
@@ -517,8 +525,10 @@ Run in Audit mode until the events stop naming people who should have access, th
   program for every session start, including a resumed or requeued session, and to hand it the session's
   own token.
 - **Session code in a runner pod that runs the check.** It runs as the same user as the check and can read
-  the pod's API token, which can read the list and create one lock. The lock is written before Claude starts
-  and cannot be changed or deleted with that token. With the `runner-locks` admission policy the token can
+  the pod's API token. With the operator's `<env>-runner` ServiceAccount that token can read the list and
+  create one lock, and nothing else; a ServiceAccount named in `podTemplate.serviceAccountName` adds every
+  right bound to it, so give it none. The lock is written before Claude starts and cannot be changed or
+  deleted with the `<env>-runner` token. With the `runner-locks` admission policy the token can
   create no lock but its own pod's; without it, RBAC alone lets it create a lock under any name (see
   [hardening](hardening.md#admission-policy)).
 - **The people who are not on the list, with `refusal: InSession`.** Each of their attempts starts a
