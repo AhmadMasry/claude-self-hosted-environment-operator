@@ -1,0 +1,102 @@
+# Three protected fixed fleets, one pod each. Every runner takes a session of
+# account user_e2e a few seconds after it starts, and its access check reads
+# the environment's list: "allowed" lists the account, "refused" does not, and
+# the spec takes it off "revoked" while a long session runs.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: allowed-access
+  namespace: claude-e2e-check
+data:
+  accounts: |
+    user_e2e
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: refused-access
+  namespace: claude-e2e-check
+data:
+  accounts: |
+    user_other
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: revoked-access
+  namespace: claude-e2e-check
+data:
+  accounts: |
+    user_e2e
+---
+apiVersion: claude.cloudeng.ps/v1alpha1
+kind: ClaudeEnvironment
+metadata:
+  name: allowed
+  namespace: claude-e2e-check
+spec:
+  environmentSecretRef:
+    name: claude-env-secret
+  authorization:
+    allowedAccountsFrom:
+      configMapKeyRef: {name: allowed-access, key: accounts}
+  runner:
+    image: example.com/claude-stub-runner:e2e
+    capacity: 1
+    env:
+      - {name: STUB_SESSION_ACCOUNT, value: user_e2e}
+      - {name: STUB_SESSION_DELAY_SECONDS, value: "5"}
+      - {name: STUB_SESSION_SECONDS, value: "30"}   # long enough to see the session and its lock
+    podTemplate:
+      resources:
+        requests: {cpu: 10m, memory: 32Mi}
+  fixed:
+    replicas: 1
+---
+apiVersion: claude.cloudeng.ps/v1alpha1
+kind: ClaudeEnvironment
+metadata:
+  name: refused
+  namespace: claude-e2e-check
+spec:
+  environmentSecretRef:
+    name: claude-env-secret
+  authorization:
+    mode: Enforce
+    allowedAccountsFrom:
+      configMapKeyRef: {name: refused-access, key: accounts}
+  runner:
+    image: example.com/claude-stub-runner:e2e
+    capacity: 1
+    env:
+      - {name: STUB_SESSION_ACCOUNT, value: user_e2e}
+      - {name: STUB_SESSION_DELAY_SECONDS, value: "5"}
+    podTemplate:
+      resources:
+        requests: {cpu: 10m, memory: 32Mi}
+  fixed:
+    replicas: 1
+---
+apiVersion: claude.cloudeng.ps/v1alpha1
+kind: ClaudeEnvironment
+metadata:
+  name: revoked
+  namespace: claude-e2e-check
+spec:
+  environmentSecretRef:
+    name: claude-env-secret
+  authorization:
+    allowedAccountsFrom:
+      configMapKeyRef: {name: revoked-access, key: accounts}
+  runner:
+    image: example.com/claude-stub-runner:e2e
+    capacity: 1
+    env:
+      - {name: STUB_SESSION_ACCOUNT, value: user_e2e}
+      - {name: STUB_SESSION_DELAY_SECONDS, value: "5"}
+      - {name: STUB_SESSION_SECONDS, value: "600"}  # the spec stops the session itself, by editing the list
+    podTemplate:
+      resources:
+        requests: {cpu: 10m, memory: 32Mi}
+  fixed:
+    replicas: 1

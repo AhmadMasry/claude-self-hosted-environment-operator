@@ -1,0 +1,43 @@
+# A protected warm pool. The stub orchestrator sends a pre-warm request, so the
+# hook creates a standby runner; that runner then takes a session of account
+# user_e2e, which the list does not hold, and its access check refuses it.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: pool-access
+  namespace: claude-e2e-check
+data:
+  accounts: |
+    user_other
+---
+apiVersion: claude.cloudeng.ps/v1alpha1
+kind: ClaudeEnvironment
+metadata:
+  name: pool
+  namespace: claude-e2e-check
+spec:
+  environmentSecretRef:
+    name: claude-env-secret
+  authorization:
+    allowedAccountsFrom:
+      configMapKeyRef: {name: pool-access, key: accounts}
+  runner:
+    image: example.com/claude-stub-runner:e2e
+    capacity: 1
+    env:
+      - {name: STUB_SESSION_ACCOUNT, value: user_e2e}
+      - {name: STUB_SESSION_DELAY_SECONDS, value: "15"}  # the standby pod stays idle long enough to be seen
+    podTemplate:
+      resources:
+        requests: {cpu: 10m, memory: 32Mi}
+  onDemand:
+    orchestrator:
+      replicas: 1
+      minIdle: 1
+      expectedSpawnSeconds: 90
+      hookTimeoutSeconds: 60
+      env:
+        - {name: STUB_HOOK_PREWARM, value: "1"}
+      podTemplate:
+        resources:
+          requests: {cpu: 10m, memory: 32Mi}

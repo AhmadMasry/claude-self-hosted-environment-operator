@@ -18,13 +18,19 @@ limitations under the License.
 // tests. It accepts the real runner's args, checks that the files the operator
 // mounts are readable, serves /healthz and /metrics on --health-port, and exits
 // 0 on SIGTERM. In orchestrator mode it also runs the injected spawn-runner hook
-// twice with the same order, as a redelivery would. It never contacts Anthropic.
+// twice with the same order, as a redelivery would. With STUB_SESSION_ACCOUNT
+// the runner takes one session and starts --exec-path for it, and the stub
+// stands in for Claude ("stub-claude") and for the runner's decode-token
+// verifier as well. It never contacts Anthropic.
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -91,6 +97,16 @@ var hookEnv = []string{
 	"CLAUDE_RUNNER_SPAWN_REASON=session_created",
 }
 
+// prewarmEnv is the environment of a pre-warm request: a spawn reason and no
+// session or account.
+var prewarmEnv = []string{
+	"CLAUDE_RUNNER_WORK_ORDER_FILE=" + workOrderFile,
+	"CLAUDE_RUNNER_ORDER_ID=e2e-order-1",
+	"CLAUDE_RUNNER_ATTEMPT=1",
+	"CLAUDE_RUNNER_POOL_ID=ccpool_e2e",
+	"CLAUDE_RUNNER_SPAWN_REASON=prewarm",
+}
+
 // checkOrchestratorMounts checks the environment secret and that
 // <--hooks-dir>/spawn-runner exists and is executable, and returns the hook path.
 func checkOrchestratorMounts(args []string) (string, error) {
@@ -127,6 +143,9 @@ func runHook(ctx context.Context, hook string, n int) int {
 	//nolint:gosec // hook path comes from the orchestrator's own --hooks-dir argument
 	cmd := exec.CommandContext(ctx, hook)
 	cmd.Env = append(os.Environ(), hookEnv...)
+	if os.Getenv("STUB_HOOK_PREWARM") != "" {
+		cmd.Env = append(os.Environ(), prewarmEnv...)
+	}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stdout
 	err := cmd.Run()
@@ -233,6 +252,88 @@ func runSessionStart(args []string) {
 	}
 }
 
+const (
+	// stubSessionID is the session the stub's token names.
+	stubSessionID = "cse_e2e"
+	// stubTokenPrefix starts every session token the stub's decode-token
+	// accepts; the account follows it.
+	stubTokenPrefix = "stub:"
+)
+
+// secondsEnv returns the whole seconds in the variable name, or 0.
+func secondsEnv(name string) time.Duration {
+	n, err := strconv.Atoi(os.Getenv(name))
+	if err != nil || n < 0 {
+		return 0
+	}
+	return time.Duration(n) * time.Second
+}
+
+// runSession stands in for one session, as the real runner runs it: after
+// STUB_SESSION_DELAY_SECONDS it starts --exec-path in place of Claude, with the
+// session's token for account and the stub itself as CLAUDE_RUNNER_CLAUDE_BIN,
+// passes the program's output through, and prints how it exited and what it
+// wrote. A SIGTERM to the runner is passed on to the program.
+func runSession(ctx context.Context, args []string, account string) {
+	select {
+	case <-ctx.Done():
+		return
+	case <-time.After(secondsEnv("STUB_SESSION_DELAY_SECONDS")):
+	}
+	self, err := os.Executable()
+	if err != nil {
+		fmt.Println("stub-runner: no executable path:", err)
+		return
+	}
+	//nolint:gosec // the path comes from the runner's own --exec-path argument
+	cmd := exec.CommandContext(ctx, argValue(args, "--exec-path", ""), "stub-claude")
+	cmd.Cancel = func() error { return cmd.Process.Signal(syscall.SIGTERM) }
+	cmd.WaitDelay = 10 * time.Second
+	cmd.Env = append(os.Environ(),
+		"CLAUDE_RUNNER_CLAUDE_BIN="+self,
+		"CLAUDE_CODE_SESSION_ACCESS_TOKEN="+stubTokenPrefix+account,
+		"CLAUDE_CODE_REMOTE_SESSION_ID="+stubSessionID)
+	var out bytes.Buffer
+	w := io.MultiWriter(os.Stdout, &out)
+	cmd.Stdout, cmd.Stderr = w, w
+	err = cmd.Run()
+	code := 0
+	if exitErr, ok := errors.AsType[*exec.ExitError](err); ok {
+		code = exitErr.ExitCode()
+	} else if err != nil {
+		code = -1
+	}
+	fmt.Printf("stub-runner: wrapper exited %d: %s\n", code, strings.TrimSpace(out.String()))
+}
+
+// decodeToken stands in for "self-hosted-runner decode-token": a token
+// stub:<account> decodes to the claims of a session of that account, and
+// anything else fails.
+func decodeToken() int {
+	account, ok := strings.CutPrefix(os.Getenv("CLAUDE_CODE_SESSION_ACCESS_TOKEN"), stubTokenPrefix)
+	if !ok || account == "" {
+		fmt.Fprintln(os.Stderr, "stub decode-token: invalid token")
+		return 1
+	}
+	claims := map[string]any{
+		"iss":            "ccr",
+		"ccr:role":       "session_worker",
+		"ccr:account_id": account,
+		"ccr:session_id": stubSessionID,
+		"act":            map[string]string{"sub": "user:" + account},
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(claims); err != nil {
+		return 1
+	}
+	return 0
+}
+
+// stubClaude stands in for Claude in a session.
+func stubClaude() {
+	fmt.Println("stub-claude: started")
+	time.Sleep(secondsEnv("STUB_SESSION_SECONDS"))
+}
+
 // runRunner stands in for the runner and returns the process exit code.
 func runRunner(args []string) int {
 	if err := checkMounts(args); err != nil {
@@ -250,6 +351,12 @@ func runRunner(args []string) int {
 	if os.Getenv("STUB_RUN_SESSION_START") != "" {
 		runSessionStart(args)
 		fmt.Println("stub-runner: session start done, exiting 0")
+		stopServer(srv)
+		return 0
+	}
+	if account := os.Getenv("STUB_SESSION_ACCOUNT"); account != "" {
+		runSession(ctx, args, account)
+		fmt.Println("stub-runner: session done, exiting 0")
 		stopServer(srv)
 		return 0
 	}
@@ -290,6 +397,13 @@ func main() {
 	args := os.Args[1:]
 	if len(os.Args) > 2 && os.Args[1] == "self-hosted-runner" && os.Args[2] == "orchestrator" {
 		os.Exit(runOrchestrator(args))
+	}
+	if len(os.Args) > 2 && os.Args[1] == "self-hosted-runner" && os.Args[2] == "decode-token" {
+		os.Exit(decodeToken())
+	}
+	if len(os.Args) > 1 && os.Args[1] == "stub-claude" {
+		stubClaude()
+		return
 	}
 	// "init <file>" is the e2e's init container: it writes the file and exits.
 	if len(os.Args) > 2 && os.Args[1] == "init" {
