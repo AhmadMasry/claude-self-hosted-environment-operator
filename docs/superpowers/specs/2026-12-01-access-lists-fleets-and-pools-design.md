@@ -1,7 +1,8 @@
 # Access lists on fixed fleets and warm pools: design
 
 Date: 2026-12-01
-Status: approved by the user on 2026-12-01; nothing is built
+Status: approved by the user on 2026-12-01; built on the branch `feat/access-lists-fleets-pools`
+with the refinements listed in section 15; not released
 Extends: `docs/authorization.md` (access lists as shipped in v0.4.0, v0.4.1 and v0.5.0) and
 `docs/superpowers/specs/2026-10-02-claude-selfhosted-operator-design.md`
 
@@ -211,8 +212,8 @@ spec:
 - `refused: true` records that the pod turned a session away. It is how the operator learns of
   refusals on fleets and pools (section 4.8).
 - `checkedAt` is the pod's own clock at the moment the check wrote the lock. The operator
-  compares it with the start time of the runner container, which the same node's clock sets, to
-  tell whether the runner that wrote the lock has exited (section 4.6). No clock of another
+  compares it with the start and exit times of the runner container, which the same node's clock
+  sets, to tell whether the runner that wrote the lock has exited (section 4.6). No clock of another
   machine takes part in that comparison.
 - The `claude.cloudeng.ps/environment` label names the environment, so each controller finds the
   locks of its own environment. It is not trusted: a lock counts only when its name and
@@ -235,7 +236,12 @@ assumes it will. What that token can do:
 There is no `list`, `update`, `patch` or `delete`, and nothing on Pods or Secrets. The Role
 `<env>-runner` is bound to the ServiceAccount the runner pods use: `podTemplate.serviceAccountName`
 when the environment names one, else a ServiceAccount `<env>-runner` the operator creates. The
-namespace's `default` ServiceAccount is never given these rights.
+namespace's `default` ServiceAccount is never given these rights: a pod template that names
+`default` counts as naming none, and its pods run as `<env>-runner`.
+
+These objects, and the NetworkPolicy of section 4.4, exist while the environment has an access
+list and either runs the check or still has a standby runner that has not ended. Scaling a pool
+down to `minIdle` 0 therefore does not take them from standby pods that are still running.
 
 A new ValidatingAdmissionPolicy, `runner-locks`, ships next to the two the operator already has
 (`config/admission`). It matches the creation of a ClaudeRunnerLock by any ServiceAccount and
@@ -303,10 +309,11 @@ refused.
 | Standby runner without a lock | Nothing: it is idle, or its session has not reached the check | ClaudeRunner |
 | Standby runner; its pod's lock records a started session for an account that is not listed (Enforce) | Runner ends Failed/`Unauthorized`, pod deleted. This is the existing stop path, fed with the lock's account instead of `spec.accountID` | ClaudeRunner |
 | Standby runner; its pod finished and its lock is a refusal | Runner ends Failed/`Unauthorized` with the refusal's reason, not Succeeded | ClaudeRunner |
-| Standby runner in a protected pool whose pod lacks the `access-check` label (started before the list applied) | Runner ends Failed/`Unauthorized`, pod deleted | ClaudeRunner |
+| Standby runner in a protected pool whose pod lacks the `access-check` label (started before the list applied), in Enforce mode | Runner ends Failed/`Unauthorized`, pod deleted | ClaudeRunner |
 | Fleet pod; its lock records a started session for an account that is not listed (Enforce) | Pod deleted | ClaudeEnvironment |
-| Fleet pod that has a lock, of either kind, and whose runner container is not running or was started after the lock's `checkedAt` | Pod deleted; the Deployment starts a fresh one | ClaudeEnvironment |
+| Fleet pod that has a lock, of either kind, and whose runner has exited since the lock was written: the runner container was started after the lock's `checkedAt`, or its last exit is not older than `checkedAt` | Pod deleted; the Deployment starts a fresh one | ClaudeEnvironment |
 | Lock that matches no live runner pod by name and UID | Lock deleted (for a pod that is gone, the owner reference has normally done it) | ClaudeEnvironment |
+| Lock of an environment that no longer has an access list | Lock deleted | ClaudeEnvironment |
 
 A pod whose lock is a refusal is not deleted at once. Its runner must first report the refusal to
 the session, which is what puts the reason in front of the person; the pod goes when the runner
@@ -314,7 +321,9 @@ has exited (fleet) or finished (pool).
 
 Before it stops anything, the controller reads the list and the environment from the API server,
 not the cache, as `checkAccess` does today. A list or environment that cannot be read is an error
-and a retry, never a verdict. Pods are deleted with a UID precondition.
+and a retry, never a verdict. Pods are deleted with a UID precondition. On a pass that cannot read
+the list, an Enforce-mode fleet deletes no pod, one whose runner has exited included: the check in
+that pod cannot start a session without the list either.
 
 New watches: both controllers watch ClaudeRunnerLocks. The ClaudeEnvironment controller already
 watches runner pods and the access list's ConfigMap.
@@ -334,6 +343,12 @@ The rule is tied to the lock on purpose. A pod without a lock has served nobody,
 crashes at start is left to the kubelet's back-off as today. A restart that happened before the
 lock was written does not count either: a runner that failed once at start and then took a
 session is not interrupted.
+
+The operator decides this from times in every state, never from the state alone. The kubelet
+reports a container's state with a delay, so a pod can still show the back-off of an earlier
+failure when its lock appears. A container that is not running counts as exited only when its
+last exit is not older than `checkedAt`. When a time is missing the pod is kept until its next
+status update; the check in the pod keeps the first rule of section 3 meanwhile.
 
 The kubelet restarts the container about a second after the runner exits, before the pod is gone.
 If the restarted runner has already taken a session, the delete interrupts it and Anthropic gives
@@ -380,7 +395,8 @@ Refused, Age.
 
 - `AccessRestricted` stays the one condition. On a fleet or pool its message says the check runs
   in the runner pods. While a rollout is under way it names how many runner pods do not run the
-  check yet, and it is True only when all do.
+  check yet (reason `AccessCheckPending`), and it is True only when all do. The pods are counted
+  before anything else in the pass, so a pass that stops early cannot report True.
 - Degraded, new reason `AccessCheckBypassed`: the environment's `lifecycleHooks` ConfigMap has a
   `command` hook, or `runner.env` sets `SELF_HOSTED_RUNNER_EXEC_PATH`. Anthropic's runner ignores
   both once `--exec-path` is set, so the check still runs; the message says to use
@@ -619,3 +635,20 @@ Left to the reviewer, and settled as written by the user's approval on 2026-12-0
    refusal; without it, a refusal on a fleet or pool is visible only in the pod's log.
 3. The 60-second hold in the check for a pod that is being replaced, against failing the session
    at once.
+
+## 15. Refinements made while building
+
+Each of these changes a sentence of the approved design. The sections above carry the corrected
+text; this list says what changed and why, for review.
+
+| Section | Refinement | Why |
+| :- | :- | :- |
+| 4.3 | A pod template that names the `default` ServiceAccount counts as naming none; its pods run as `<env>-runner` | "never given these rights" has to hold when a template names `default` explicitly |
+| 4.3, 4.4 | The runner ServiceAccount, Role, RoleBinding and the check's NetworkPolicy are kept while a standby runner of the environment has not ended | Scaling a protected pool to `minIdle` 0 removed them from standby pods that were still running, so sessions of listed accounts failed there |
+| 4.6 | The stop of a standby pod without the `access-check` label applies in Enforce mode only | Audit mode stops nobody |
+| 4.6 | "The runner has exited" is decided from the runner container's times in every state; a missing time keeps the pod | The kubelet reports state with a delay; a pod that still showed an earlier back-off when its lock appeared would have been deleted in the middle of a listed person's session |
+| 4.6 | On a pass that cannot read the list, an Enforce-mode fleet deletes no pod | The report of a delete needs the verdict, and the check in the pod cannot start a session without the list either |
+| 4.6 | The locks of an environment whose access list was removed are deleted | Nothing reads them any more |
+| 4.8 | `AccessRestricted` is False with reason `AccessCheckPending` until the pods have been counted on that pass | A pass that stopped early, for example on a missing Secret, reported True while pods without the check were still serving |
+| 4.1 | The diagnostic line ends with `unrecorded=true` when Audit mode started a session without a lock | Section 9 asks for the missing record to show |
+| 4.7 | The `--lock-to-account` rule cannot see a variable set through `podTemplate` `envFrom` | CRD validation does not read ConfigMaps or Secrets; the docs say so |
