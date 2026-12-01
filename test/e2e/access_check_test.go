@@ -38,8 +38,12 @@ const checkNamespace = "claude-e2e-check"
 const accessDenied = "wrapper exited 1: Access denied: account user_e2e is not on this self-hosted environment's access list"
 
 // standbyRunner is the ClaudeRunner the hook creates for the pool's pre-warm
-// request.
-const standbyRunner = "pool-e2e-order-1"
+// request, and allowedStandbyRunner the one of the pool whose list holds the
+// account.
+const (
+	standbyRunner        = "pool-e2e-order-1"
+	allowedStandbyRunner = "pool-allowed-e2e-order-1"
+)
 
 func kubectlCheck(args ...string) (string, error) {
 	return utils.Run(exec.Command("kubectl", append([]string{"-n", checkNamespace}, args...)...))
@@ -176,13 +180,14 @@ func accessCheckSpecs() {
 					g.Expect(podName).To(Equal(started.name))
 					g.Expect(account).To(Equal("user_e2e"))
 					g.Expect(refused).To(BeFalse())
+					// Read with the pod that was picked: the operator replaces it
+					// once its runner exits.
+					out, err := kubectlCheck("get", "pod", started.name, "-o",
+						`jsonpath={.metadata.labels.claude\.cloudeng\.ps/access-check}/{.spec.initContainers[0].name}/{.spec.initContainers[0].image}/{.spec.serviceAccountName}`)
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(strings.TrimSpace(out)).To(Equal("true/install-access-check/" + managerImage + "/allowed-runner"))
 					sessionPod = started.name
 				}, 3*time.Minute, 2*time.Second).Should(Succeed())
-
-				out, err := kubectlCheck("get", "pod", sessionPod, "-o",
-					`jsonpath={.metadata.labels.claude\.cloudeng\.ps/access-check}/{.spec.initContainers[0].name}/{.spec.initContainers[0].image}/{.spec.serviceAccountName}`)
-				Expect(err).NotTo(HaveOccurred())
-				Expect(strings.TrimSpace(out)).To(Equal("true/install-access-check/" + managerImage + "/allowed-runner"))
 			})
 
 			It("replaces the pod after the session", func() {
@@ -298,6 +303,50 @@ func accessCheckSpecs() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(out).To(ContainSubstring("the access check refused session cse_e2e (account user_e2e)"))
 				Expect(runnerLogs(standbyRunner)).To(ContainSubstring(accessDenied))
+			})
+		})
+
+		Context("on a warm pool whose list holds the account", Ordered, func() {
+			BeforeAll(func() {
+				// The stub orchestrator always sends order e2e-order-1, and a
+				// work-order Secret is named after the order in the namespace:
+				// the first pool goes before this one starts.
+				_, err := kubectlCheck("delete", "claudeenvironment", "pool", "--ignore-not-found", "--wait=true", "--timeout=120s")
+				Expect(err).NotTo(HaveOccurred())
+				_, err = kubectlCheck("delete", "clauderunner", standbyRunner, "--ignore-not-found", "--wait=true", "--timeout=120s")
+				Expect(err).NotTo(HaveOccurred())
+				_, err = kubectlCheck("delete", "secret", "e2e-order-1-work-order", "--ignore-not-found", "--wait=true", "--timeout=120s")
+				Expect(err).NotTo(HaveOccurred())
+				_, err = utils.Run(exec.Command("kubectl", "apply", "-f", testdataPath("access-check-pool-allowed.yaml")))
+				Expect(err).NotTo(HaveOccurred())
+			})
+
+			It("starts the session on a standby runner", func() {
+				Eventually(func(g Gomega) {
+					out, err := kubectlCheck("get", "clauderunner", allowedStandbyRunner, "-o", "jsonpath={.spec.standby}")
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(strings.TrimSpace(out)).To(Equal("true"))
+					g.Expect(runnerLogs(allowedStandbyRunner)).To(ContainSubstring("stub-claude: started"))
+					uid, err := kubectlCheck("get", "pod", allowedStandbyRunner, "-o", "jsonpath={.metadata.uid}")
+					g.Expect(err).NotTo(HaveOccurred())
+					podName, account, refused := lockOf(g, strings.TrimSpace(uid))
+					g.Expect(podName).To(Equal(allowedStandbyRunner))
+					g.Expect(account).To(Equal("user_e2e"))
+					g.Expect(refused).To(BeFalse())
+				}, 3*time.Minute, 2*time.Second).Should(Succeed())
+			})
+
+			It("stops it when the account is removed", func() {
+				_, err := kubectlCheck("patch", "configmap", "pool-allowed-access", "--type=merge", "-p", `{"data":{"accounts":"user_other\n"}}`)
+				Expect(err).NotTo(HaveOccurred())
+				Eventually(func(g Gomega) {
+					out, err := kubectlCheck("get", "clauderunner", allowedStandbyRunner, "-o", "jsonpath={.status.phase}/{.status.reason}")
+					g.Expect(err).NotTo(HaveOccurred())
+					g.Expect(strings.TrimSpace(out)).To(Equal("Failed/Unauthorized"))
+				}, time.Minute, time.Second).Should(Succeed())
+				Eventually(func(g Gomega) {
+					expectPodGone(g, allowedStandbyRunner)
+				}, time.Minute, time.Second).Should(Succeed())
 			})
 		})
 	})
