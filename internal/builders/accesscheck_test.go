@@ -446,3 +446,35 @@ func TestAccessCheckNetworkPolicy(t *testing.T) {
 		t.Error("the copy must not share the API server policy's rule")
 	}
 }
+
+func TestRunnerRBACTreatsATemplateThatNamesDefaultAsNamingNone(t *testing.T) {
+	for _, name := range []string{"", defaultServiceAccount} {
+		env := protectedFleet()
+		env.Spec.Runner.PodTemplate.ServiceAccountName = name
+		if got := RunnerServiceAccountName(env); got != testRunnerSA {
+			t.Errorf("%q: service account name %q", name, got)
+		}
+		if sa := RunnerServiceAccount(env); sa == nil || sa.Name != testRunnerSA {
+			t.Errorf("%q: the operator creates %s: %+v", name, testRunnerSA, sa)
+		}
+		if want := []rbacv1.Subject{{Kind: kindSA, Name: testRunnerSA, Namespace: testNamespace}}; !slices.Equal(RunnerRoleBinding(env).Subjects, want) {
+			t.Errorf("%q: subjects %+v", name, RunnerRoleBinding(env).Subjects)
+		}
+		if _, spec := checkedFleetPod(env); spec.ServiceAccountName != testRunnerSA {
+			t.Errorf("%q: the pod runs as %q", name, spec.ServiceAccountName)
+		}
+	}
+}
+
+func TestRunnerRoleBindingNeverBindsDefault(t *testing.T) {
+	for _, name := range []string{"", defaultServiceAccount, testRefusalSA} {
+		for _, env := range []*selfhostedv1alpha1.ClaudeEnvironment{protectedFleet(), protectedPool()} {
+			env.Spec.Runner.PodTemplate.ServiceAccountName = name
+			for _, s := range RunnerRoleBinding(env).Subjects {
+				if s.Name == defaultServiceAccount {
+					t.Errorf("%q: the default ServiceAccount must never be bound: %+v", name, s)
+				}
+			}
+		}
+	}
+}

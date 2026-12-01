@@ -210,11 +210,16 @@ func RunnerRBACName(env *selfhostedv1alpha1.ClaudeEnvironment) string {
 	return env.Name + "-runner"
 }
 
+// defaultServiceAccount is the ServiceAccount every namespace has.
+const defaultServiceAccount = "default"
+
 // RunnerServiceAccountName is the ServiceAccount of the pods that run the
-// check: the pod template's, or else the one the operator creates. It is
-// never the namespace's default ServiceAccount by the operator's choice.
+// check: the pod template's, or else the one the operator creates. A pod
+// template that names "default" counts as naming none, because every pod in
+// the namespace that sets no ServiceAccount runs as default, and none of them
+// may get the right to read the list or write a lock.
 func RunnerServiceAccountName(env *selfhostedv1alpha1.ClaudeEnvironment) string {
-	if sa := env.Spec.Runner.PodTemplate.ServiceAccountName; sa != "" {
+	if sa := env.Spec.Runner.PodTemplate.ServiceAccountName; sa != "" && sa != defaultServiceAccount {
 		return sa
 	}
 	return RunnerRBACName(env)
@@ -227,9 +232,10 @@ func runnerRBACMeta(env *selfhostedv1alpha1.ClaudeEnvironment) metav1.ObjectMeta
 }
 
 // RunnerServiceAccount is the ServiceAccount the operator creates for the pods
-// that run the check, or nil when the pod template names its own.
+// that run the check, or nil when the pod template names its own (other than
+// default; see RunnerServiceAccountName).
 func RunnerServiceAccount(env *selfhostedv1alpha1.ClaudeEnvironment) *corev1.ServiceAccount {
-	if env.Spec.Runner.PodTemplate.ServiceAccountName != "" {
+	if sa := env.Spec.Runner.PodTemplate.ServiceAccountName; sa != "" && sa != defaultServiceAccount {
 		return nil
 	}
 	return &corev1.ServiceAccount{
