@@ -33,6 +33,7 @@ type logLine struct {
 	Outcome       string `json:"outcome"`
 	Authorization string `json:"authorization,omitempty"`
 	Refusal       string `json:"refusal,omitempty"`
+	Standby       bool   `json:"standby,omitempty"`
 	SpawnReason   string `json:"spawnReason,omitempty"`
 	ExitCode      int    `json:"exitCode"`
 	RunnerName    string `json:"runner,omitempty"`
@@ -45,7 +46,7 @@ type logLine struct {
 func WriteLog(w io.Writer, in Input, res Result) {
 	l := logLine{Time: time.Now().UTC().Format(time.RFC3339), OrderID: in.OrderID, SessionID: in.SessionID,
 		AccountID: Redact(in.AccountID), Attempt: in.Attempt, Outcome: res.Outcome, Authorization: res.Authorization,
-		SpawnReason: Redact(in.SpawnReason), ExitCode: res.ExitCode, RunnerName: res.RunnerName, Warning: Redact(res.Warning)}
+		SpawnReason: Redact(in.SpawnReason), ExitCode: res.ExitCode, RunnerName: res.RunnerName, Standby: res.Standby, Warning: Redact(res.Warning)}
 	// How a refusal was delivered: by a refusal runner in the session, or here.
 	switch {
 	case res.Refused:

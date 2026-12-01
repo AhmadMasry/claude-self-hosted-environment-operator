@@ -62,7 +62,10 @@ type Result struct {
 	Authorization string
 	// Refused says the runner submitted or found is a refusal runner: its pod
 	// reports the refusal to the session and never runs Claude.
-	Refused    bool
+	Refused bool
+	// Standby says the runner submitted or found is a standby runner of a
+	// protected warm pool: its pod runs the access check.
+	Standby    bool
 	RunnerName string
 	Warning    string // non-fatal follow-up problems, e.g. the owner hand-off patch failed
 	Err        error
@@ -104,6 +107,15 @@ func refusesInSession(env *selfhostedv1alpha1.ClaudeEnvironment, spawnReason str
 	return a != nil && a.Refusal == selfhostedv1alpha1.RefusalInSession && refusalSpawnReasons[spawnReason]
 }
 
+// isStandbyRequest reports whether a request is a warm pool's pre-warm
+// request: no session and no account yet, so nothing the list can judge. Its
+// runner's pod runs the access check instead. An agent session also has no
+// account, and is not one.
+func isStandbyRequest(env *selfhostedv1alpha1.ClaudeEnvironment, in Input) bool {
+	return env.Spec.OnDemand != nil && env.Spec.OnDemand.Orchestrator.MinIdle > 0 &&
+		in.SpawnReason == "prewarm" && in.SessionID == "" && in.AccountID == ""
+}
+
 // Run checks the session creator against the environment's access list, when
 // it has one, and then performs the spawn. A refused creator ends the run
 // before anything is created: the exit code tells Anthropic not to retry, and
@@ -111,7 +123,9 @@ func refusesInSession(env *selfhostedv1alpha1.ClaudeEnvironment, spawnReason str
 // refusals in the session, a refused creator gets a refusal runner instead,
 // whose pod reports the reason to the session and never runs Claude. A list
 // that cannot be read refuses nobody for good: in Enforce mode the run ends
-// retryable, in Audit mode it goes on with a warning.
+// retryable, in Audit mode it goes on with a warning. A warm pool's pre-warm
+// request skips the list and gets a standby runner, whose pod runs the access
+// check when its session arrives.
 func Run(ctx context.Context, c client.Client, in Input, jwt []byte, traceparent string) Result {
 	env := &selfhostedv1alpha1.ClaudeEnvironment{}
 	if err := c.Get(ctx, types.NamespacedName{Name: in.Environment, Namespace: in.Namespace}, env); err != nil {
@@ -119,6 +133,9 @@ func Run(ctx context.Context, c client.Client, in Input, jwt []byte, traceparent
 	}
 	authorization, warning, refusal := "", "", ""
 	if env.Spec.Authorization != nil {
+		if isStandbyRequest(env, in) {
+			return spawn(ctx, c, in, env, jwt, traceparent, "", true)
+		}
 		enforced := authz.Enforced(env)
 		d, err := authz.Check(ctx, c, env, in.AccountID)
 		switch {
@@ -139,7 +156,7 @@ func Run(ctx context.Context, c client.Client, in Input, jwt []byte, traceparent
 			authorization = AuthorizationAuditDenied
 		}
 	}
-	res := spawn(ctx, c, in, env, jwt, traceparent, refusal)
+	res := spawn(ctx, c, in, env, jwt, traceparent, refusal, false)
 	if res.Authorization == "" {
 		res.Authorization = authorization
 	}
@@ -161,14 +178,15 @@ func denied(message string) Result {
 // then the ClaudeRunner named builders.RunnerName(env, orderID), then hand the
 // Secret to the ClaudeRunner for garbage collection. A non-empty refusal makes
 // it a refusal runner, when one of the environment's refusal slots is free;
-// otherwise the request is refused here with that message.
-func spawn(ctx context.Context, c client.Client, in Input, env *selfhostedv1alpha1.ClaudeEnvironment, jwt []byte, traceparent, refusal string) Result {
+// otherwise the request is refused here with that message. standby marks the
+// runner as a standby runner of a protected warm pool.
+func spawn(ctx context.Context, c client.Client, in Input, env *selfhostedv1alpha1.ClaudeEnvironment, jwt []byte, traceparent, refusal string, standby bool) Result {
 	refused := refusal != ""
 	name := builders.RunnerName(env, in.OrderID)
 	existing := &selfhostedv1alpha1.ClaudeRunner{}
 	switch err := c.Get(ctx, types.NamespacedName{Name: name, Namespace: in.Namespace}, existing); {
 	case err == nil:
-		res := Result{ExitCode: ExitSubmitted, Outcome: "redelivered", RunnerName: name, Refused: existing.Spec.Refused}
+		res := Result{ExitCode: ExitSubmitted, Outcome: "redelivered", RunnerName: name, Refused: existing.Spec.Refused, Standby: existing.Spec.Standby}
 		res.Warning = handOffSecret(ctx, c, existing, builders.WorkOrderSecretName(in.OrderID))
 		return res
 	case !apierrors.IsNotFound(err):
@@ -225,6 +243,7 @@ func spawn(ctx context.Context, c client.Client, in Input, env *selfhostedv1alph
 			PrimaryRepoURL:     in.PrimaryRepoURL,
 			AccountID:          in.AccountID,
 			Refused:            refused,
+			Standby:            standby,
 			WorkOrderSecretRef: selfhostedv1alpha1.LocalObjectRef{Name: secretName},
 		},
 	}
@@ -233,7 +252,7 @@ func spawn(ctx context.Context, c client.Client, in Input, env *selfhostedv1alph
 	}
 	if err := c.Create(ctx, runner); err != nil {
 		if apierrors.IsAlreadyExists(err) {
-			return Result{ExitCode: ExitSubmitted, Outcome: "redelivered", RunnerName: name, Refused: refused}
+			return Result{ExitCode: ExitSubmitted, Outcome: "redelivered", RunnerName: name, Refused: refused, Standby: standby}
 		}
 		res := failure(fmt.Errorf("create ClaudeRunner: %w", err))
 		if res.ExitCode == ExitNonRetryable {
@@ -247,7 +266,7 @@ func spawn(ctx context.Context, c client.Client, in Input, env *selfhostedv1alph
 
 	// Hand the Secret to the ClaudeRunner so it is collected with it. Best
 	// effort: the environment owner reference already guarantees collection.
-	return Result{ExitCode: ExitSubmitted, Outcome: "submitted", RunnerName: name, Refused: refused,
+	return Result{ExitCode: ExitSubmitted, Outcome: "submitted", RunnerName: name, Refused: refused, Standby: standby,
 		Warning: handOffSecret(ctx, c, runner, secretName)}
 }
 

@@ -746,3 +746,104 @@ func TestWriteLogRecordsHowARefusalWasDelivered(t *testing.T) {
 		t.Fatalf("an allowed session without a reason logs neither field: %s", buf.String())
 	}
 }
+
+const (
+	reasonPrewarm   = "prewarm"
+	exampleAccount  = "user_01EXAMPLE0000000000000001"
+	unlistedAccount = "user_01EXAMPLE0000000000000002"
+	exampleSession  = "cse_01EXAMPLE0000000000000001"
+)
+
+// warmPool is an environment that enforces an access list and keeps minIdle
+// standby runners.
+func warmPool(minIdle int32) *selfhostedv1alpha1.ClaudeEnvironment {
+	env := envWithAccessList(selfhostedv1alpha1.AuthorizationEnforce)
+	env.Spec.OnDemand = &selfhostedv1alpha1.OnDemandSpec{Orchestrator: selfhostedv1alpha1.OrchestratorSpec{MinIdle: minIdle}}
+	return env
+}
+
+// prewarmInput is a pre-warm request: no session and no account yet.
+func prewarmInput() Input {
+	in := input()
+	in.SessionID, in.SessionUUID, in.AccountID, in.SpawnReason = "", "", "", reasonPrewarm
+	return in
+}
+
+func TestRunLetsAPrewarmRequestOfAProtectedWarmPoolThrough(t *testing.T) {
+	cases := []struct {
+		name    string
+		env     *selfhostedv1alpha1.ClaudeEnvironment
+		list    *corev1.ConfigMap
+		edit    func(*Input)
+		standby bool
+	}{
+		{"lets a pre-warm request through on a warm pool", warmPool(1), accessList(exampleAccount + "\n"), func(*Input) {}, true},
+		{"does so without reading the list", warmPool(1), nil, func(*Input) {}, true},
+		{"refuses an agent session as before", warmPool(1), accessList(exampleAccount + "\n"),
+			func(in *Input) { in.SpawnReason = reasonSessionCreated }, false},
+		{"refuses a pre-warm request without a pool", warmPool(0), accessList(exampleAccount + "\n"), func(*Input) {}, false},
+		{"checks a pre-warm request that names an account", warmPool(1), accessList(exampleAccount + "\n"),
+			func(in *Input) { in.AccountID = unlistedAccount }, false},
+		{"checks a pre-warm request that names a session", warmPool(1), accessList(exampleAccount + "\n"),
+			func(in *Input) { in.SessionID = exampleSession }, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			objs := []client.Object{tc.env}
+			if tc.list != nil {
+				objs = append(objs, tc.list)
+			}
+			c := newClient(objs...)
+			in := prewarmInput()
+			tc.edit(&in)
+			res := Run(context.Background(), c, in, []byte("eyJ.fake.jwt"), "")
+			if !tc.standby {
+				if res.ExitCode != ExitNonRetryable || res.Outcome != outcomeDenied || res.Authorization != AuthorizationDenied || res.Standby {
+					t.Fatalf("want a refusal in the hook: %+v", res)
+				}
+				if n := spawned(t, c); n != 0 {
+					t.Fatalf("a refused request must create nothing, found %d objects", n)
+				}
+				return
+			}
+			if res.ExitCode != ExitSubmitted || res.Outcome != outcomeSubmitted || res.Authorization != "" || !res.Standby || res.Err != nil {
+				t.Fatalf("want a standby runner: %+v", res)
+			}
+			if runner := refusedRunner(t, c); !runner.Spec.Standby || runner.Spec.Refused || runner.Spec.AccountID != "" {
+				t.Fatalf("the runner must be marked standby: %+v", runner.Spec)
+			}
+			res = Run(context.Background(), c, in, []byte("eyJ.fake.jwt"), "")
+			if res.ExitCode != ExitSubmitted || res.Outcome != outcomeRedelivered || !res.Standby {
+				t.Fatalf("a redelivered pre-warm order must find its standby runner: %+v", res)
+			}
+		})
+	}
+}
+
+func TestRunMarksNothingStandbyWithoutAnAccessList(t *testing.T) {
+	env := envObj()
+	env.Spec.OnDemand = &selfhostedv1alpha1.OnDemandSpec{Orchestrator: selfhostedv1alpha1.OrchestratorSpec{MinIdle: 1}}
+	c := newClient(env)
+	res := Run(context.Background(), c, prewarmInput(), []byte("eyJ.fake.jwt"), "")
+	if res.ExitCode != ExitSubmitted || res.Standby || res.Authorization != "" {
+		t.Fatalf("want an ordinary runner: %+v", res)
+	}
+	if refusedRunner(t, c).Spec.Standby {
+		t.Fatal("a pool without an access list needs no access check")
+	}
+}
+
+func TestWriteLogRecordsAStandbyRequest(t *testing.T) {
+	var buf bytes.Buffer
+	WriteLog(&buf, prewarmInput(), Result{ExitCode: ExitSubmitted, Outcome: outcomeSubmitted, Standby: true})
+	for _, want := range []string{`"standby":true`, `"spawnReason":"prewarm"`} {
+		if !strings.Contains(buf.String(), want) {
+			t.Fatalf("log misses %s: %s", want, buf.String())
+		}
+	}
+	buf.Reset()
+	WriteLog(&buf, input(), Result{ExitCode: ExitSubmitted, Outcome: outcomeSubmitted, Authorization: AuthorizationAllowed})
+	if strings.Contains(buf.String(), `"standby"`) {
+		t.Fatalf("only a standby request logs the field: %s", buf.String())
+	}
+}

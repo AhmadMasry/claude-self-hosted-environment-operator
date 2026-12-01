@@ -80,6 +80,13 @@ type ClaudeRunnerSpec struct {
 	// runner ends as Failed with reason Unauthorized.
 	// +optional
 	Refused bool `json:"refused,omitempty"`
+	// Standby is set by the hook for a pre-warm request of a warm pool
+	// (onDemand.orchestrator.minIdle above 0) whose environment has an access
+	// list. Such a request has no session and no account yet, so the hook lets
+	// it through unchecked; the runner's pod then runs the access check when
+	// its session arrives.
+	// +optional
+	Standby bool `json:"standby,omitempty"`
 	// WorkOrderSecretRef names the Secret that holds the single-use work-order JWT.
 	WorkOrderSecretRef LocalObjectRef `json:"workOrderSecretRef"`
 }
