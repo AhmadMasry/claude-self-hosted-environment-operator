@@ -403,6 +403,42 @@ var _ = Describe("ClaudeEnvironment controller and the locks of fleet pods", fun
 		kept(pod)
 	})
 
+	// withoutSecret deletes the environment's Secret and waits until a pass has
+	// reported it missing, so every later pass stops before the workload.
+	withoutSecret := func(key types.NamespacedName) {
+		ExpectWithOffset(1, k8sClient.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: envSecretName, Namespace: key.Namespace}})).To(Succeed())
+		EventuallyWithOffset(1, condition(ctx, key, selfhostedv1alpha1.ConditionSecretFound), timeout, interval).Should(
+			haveReason(metav1.ConditionFalse, selfhostedv1alpha1.ReasonSecretMissing))
+	}
+
+	It("deletes a pod whose account left the list while the Secret is missing", func() {
+		env := protectedFleet(newNamespace(ctx))
+		key := startFleet(env)
+		t := now()
+		pod := servingPod(env, "platform-runner-a", t.Add(-10*time.Second))
+		fleetLock(ctx, env, pod, pod.Name, alice, false, t)
+		kept(pod)
+
+		withoutSecret(key)
+		setAccessList(ctx, env.Namespace, bob)
+		Eventually(gone(pod), timeout, interval).Should(BeTrue())
+		Eventually(eventMessages(ctx, env.Namespace, selfhostedv1alpha1.ReasonUnauthorized), timeout, interval).Should(
+			ConsistOf(ContainSubstring("account " + alice + " is not on")))
+	})
+
+	It("replaces a pod whose runner has exited while the Secret is missing", func() {
+		env := protectedFleet(newNamespace(ctx))
+		key := startFleet(env)
+		t := now()
+		pod := servingPod(env, "platform-runner-a", t.Add(-10*time.Second))
+		fleetLock(ctx, env, pod, pod.Name, alice, false, t)
+		kept(pod)
+
+		withoutSecret(key)
+		setRunnerState(ctx, pod, runningSince(t.Add(25*time.Second)), 1)
+		Eventually(gone(pod), timeout, interval).Should(BeTrue())
+	})
+
 	It("reconciles the environment when a lock appears", func() {
 		env := protectedFleet(newNamespace(ctx))
 		startFleet(env)

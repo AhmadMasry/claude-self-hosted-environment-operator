@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -184,10 +185,26 @@ func (r *ClaudeEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	return res, err
 }
 
+// reconcile runs the lock pass on every pass, whatever the rest of the pass
+// does: stopping a removed account's session and replacing a fleet pod whose
+// runner has exited must not wait for a Secret, a ConfigMap or a workload
+// apply. Its error and the rest of the pass's are returned together.
 func (r *ClaudeEnvironmentReconciler) reconcile(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass) (ctrl.Result, error) {
-	if err := r.reportAccessList(ctx, env, pass); err != nil {
+	accessErr := r.reportAccessList(ctx, env, pass)
+	lockErr := r.reconcileLocks(ctx, env, pass)
+	if accessErr != nil {
+		return ctrl.Result{}, errors.Join(accessErr, lockErr)
+	}
+	res, err := r.reconcileWorkload(ctx, env, pass)
+	if err := errors.Join(lockErr, err); err != nil {
 		return ctrl.Result{}, err
 	}
+	return res, nil
+}
+
+// reconcileWorkload is the pass after the access list and the locks: the
+// Secret, the ConfigMaps, the mode's workload and the egress policies.
+func (r *ClaudeEnvironmentReconciler) reconcileWorkload(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass) (ctrl.Result, error) {
 	secret, ok, err := r.resolveSecret(ctx, env, pass)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -691,9 +708,6 @@ func (r *ClaudeEnvironmentReconciler) reconcileFixed(ctx context.Context, env *s
 	if err := r.checkRunnerPods(ctx, env, pass); err != nil {
 		return ctrl.Result{}, err
 	}
-	if err := r.reconcileLocks(ctx, env, pass); err != nil {
-		return ctrl.Result{}, err
-	}
 	return ctrl.Result{RequeueAfter: resyncPeriod}, nil
 }
 
@@ -770,9 +784,6 @@ func (r *ClaudeEnvironmentReconciler) reconcileOnDemand(ctx context.Context, env
 	counts.OrchestratorReadyReplicas = dep.Status.ReadyReplicas
 	env.Status.OnDemand = &counts
 	if err := r.sweepOrphanedWorkOrders(ctx, env); err != nil {
-		return ctrl.Result{}, err
-	}
-	if err := r.reconcileLocks(ctx, env, pass); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: resyncPeriod}, nil
