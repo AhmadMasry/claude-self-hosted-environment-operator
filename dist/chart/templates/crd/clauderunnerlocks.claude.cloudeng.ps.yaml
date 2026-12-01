@@ -92,6 +92,8 @@ spec:
             x-kubernetes-validations:
             - message: spec is immutable
               rule: self == oldSelf
+        required:
+        - spec
         type: object
     served: true
     storage: true

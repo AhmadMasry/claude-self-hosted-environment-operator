@@ -23,6 +23,7 @@ import (
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	selfhostedv1alpha1 "github.com/AhmadMasry/claude-self-hosted-environment-operator/api/v1alpha1"
@@ -68,6 +69,16 @@ var _ = Describe("ClaudeRunnerLock validation", func() {
 		err := k8sClient.Create(ctx, lock)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("spec.podName"))
+	})
+
+	It("rejects a lock without a spec", func() {
+		lock := &unstructured.Unstructured{}
+		lock.SetGroupVersionKind(selfhostedv1alpha1.GroupVersion.WithKind("ClaudeRunnerLock"))
+		lock.SetName("prod-runner-abc")
+		lock.SetNamespace(newNamespace(ctx))
+		err := k8sClient.Create(ctx, lock)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("spec"))
 	})
 
 	DescribeTable("rejects any change to spec",

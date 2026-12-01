@@ -57,7 +57,8 @@ type ClaudeRunnerLockSpec struct {
 type ClaudeRunnerLock struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
-	Spec              ClaudeRunnerLockSpec `json:"spec,omitempty"`
+	// +required
+	Spec ClaudeRunnerLockSpec `json:"spec"`
 }
 
 // +kubebuilder:object:root=true
