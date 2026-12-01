@@ -259,8 +259,8 @@ reach the hook, stay as they are.
   other Kubernetes rights.
 - **The Role `<env>-runner`**, bound to that ServiceAccount: `get` on the one ConfigMap that holds the list,
   by name, and `create` and `get` on `clauderunnerlocks`. With the operator's `<env>-runner` ServiceAccount
-  the token can do nothing else. Session code in the pod can read the token, so it can read the list too:
-  the account IDs on it, which are never email addresses.
+  the token can do nothing else. Session code in the pod can read the token, so it can read the list too
+  (the account IDs on it, which are never email addresses) and a lock whose name, a pod's UID, it knows.
 - **The NetworkPolicy `<env>-egress-apiserver-check`**, with `runner.networkPolicy.enabled`, which lets
   these pods reach the API server. It is built from the API server's addresses, like the orchestrator's
   policy: with the chart's `rbac.namespaced=true`, set `networkPolicy.apiServerEndpoints` (see
@@ -440,8 +440,11 @@ On a fixed fleet or a warm pool the lock is the only record until the pod is don
 reported when a standby pod finishes (on its ClaudeRunner) or when a fleet pod is replaced (on the
 ClaudeEnvironment), not when the session starts. `kubectl get crlock` shows the accounts at once.
 
-Audit mode never holds a session back. If the list is missing or cannot be read, the session starts anyway;
-a read failure appears as a `warning` in the hook's log line.
+Audit mode never refuses a session. If the list is missing or cannot be read, the session starts anyway;
+a read failure appears as a `warning` in the hook's log line. On a fixed fleet or a warm pool, a session
+whose token was verified starts in Audit mode even when the list or the lock could not be read or written,
+with nothing recorded in a lock; the check's diagnostic line in the container log then ends with
+`unrecorded=true`. Only a pod that is being replaced holds a session back, in both modes.
 
 Run in Audit mode until the events stop naming people who should have access, then switch to `Enforce`.
 
@@ -532,9 +535,9 @@ Run in Audit mode until the events stop naming people who should have access, th
   program for every session start, including a resumed or requeued session, and to hand it the session's
   own token.
 - **Session code in a runner pod that runs the check.** It runs as the same user as the check and can read
-  the pod's API token. With the operator's `<env>-runner` ServiceAccount that token can read the list and
-  create one lock, and nothing else; a ServiceAccount named in `podTemplate.serviceAccountName` adds every
-  right bound to it, so give it none. The lock is written before Claude starts and cannot be changed or
+  the pod's API token. With the operator's `<env>-runner` ServiceAccount that token can read the list, read a
+  lock whose name it knows, and create one lock, and nothing else; a ServiceAccount named in
+  `podTemplate.serviceAccountName` adds every right bound to it, so give it none. The lock is written before Claude starts and cannot be changed or
   deleted with the `<env>-runner` token. With the `runner-locks` admission policy the token can
   create no lock but its own pod's; without it, RBAC alone lets it create a lock under any name (see
   [hardening](hardening.md#admission-policy)).

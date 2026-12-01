@@ -31,7 +31,8 @@ All notable changes to this project are recorded here. The format follows
 - New kind `ClaudeRunnerLock` (short name `crlock`, columns Pod, Account, Refused, Age): one per runner pod
   that runs the access check, named after the pod's UID, written by the pod, immutable.
 - ValidatingAdmissionPolicy `runner-locks`: a ServiceAccount may create a lock only for the pod its token is
-  bound to. Needs Kubernetes 1.30 and follows `admissionPolicy.enabled`.
+  bound to. Requires Kubernetes 1.30 (ValidatingAdmissionPolicy v1); tested on 1.37 (envtest and kind).
+  Follows `admissionPolicy.enabled`.
 - For the pods that run the check: init container `install-access-check`, a projected token bound to the
   pod, the ServiceAccount, Role and RoleBinding `<env>-runner` (`get` on the list's ConfigMap by name,
   `create` and `get` on `clauderunnerlocks`), and the NetworkPolicy `<env>-egress-apiserver-check` with
@@ -58,8 +59,8 @@ All notable changes to this project are recorded here. The format follows
 
 - The init containers that install the operator's binary (`install-hook`, `install-refusal` and the new
   `install-access-check`) could be OOMKilled under their default 32Mi memory limit when the node's disk was
-  busy. The kubelet retried the installer of an orchestrator pod (its restart policy is Always), while a
-  standby or refusal pod whose installer was killed was lost. The copy is now written in chunks
+  busy. The kubelet retried the installer of an orchestrator pod and of a fixed fleet pod (restart policy
+  Always), while a standby or refusal pod whose installer was killed was lost. The copy is now written in chunks
   and synced to disk; the defaults are unchanged. The defect is present in earlier versions too.
 
 ## [0.5.0] - 2026-11-30

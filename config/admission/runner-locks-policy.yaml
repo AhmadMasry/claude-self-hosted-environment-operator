@@ -1,6 +1,6 @@
 # Lets a runner pod create exactly one ClaudeRunnerLock: its own, named after
 # the UID of the pod its token is bound to. A token not bound to a pod creates none.
-# Requires Kubernetes 1.30 or later (ValidatingAdmissionPolicy GA).
+# Requires Kubernetes 1.30 (ValidatingAdmissionPolicy v1); tested on 1.37 (envtest and kind).
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
