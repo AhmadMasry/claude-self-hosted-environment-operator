@@ -24,7 +24,11 @@ Decisions made with the user:
   and warm pools after our session today?", and after the answer: "we need to stop running session
   too". Stopping is a requirement for both modes.
 - 2026-12-01: "the above design will not touch anything from the on-demand side, correct?" Read
-  here as a requirement: an on-demand environment behaves exactly as in v0.5.0 (section 6).
+  here as a requirement: an on-demand environment behaves exactly as in v0.5.0 (section 6), with
+  the one exception in the next decision.
+- 2026-12-01, on an access list together with `runner.settings.lockToAccount`: "then also refuse
+  it on on-demand, the behaviour should be consistant". The combination is rejected in every mode
+  (section 4.7). This is the only change to on-demand.
 
 Terms used below:
 
@@ -324,9 +328,25 @@ session as described in section 4.1.
 
 - Removed: the rule "authorization requires onDemand" and the rule that rejects `authorization`
   with `onDemand.orchestrator.minIdle`.
-- Added: `authorization` cannot be combined with `fixed.persistentWorkspace`. Such a fleet is
-  already tied to one account by its required `lockToAccount`, and replacing its pods would not
-  give a fresh workspace.
+- Added: `authorization` cannot be combined with `--lock-to-account`, in any mode. The rule
+  covers the three ways the flag can be set: `runner.settings.lockToAccount`, `--lock-to-account`
+  in `runner.extraArgs`, and `SELF_HOSTED_RUNNER_LOCK_TO_ACCOUNT` in `runner.env`. Reasons:
+  - Anthropic assigns a pre-locked runner the sessions of one account only (section 12), so the
+    list could act on that one account. Every other person, listed or not, would wait with no
+    message.
+  - The operator cannot compare the two settings: the flag accepts an email address, and the
+    operator handles account IDs only.
+  - A rule that is strict now can be relaxed later without breaking anyone.
+- Added: `authorization` cannot be combined with `fixed.persistentWorkspace`. This follows from
+  the rule above, because a persistent workspace requires `lockToAccount`. It keeps its own
+  message so that a person is not sent from one error to the next. Replacing the pods of such a
+  fleet would not give a fresh workspace either.
+- Effect on existing objects: the `--lock-to-account` rule is the only one that can reject an
+  object that is valid in v0.5.0, namely an on-demand environment with both settings. From
+  Kubernetes 1.30 the API server accepts an update to such an object while its `spec` is
+  unchanged (validation ratcheting, section 12), so it keeps working and is refused at its next
+  `spec` edit. On older clusters every update to it can be refused. The upgrade notes say to
+  remove one of the two settings before upgrading.
 - `authorization.refusal` has no effect on a fixed fleet, which has no spawn hook. Its value is
   defaulted by the API server, so it cannot be rejected there.
 - No new field. Setting `authorization` on a fixed fleet or a warm pool is the opt-in; no
@@ -377,13 +397,14 @@ For an on-demand environment (`minIdle` at 0):
 - The controller stops a running session from the account ID in the spawn request.
 - Runner pods get no check, no API token and no route to the API server.
 - `internal/authz` is used as it is.
-- Existing manifests stay valid and no field changes meaning.
+- No field changes meaning. Existing manifests stay valid, with the one exception decided on
+  2026-12-01: an access list together with `--lock-to-account` is rejected (section 4.7).
 
 Shared code that is edited, and why it cannot change on-demand behaviour:
 
 | Place | Edit | Guard |
 | :- | :- | :- |
-| Validation rules | two rules lifted, one added for `persistentWorkspace` | only objects that were invalid before become valid |
+| Validation rules | two rules lifted, two added | the lifted rules and the `persistentWorkspace` rule only affect objects that were invalid before; the `--lock-to-account` rule is the one deliberate change to on-demand |
 | Spawn hook | pre-warm exemption | applies only with `minIdle` above 0 |
 | ClaudeRunner controller | reads the lock's account | only for a runner with `spec.standby`, which only the exemption sets |
 | Hook installer code | one more installed name | separate entry point |
@@ -455,7 +476,8 @@ Other limits:
   descriptor 3 open (Anthropic's runner reads the child's activity from it). Builders: pod shape,
   Restricted profile, flag order. Hook: the exemption and each case it must not cover (agent
   session, `minIdle` at 0, a `prewarm` reason with an account).
-- **envtest.** Validation rules. The lock kind (immutability, ID pattern). The admission policy
+- **envtest.** Validation rules, including an access list with `--lock-to-account` through each
+  of its three routes, in each mode. The lock kind (immutability, ID pattern). The admission policy
   with a real pod-bound token from the TokenRequest API: own lock allowed; another name, another
   pod name, a second owner and an unbound token rejected. This comes first, because the docs show
   no policy that reads `request.userInfo.extra` (section 14). Controllers: every row of
@@ -471,11 +493,15 @@ Other limits:
 ## 11. Docs, chart and release
 
 - `docs/authorization.md`: the scope section becomes a comparison of the three modes; new parts
-  on what a refusal costs on fleets and pools and on rotating a fleet's key after removing someone.
+  on what a refusal costs on fleets and pools and on rotating a fleet's key after removing someone;
+  when to use `lockToAccount` and when a list, and that the two cannot be combined.
 - `docs/hardening.md`: the dispatch row, the threat model (runner pods with a token), the
   admission policy section (`runner-locks`), RBAC scope.
 - `docs/on-demand.md`, `docs/metrics.md`, `TROUBLESHOOTING.md`, `README.md`, `docs/upgrade.md`
-  (a new CRD to apply), examples for a protected fleet and a protected pool.
+  (a new CRD to apply; before upgrading, remove `lockToAccount` or the access list from any
+  environment that sets both), examples for a protected fleet and a protected pool.
+- `CHANGELOG.md`: the `--lock-to-account` rule is listed as a validation change that affects
+  on-demand environments.
 - Generated: CRDs and RBAC through `make manifests generate`; the chart through `make helm-chart`
   and `hack/chart-postprocess.sh`, which gains the new policy.
 - Operator RBAC: `clauderunnerlocks` (read, delete, and the two verbs it grants to runner pods).
@@ -502,6 +528,7 @@ with `-configuration`, `-reference`, `-deploy` and `-identity`.
 | A user session is one whose `act.sub` starts with `user:` | "Treat a session as user-created only when `act.sub` carries the `user:` prefix" (identity) |
 | One owner per runner | "The first session a runner picks up locks the runner to that session's owner" (overview, Key concepts) |
 | Replace the fleet pod after the runner exits | "the runner exits as soon as its active sessions finish, without polling for more, so the orchestrator you deploy it under, such as Kubernetes, can restart it with a fresh disk, ready to serve any owner" (overview, Runner lifecycle) |
+| A pre-locked runner serves one account, and the flag takes one value | "Pre-lock the runner to a specific account at startup instead of locking on first session. Accepts an email address or `user_...` ID in the environment's organization." (reference, Runner CLI flags). The runner's own help, Claude Code 2.1.332: "Lock runner to a single account at registration ... Only that account's sessions are assigned." The reference marks list-valued flags "Repeatable"; this one is not marked. A list value was not tried against Anthropic |
 | Standby runners take any queued work | "the standby runner isn't bound to a session and claims queued work like a fixed-fleet runner" (configuration) |
 | Pre-warm requests have no session | `prewarm`: "This is a pre-warming request, with no session yet" (configuration) |
 | The operator's flag wins over an environment variable | "When both are set, the flag takes precedence." (reference) and, for the `command` hook, "If `--exec-path` is also set, the flag takes precedence and the `command` hook is ignored." (configuration) |
@@ -516,6 +543,7 @@ Kubernetes:
 | A writer confined to its own object | The NodeRestriction plugin: kubelets "will only be allowed to modify their own Node API object, and only modify Pod API objects that are bound to their node" (Admission Controllers). The lock policy applies that idea to pods |
 | Policy in CEL, no webhook to run | ValidatingAdmissionPolicy, "Stable since Kubernetes v1.30"; expressions see `object`, `oldObject` and `request` |
 | Immutable spec | CRD transition rules, "Stable since Kubernetes v1.29"; already used by `ClaudeRunner` |
+| A new rule and objects stored before it | Validation ratcheting: "The API server is willing to accept updates to resources that are not valid after the update, provided that each part of the resource that failed to validate was not changed by the update operation." Validation rules "are ratcheted only if they do not refer to `oldSelf`". The feature gate `CRDValidationRatcheting` is on by default from 1.30 and stable from 1.33 |
 | RBAC cannot name the object on create | "You cannot restrict deletecollection or top-level create requests by resource name." (RBAC). Hence the policy |
 | Read the list from the API | A mounted ConfigMap updates after "kubelet sync period + cache propagation delay" (ConfigMaps); 47 s in the spike |
 | Restart back-off | "exponential backoff delay (10s, 20s, 40s, …), that is capped at 300 seconds (5 minutes)" (Pod Lifecycle) |
