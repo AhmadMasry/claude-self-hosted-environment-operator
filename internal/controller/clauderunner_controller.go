@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -66,9 +67,24 @@ type ClaudeRunnerReconciler struct {
 	HookImage string
 	// Clock is the time source; nil means time.Now.
 	Clock Clock
+
+	mu sync.RWMutex // guards HookImage after construction
 }
 
 func (r *ClaudeRunnerReconciler) now() time.Time { return tick(r.Clock) }
+
+// SetHookImage replaces the hook image at runtime; tests use it.
+func (r *ClaudeRunnerReconciler) SetHookImage(image string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.HookImage = image
+}
+
+func (r *ClaudeRunnerReconciler) hookImage() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.HookImage
+}
 
 // refusalFallback is the reason a refusal pod reports when the access list no
 // longer refuses the account the hook refused. The hook's decision stands for
@@ -155,9 +171,10 @@ func (r *ClaudeRunnerReconciler) reconcile(ctx context.Context, runner *selfhost
 		return res, err
 	}
 	ph := derivePhase(pod, r.now())
-	if hadPod && !ph.Phase.IsTerminal() && !runner.Spec.Refused {
+	if hadPod && !ph.Phase.IsTerminal() && !runner.Spec.Refused && !runner.Spec.Standby {
 		// A session that is still running ends when its account leaves the
-		// list. A pod that has already finished keeps its own outcome.
+		// list. A pod that has already finished keeps its own outcome. A
+		// standby runner has no account of its own: its pod checks the session.
 		if res, stopped, aerr := r.checkAccess(ctx, env, runner); stopped || aerr != nil {
 			return res, aerr
 		}
@@ -235,23 +252,32 @@ func (r *ClaudeRunnerReconciler) podFor(ctx context.Context, env *selfhostedv1al
 		return nil, ctrl.Result{}, nil
 	}
 	// A refused runner is past the check: the hook refused its account, and
-	// all its pod does is report that to the session.
-	if !runner.Spec.Refused {
+	// all its pod does is report that to the session. A standby runner has
+	// no session or account yet: its pod runs the access check instead.
+	checked := !runner.Spec.Refused && !runner.Spec.Standby
+	if checked {
 		if res, stopped, err := r.checkAccess(ctx, env, runner); stopped || err != nil {
 			return nil, res, err
 		}
 	}
-	if runner.Spec.Refused && r.HookImage == "" {
+	if runner.Spec.Refused && r.hookImage() == "" {
 		// Nothing to report the refusal with: the runner is refused all the same.
 		res, err := r.conclude(ctx, runner, selfhostedv1alpha1.ReasonUnauthorized,
 			"the access list refused this session's account; the refusal could not be shown in the session, because the operator has no image of its own configured (--hook-image)",
 			metrics.OutcomeUnauthorized, false)
 		return nil, res, err
 	}
+	if runner.Spec.Standby && env.Spec.Authorization != nil && r.hookImage() == "" {
+		// Without the check a standby pod would serve whoever dispatches next.
+		res, err := r.conclude(ctx, runner, selfhostedv1alpha1.ReasonUnauthorized,
+			"this standby runner cannot check its session against the access list, because the operator has no image of its own configured (--hook-image)",
+			metrics.OutcomeUnauthorized, false)
+		return nil, res, err
+	}
 	if res, wait, err := r.awaitWorkOrder(ctx, env, runner); wait || err != nil {
 		return nil, res, err
 	}
-	if !runner.Spec.Refused {
+	if checked {
 		r.auditAccess(ctx, env, runner)
 	}
 	pod, err := r.createPod(ctx, env, runner)
@@ -484,6 +510,11 @@ func (r *ClaudeRunnerReconciler) createPod(ctx context.Context, env *selfhostedv
 			return nil, err
 		}
 		pod = builders.OnDemandRunnerPod(env, runner, builders.ConfigHash(env, nil, nil), hostConfigKeys)
+		// Keyed on the runner and the list, not on minIdle: a standby runner
+		// the hook let through unchecked never gets a pod without the check.
+		if runner.Spec.Standby && env.Spec.Authorization != nil {
+			builders.WithAccessCheck(&pod.ObjectMeta, &pod.Spec, env, r.hookImage())
+		}
 	}
 	if err := controllerutil.SetControllerReference(runner, pod, r.Scheme); err != nil {
 		return nil, err
@@ -527,7 +558,7 @@ func (r *ClaudeRunnerReconciler) refusalPod(ctx context.Context, env *selfhosted
 			msg = d.Message
 		}
 	}
-	return builders.RefusalRunnerPod(env, runner, builders.ConfigHash(env, nil, nil), r.HookImage, msg)
+	return builders.RefusalRunnerPod(env, runner, builders.ConfigHash(env, nil, nil), r.hookImage(), msg)
 }
 
 // adopt returns pod when runner controls it, and otherwise fails the runner

@@ -146,11 +146,11 @@ var _ = Describe("ClaudeEnvironment CEL validation", func() {
 		Entry("access list on a fixed fleet", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
 			e.Spec.Authorization = accessListSpec(selfhostedv1alpha1.AuthorizationEnforce)
 		}, "authorization requires onDemand"),
-		Entry("access list with standby runners", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
-			e.Spec.Fixed = nil
-			e.Spec.OnDemand = &selfhostedv1alpha1.OnDemandSpec{Orchestrator: selfhostedv1alpha1.OrchestratorSpec{MinIdle: 1}}
-			e.Spec.Authorization = accessListSpec(selfhostedv1alpha1.AuthorizationEnforce)
-		}, "authorization cannot be combined with onDemand.orchestrator.minIdle"),
+		Entry("warm pool with an access list and lockToAccount", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			withOnDemandAccessList(e)
+			e.Spec.OnDemand.Orchestrator.MinIdle = 1
+			e.Spec.Runner.Settings.LockToAccount = exampleLockAccount
+		}, lockWithAccessListMessage),
 		Entry("access list mode outside Enforce and Audit", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
 			e.Spec.Fixed = nil
 			e.Spec.OnDemand = &selfhostedv1alpha1.OnDemandSpec{}
@@ -244,6 +244,10 @@ var _ = Describe("ClaudeEnvironment CEL validation", func() {
 		}),
 		Entry("access list without --lock-to-account", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
 			withOnDemandAccessList(e)
+		}),
+		Entry("an access list on a warm pool", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			withOnDemandAccessList(e)
+			e.Spec.OnDemand.Orchestrator.MinIdle = 1
 		}),
 		Entry("lockToAccount without an access list", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
 			e.Spec.Fixed = nil

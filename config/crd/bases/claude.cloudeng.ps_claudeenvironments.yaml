@@ -7015,10 +7015,6 @@ spec:
             - message: authorization requires onDemand; restrict a fixed fleet with
                 runner.settings.lockToAccount
               rule: '!has(self.authorization) || has(self.onDemand)'
-            - message: 'authorization cannot be combined with onDemand.orchestrator.minIdle:
-                a standby runner serves whoever dispatches next'
-              rule: '!has(self.authorization) || !has(self.onDemand) || !has(self.onDemand.orchestrator.minIdle)
-                || self.onDemand.orchestrator.minIdle == 0'
             - message: 'authorization cannot be combined with --lock-to-account (runner.settings.lockToAccount,
                 runner.extraArgs or SELF_HOSTED_RUNNER_LOCK_TO_ACCOUNT in runner.env):
                 a pre-locked runner serves one account, so the list could act on that

@@ -136,6 +136,11 @@ func (r *ClaudeEnvironmentReconciler) apiServerEndpoints() []netip.AddrPort {
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// The operator never creates a ClaudeRunnerLock; only the access check in a
+// runner pod does. create and get are here only because the API server lets
+// the operator grant them in the runner Role (builders.RunnerRole) only if it
+// holds them itself.
+// +kubebuilder:rbac:groups=claude.cloudeng.ps,resources=clauderunnerlocks,verbs=get;list;watch;create;delete
 
 // Reconcile drives one ClaudeEnvironment towards its desired state.
 func (r *ClaudeEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -236,11 +241,15 @@ func (r *ClaudeEnvironmentReconciler) reconcileNetworkPolicy(ctx context.Context
 	np := env.Spec.Runner.NetworkPolicy
 	egress := builders.EnvironmentNetworkPolicy(env)
 	apiServer := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: builders.APIServerNetworkPolicyName(env), Namespace: env.Namespace}}
+	check := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: builders.AccessCheckNetworkPolicyName(env), Namespace: env.Namespace}}
 	if np == nil || !np.Enabled {
 		if err := r.deleteIfOwned(ctx, env, &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: egress.Name, Namespace: egress.Namespace}}); err != nil {
 			return r.applyFailed(env, pass, "NetworkPolicy", err)
 		}
 		if err := r.deleteIfOwned(ctx, env, apiServer); err != nil {
+			return r.applyFailed(env, pass, "NetworkPolicy", err)
+		}
+		if err := r.deleteIfOwned(ctx, env, check); err != nil {
 			return r.applyFailed(env, pass, "NetworkPolicy", err)
 		}
 		return nil
@@ -253,6 +262,9 @@ func (r *ClaudeEnvironmentReconciler) reconcileNetworkPolicy(ctx context.Context
 		if err := r.deleteIfOwned(ctx, env, apiServer); err != nil {
 			return r.applyFailed(env, pass, "NetworkPolicy", err)
 		}
+		if err := r.deleteIfOwned(ctx, env, check); err != nil {
+			return r.applyFailed(env, pass, "NetworkPolicy", err)
+		}
 		return nil
 	}
 	obj, err := r.apiServerNetworkPolicy(ctx, env)
@@ -263,6 +275,16 @@ func (r *ClaudeEnvironmentReconciler) reconcileNetworkPolicy(ctx context.Context
 		return r.applyFailed(env, pass, "NetworkPolicy", fmt.Errorf("read API server endpoints: default/kubernetes lists no addresses or ports"))
 	}
 	if err := r.apply(ctx, env, obj); err != nil {
+		return r.applyFailed(env, pass, "NetworkPolicy", err)
+	}
+	// The pods that run the access check reach the API server too; a warm
+	// pool's on-demand pods stay without the route.
+	if builders.RunsAccessCheck(env) {
+		err = r.apply(ctx, env, builders.AccessCheckNetworkPolicy(env, obj))
+	} else {
+		err = r.deleteIfOwned(ctx, env, check)
+	}
+	if err != nil {
 		return r.applyFailed(env, pass, "NetworkPolicy", err)
 	}
 	if err := r.apply(ctx, env, egress); err != nil {
@@ -575,6 +597,10 @@ func (r *ClaudeEnvironmentReconciler) reconcileOnDemand(ctx context.Context, env
 		env.Status.OnDemand = nil
 		return ctrl.Result{}, err
 	}
+	if err := r.reconcileRunnerRBAC(ctx, env, pass); err != nil {
+		env.Status.OnDemand = nil
+		return ctrl.Result{}, err
+	}
 	dep := builders.OrchestratorDeployment(env, builders.OrchestratorConfigHash(env, secret, r.hookImage()), r.hookImage())
 	if err := r.apply(ctx, env, dep); err != nil {
 		env.Status.OnDemand = nil
@@ -673,6 +699,35 @@ func (r *ClaudeEnvironmentReconciler) applyOrchestratorRBAC(ctx context.Context,
 	for _, obj := range []client.Object{
 		builders.OrchestratorServiceAccount(env), builders.OrchestratorRole(env), builders.OrchestratorRoleBinding(env),
 	} {
+		if err := r.apply(ctx, env, obj); err != nil {
+			return r.applyFailed(env, pass, obj.GetObjectKind().GroupVersionKind().Kind, err)
+		}
+	}
+	return nil
+}
+
+// reconcileRunnerRBAC gives the pods that run the access check their
+// ServiceAccount, Role and RoleBinding when builders.RunsAccessCheck(env), and
+// otherwise removes the ones the environment owns. The ServiceAccount is the
+// operator's only while the pod template names none of its own; one left from
+// before is removed.
+func (r *ClaudeEnvironmentReconciler) reconcileRunnerRBAC(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass) error {
+	om := metav1.ObjectMeta{Name: builders.RunnerRBACName(env), Namespace: env.Namespace}
+	if !builders.RunsAccessCheck(env) {
+		for _, obj := range []client.Object{&rbacv1.RoleBinding{ObjectMeta: om}, &rbacv1.Role{ObjectMeta: om}, &corev1.ServiceAccount{ObjectMeta: om}} {
+			if err := r.deleteIfOwned(ctx, env, obj); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	objs := []client.Object{builders.RunnerRole(env), builders.RunnerRoleBinding(env)}
+	if sa := builders.RunnerServiceAccount(env); sa != nil {
+		objs = append([]client.Object{sa}, objs...)
+	} else if err := r.deleteIfOwned(ctx, env, &corev1.ServiceAccount{ObjectMeta: om}); err != nil {
+		return err
+	}
+	for _, obj := range objs {
 		if err := r.apply(ctx, env, obj); err != nil {
 			return r.applyFailed(env, pass, obj.GetObjectKind().GroupVersionKind().Kind, err)
 		}

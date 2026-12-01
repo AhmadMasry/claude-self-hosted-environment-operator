@@ -25,6 +25,7 @@ import (
 	. "github.com/onsi/gomega"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
 	policyv1 "k8s.io/api/policy/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -36,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	selfhostedv1alpha1 "github.com/AhmadMasry/claude-self-hosted-environment-operator/api/v1alpha1"
+	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/builders"
 )
 
 const (
@@ -384,5 +386,134 @@ var _ = Describe("ClaudeEnvironment on-demand mode", func() {
 		env.Spec.Runner.WrapperScript = &selfhostedv1alpha1.ConfigMapKeyRef{Name: sharedConfigMap, Key: "wrap.sh"}
 		Expect(k8sClient.Create(ctx, env)).To(Succeed())
 		Eventually(condition(ctx, client.ObjectKeyFromObject(env), selfhostedv1alpha1.ConditionDegraded), timeout, interval).Should(haveReason(metav1.ConditionTrue, selfhostedv1alpha1.ReasonConfigMapMissing))
+	})
+})
+
+var _ = Describe("ClaudeEnvironment protected warm pool", func() {
+	ctx := context.Background()
+	runnerKey := func(ns string) types.NamespacedName {
+		return types.NamespacedName{Name: envName + "-runner", Namespace: ns}
+	}
+	gone := func(key types.NamespacedName, obj client.Object) func() bool {
+		return func() bool { return apierrors.IsNotFound(k8sClient.Get(ctx, key, obj)) }
+	}
+	// expectRunnerRBACGone waits until the runner ServiceAccount, Role and RoleBinding are deleted.
+	expectRunnerRBACGone := func(key types.NamespacedName) {
+		for _, obj := range []client.Object{&corev1.ServiceAccount{}, &rbacv1.Role{}, &rbacv1.RoleBinding{}} {
+			EventuallyWithOffset(1, gone(key, obj), timeout, interval).Should(BeTrue(), "%T", obj)
+		}
+	}
+	// createPool creates a protected warm pool, its Secret and its access list,
+	// and waits for the runner RBAC.
+	createPool := func(ns string, mutate func(*selfhostedv1alpha1.ClaudeEnvironment)) types.NamespacedName {
+		ExpectWithOffset(1, k8sClient.Create(ctx, envSecret(ns, "environment-secret"))).To(Succeed())
+		ExpectWithOffset(1, k8sClient.Create(ctx, accessList(ns, alice))).To(Succeed())
+		env := restrictedEnv(ns, selfhostedv1alpha1.AuthorizationEnforce)
+		env.Spec.OnDemand.Orchestrator.MinIdle = 1
+		if mutate != nil {
+			mutate(env)
+		}
+		ExpectWithOffset(1, k8sClient.Create(ctx, env)).To(Succeed())
+		EventuallyWithOffset(1, func() error { return k8sClient.Get(ctx, runnerKey(ns), &rbacv1.RoleBinding{}) }, timeout, interval).Should(Succeed())
+		return client.ObjectKeyFromObject(env)
+	}
+
+	It("creates the runner ServiceAccount, Role and RoleBinding for a protected pool", func() {
+		ns := newNamespace(ctx)
+		key := createPool(ns, nil)
+		rk := runnerKey(ns)
+
+		sa := &corev1.ServiceAccount{}
+		Expect(k8sClient.Get(ctx, rk, sa)).To(Succeed())
+		Expect(sa.OwnerReferences[0].Name).To(Equal(envName))
+		env := &selfhostedv1alpha1.ClaudeEnvironment{}
+		Expect(k8sClient.Get(ctx, key, env)).To(Succeed())
+		role := &rbacv1.Role{}
+		Expect(k8sClient.Get(ctx, rk, role)).To(Succeed())
+		Expect(role.Rules).To(Equal(builders.RunnerRole(env).Rules))
+		Expect(role.Rules[0].ResourceNames).To(Equal([]string{accessListName}))
+		binding := &rbacv1.RoleBinding{}
+		Expect(k8sClient.Get(ctx, rk, binding)).To(Succeed())
+		Expect(binding.RoleRef.Name).To(Equal(rk.Name))
+		Expect(binding.Subjects).To(ConsistOf(rbacv1.Subject{Kind: "ServiceAccount", Name: rk.Name, Namespace: ns}))
+
+		By("granting the new ConfigMap when the access list moves")
+		const movedList = "moved-list"
+		Expect(k8sClient.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: movedList, Namespace: ns},
+			Data: map[string]string{accessListKey: alice}})).To(Succeed())
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Authorization.AllowedAccountsFrom.ConfigMapKeyRef.Name = movedList
+		})
+		Eventually(func() ([]string, error) {
+			got := &rbacv1.Role{}
+			if err := k8sClient.Get(ctx, rk, got); err != nil {
+				return nil, err
+			}
+			return got.Rules[0].ResourceNames, nil
+		}, timeout, interval).Should(Equal([]string{movedList}))
+
+		By("binding the pod template's own ServiceAccount and removing the one the operator made")
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Runner.PodTemplate.ServiceAccountName = "team-runner"
+		})
+		Eventually(func() ([]rbacv1.Subject, error) {
+			got := &rbacv1.RoleBinding{}
+			return got.Subjects, k8sClient.Get(ctx, rk, got)
+		}, timeout, interval).Should(ConsistOf(rbacv1.Subject{Kind: "ServiceAccount", Name: "team-runner", Namespace: ns}))
+		Eventually(gone(rk, &corev1.ServiceAccount{}), timeout, interval).Should(BeTrue())
+	})
+
+	It("removes them when the access list is removed", func() {
+		ns := newNamespace(ctx)
+		key := createPool(ns, nil)
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) { e.Spec.Authorization = nil })
+		expectRunnerRBACGone(runnerKey(ns))
+	})
+
+	It("removes them when minIdle returns to 0", func() {
+		ns := newNamespace(ctx)
+		key := createPool(ns, nil)
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) { e.Spec.OnDemand.Orchestrator.MinIdle = 0 })
+		expectRunnerRBACGone(runnerKey(ns))
+	})
+
+	It("creates the check's NetworkPolicy with runner.networkPolicy.enabled, and removes it with the access list", func() {
+		ns := newNamespace(ctx)
+		key := createPool(ns, nil)
+		env := &selfhostedv1alpha1.ClaudeEnvironment{}
+		Expect(k8sClient.Get(ctx, key, env)).To(Succeed())
+		checkKey := types.NamespacedName{Name: builders.AccessCheckNetworkPolicyName(env), Namespace: ns}
+		apiKey := types.NamespacedName{Name: builders.APIServerNetworkPolicyName(env), Namespace: ns}
+		Consistently(gone(checkKey, &networkingv1.NetworkPolicy{}), "2s", interval).Should(BeTrue(), "not without runner.networkPolicy.enabled")
+
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Runner.NetworkPolicy = &selfhostedv1alpha1.NetworkPolicySpec{Enabled: true, EgressCIDRs: []string{testEgressCIDR}}
+		})
+		check, api := &networkingv1.NetworkPolicy{}, &networkingv1.NetworkPolicy{}
+		Eventually(func() error { return k8sClient.Get(ctx, checkKey, check) }, timeout, interval).Should(Succeed())
+		Expect(k8sClient.Get(ctx, apiKey, api)).To(Succeed())
+		Expect(check.Name).To(Equal(envName + "-egress-apiserver-check"))
+		Expect(check.Spec.PodSelector.MatchLabels).To(HaveKeyWithValue(selfhostedv1alpha1.LabelAccessCheck, "true"))
+		Expect(check.Spec.Egress).To(Equal(api.Spec.Egress))
+		Expect(check.OwnerReferences[0].Name).To(Equal(envName))
+
+		By("removing it with the access list, and keeping the orchestrator's")
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) { e.Spec.Authorization = nil })
+		Eventually(gone(checkKey, &networkingv1.NetworkPolicy{}), timeout, interval).Should(BeTrue())
+		Expect(k8sClient.Get(ctx, apiKey, &networkingv1.NetworkPolicy{})).To(Succeed())
+
+		By("removing it when minIdle returns to 0")
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Authorization = accessListSpec(selfhostedv1alpha1.AuthorizationEnforce)
+		})
+		Eventually(func() error { return k8sClient.Get(ctx, checkKey, &networkingv1.NetworkPolicy{}) }, timeout, interval).Should(Succeed())
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) { e.Spec.OnDemand.Orchestrator.MinIdle = 0 })
+		Eventually(gone(checkKey, &networkingv1.NetworkPolicy{}), timeout, interval).Should(BeTrue())
+
+		By("removing it when runner.networkPolicy is disabled")
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) { e.Spec.OnDemand.Orchestrator.MinIdle = 1 })
+		Eventually(func() error { return k8sClient.Get(ctx, checkKey, &networkingv1.NetworkPolicy{}) }, timeout, interval).Should(Succeed())
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) { e.Spec.Runner.NetworkPolicy.Enabled = false })
+		Eventually(gone(checkKey, &networkingv1.NetworkPolicy{}), timeout, interval).Should(BeTrue())
 	})
 })
