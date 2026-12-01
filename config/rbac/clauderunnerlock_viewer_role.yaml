@@ -21,9 +21,3 @@ rules:
   - get
   - list
   - watch
-- apiGroups:
-  - claude.cloudeng.ps
-  resources:
-  - clauderunnerlocks/status
-  verbs:
-  - get

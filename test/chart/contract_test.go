@@ -249,6 +249,59 @@ func TestChartAdmissionPolicyToggle(t *testing.T) {
 	}
 }
 
+func TestChartRunnerLocksPolicyToggle(t *testing.T) {
+	on, off := render(t), render(t, "admissionPolicy.enabled=false")
+	for _, kind := range []string{"ValidatingAdmissionPolicy", "ValidatingAdmissionPolicyBinding"} {
+		if find(on, kind, "runner-locks") == nil {
+			t.Fatalf("%s runner-locks must render by default", kind)
+		}
+		if find(off, kind, "runner-locks") != nil {
+			t.Fatalf("%s runner-locks must not render when admissionPolicy is disabled", kind)
+		}
+	}
+	binding := find(on, "ValidatingAdmissionPolicyBinding", "runner-locks")
+	policy := find(on, "ValidatingAdmissionPolicy", "runner-locks")
+	if got, _, _ := unstructured.NestedString(binding.Object, "spec", "policyName"); got != policy.GetName() {
+		t.Fatalf("runner-locks binding names policy %q, want %q", got, policy.GetName())
+	}
+}
+
+func TestChartShipsRunnerLockKind(t *testing.T) {
+	objs := render(t)
+	if find(objs, "CustomResourceDefinition", "clauderunnerlocks.claude.cloudeng.ps") == nil {
+		t.Fatal("CRD clauderunnerlocks.claude.cloudeng.ps missing from chart")
+	}
+	rendered := find(objs, "ClusterRole", "manager-role")
+	if rendered == nil {
+		t.Fatal("manager ClusterRole not rendered")
+	}
+	var role rbacv1.ClusterRole
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(rendered.Object, &role); err != nil {
+		t.Fatal(err)
+	}
+	grants := func(group, resource string, verbs ...string) bool {
+		for _, verb := range verbs {
+			found := false
+			for _, r := range role.Rules {
+				if slices.Contains(r.APIGroups, group) && slices.Contains(r.Resources, resource) && slices.Contains(r.Verbs, verb) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+		return true
+	}
+	if !grants("claude.cloudeng.ps", "clauderunnerlocks", "get", "list", "watch", "create", "delete") {
+		t.Fatalf("manager ClusterRole must grant get, list, watch, create and delete on clauderunnerlocks: %v", role.Rules)
+	}
+	if !grants("", "pods", "delete") {
+		t.Fatalf("manager ClusterRole must grant delete on pods: %v", role.Rules)
+	}
+}
+
 // managerRoles returns the rendered manager Roles keyed by namespace.
 func managerRoles(t *testing.T, objs []unstructured.Unstructured) map[string]rbacv1.Role {
 	t.Helper()

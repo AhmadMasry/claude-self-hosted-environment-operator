@@ -237,7 +237,10 @@ type OrchestratorSpec struct {
 	// +optional
 	PodTemplate PodTemplate `json:"podTemplate,omitempty"`
 	// HookInstaller configures the install-hook init container the operator
-	// adds to the orchestrator pod.
+	// adds to the orchestrator pod. Its resources also apply to the
+	// install-refusal init container of a refusal pod and to the
+	// install-access-check init container of a warm pool's standby runner
+	// pods; a fixed fleet's install-access-check uses the defaults.
 	// +optional
 	HookInstaller *HookInstallerSpec `json:"hookInstaller,omitempty"`
 }
@@ -311,10 +314,13 @@ type AccountListSource struct {
 	ConfigMapKeyRef ConfigMapKeyRef `json:"configMapKeyRef"`
 }
 
-// AuthorizationSpec restricts which session creators an on-demand environment
-// serves. Anthropic lets every member of the organization dispatch to every
-// environment; this is the operator's own check of the account ID Anthropic
-// sends with each spawn request.
+// AuthorizationSpec restricts which session creators an environment serves, in
+// every mode. Anthropic lets every member of the organization dispatch to every
+// environment; this is the operator's own check of the session creator's
+// account ID. On demand, the spawn-runner hook checks the account ID Anthropic
+// sends with each spawn request; on a fixed fleet and on the standby runners
+// of a warm pool, an access check in the runner pod checks the session's
+// identity before Claude starts.
 type AuthorizationSpec struct {
 	// Mode is Enforce or Audit. Enforce refuses a session whose creator is not
 	// on the list and stops a running session once its creator is removed from
@@ -330,7 +336,10 @@ type AuthorizationSpec struct {
 	// fails the session with the reason. It costs one such pod for each new
 	// session or message from an account that is not on the list, about five
 	// at a time for an environment (a soft bound); beyond that, and for
-	// Anthropic's automatic retries, the hook refuses as with AtSpawn.
+	// Anthropic's automatic retries, the hook refuses as with AtSpawn. Refusal
+	// has no effect on a fixed fleet, whose access check always reports the
+	// reason in the session; on a warm pool it applies to sessions that reach
+	// the hook, not to those a standby runner takes.
 	// +kubebuilder:default=AtSpawn
 	// +optional
 	Refusal AuthorizationRefusal `json:"refusal,omitempty"`

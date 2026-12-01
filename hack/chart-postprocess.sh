@@ -2,8 +2,12 @@
 # Adds what the helm/v2-alpha plugin does not produce on its own:
 #  - the ValidatingAdmissionPolicy objects (the plugin names extras files after
 #    metadata.name, so a policy and its same-named binding collide and the
-#    policy is lost); both are re-emitted here from dist/install.yaml behind
-#    admissionPolicy.enabled (needs Kubernetes 1.30),
+#    policy is lost). Every ValidatingAdmissionPolicy and binding in
+#    dist/install.yaml is re-emitted here behind admissionPolicy.enabled (needs
+#    Kubernetes 1.30), selected by kind, so a policy added later needs no change
+#    here: orchestrator-secrets and orchestrator-runners confine each on-demand
+#    orchestrator to its own work orders, and runner-locks lets a runner pod
+#    that runs the access check create only its own ClaudeRunnerLock,
 #  - the runner/orchestrator PodMonitor behind prometheus.enabled,
 #  - the manager flags surfaced as values (and --hook-image,
 #    --apiserver-endpoints), the chart-specific
@@ -15,14 +19,16 @@ installer=dist/install.yaml
 prefix=$(awk '/^namePrefix:/{print $2}' config/default/kustomization.yaml)
 helper='claude-selfhosted-operator.resourceName'
 
-# Admission policies and bindings, one file per object, names templated.
+# Admission policies and bindings, one file per object, names templated, each
+# wrapped in admissionPolicy.enabled. The files are rewritten on every run.
 awk -v prefix="$prefix" -v helper="$helper" -v dir="$chart/templates/extras" '
 function flush(   i, suffix, file) {
   if (kind == "ValidatingAdmissionPolicy" || kind == "ValidatingAdmissionPolicyBinding") {
     suffix = substr(name, length(prefix) + 1)
     file = dir "/" suffix (kind == "ValidatingAdmissionPolicy" ? "-policy.yaml" : "-binding.yaml")
-    printf "" > file
+    print "{{- if .Values.admissionPolicy.enabled }}" > file
     for (i = 1; i <= n; i++) print doc[i] > file
+    print "{{- end }}" > file
     close(file)
     system("rm -f \"" dir "/" suffix ".yaml\"")
   }
@@ -43,12 +49,6 @@ function flush(   i, suffix, file) {
 }
 END { flush() }
 ' "$installer"
-
-for f in "$chart"/templates/extras/*orchestrator-*.yaml; do
-  [ -f "$f" ] || continue
-  grep -q 'admissionPolicy.enabled' "$f" && continue
-  { echo '{{- if .Values.admissionPolicy.enabled }}'; cat "$f"; echo '{{- end }}'; } > "$f.tmp" && mv "$f.tmp" "$f"
-done
 
 # PodMonitor for runner and orchestrator pods (mirrors config/prometheus/podmonitor.yaml).
 mkdir -p "$chart/templates/prometheus"
@@ -221,9 +221,11 @@ fi
 grep -q '^admissionPolicy:' "$chart/values.yaml" || cat >> "$chart/values.yaml" <<'EOV'
 
 admissionPolicy:
-  # -- Install the ValidatingAdmissionPolicy that confines each on-demand orchestrator
-  # ServiceAccount to its own work orders. Needs Kubernetes 1.30 or later; set to
-  # false on older clusters.
+  # -- Install the ValidatingAdmissionPolicies: orchestrator-secrets and
+  # orchestrator-runners confine each on-demand orchestrator ServiceAccount to its own
+  # work orders, and runner-locks lets a runner pod that runs the access check (fixed
+  # fleets and warm pools with an access list) create only its own ClaudeRunnerLock.
+  # Needs Kubernetes 1.30 or later; set to false on older clusters.
   enabled: true
 
 ## Namespaces the manager watches, comma-separated. Empty watches all namespaces, or only

@@ -25,9 +25,3 @@ rules:
   - patch
   - update
   - watch
-- apiGroups:
-  - claude.cloudeng.ps
-  resources:
-  - clauderunnerlocks/status
-  verbs:
-  - get

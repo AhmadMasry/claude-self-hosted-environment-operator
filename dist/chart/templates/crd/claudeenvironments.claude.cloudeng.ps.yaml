@@ -60,7 +60,9 @@ spec:
               authorization:
                 description: |-
                   Authorization restricts who may run sessions on this environment. Unset
-                  means every member of the Anthropic organization may. On-demand only.
+                  means every member of the Anthropic organization may. It applies in every
+                  mode; on a fixed fleet or a warm pool, an access check runs in the runner
+                  pods before Claude starts.
                 properties:
                   allowedAccountsFrom:
                     description: |-
@@ -108,7 +110,10 @@ spec:
                       fails the session with the reason. It costs one such pod for each new
                       session or message from an account that is not on the list, about five
                       at a time for an environment (a soft bound); beyond that, and for
-                      Anthropic's automatic retries, the hook refuses as with AtSpawn.
+                      Anthropic's automatic retries, the hook refuses as with AtSpawn. Refusal
+                      has no effect on a fixed fleet, whose access check always reports the
+                      reason in the session; on a warm pool it applies to sessions that reach
+                      the hook, not to those a standby runner takes.
                     enum:
                     - AtSpawn
                     - InSession
@@ -533,7 +538,10 @@ spec:
                       hookInstaller:
                         description: |-
                           HookInstaller configures the install-hook init container the operator
-                          adds to the orchestrator pod.
+                          adds to the orchestrator pod. Its resources also apply to the
+                          install-refusal init container of a refusal pod and to the
+                          install-access-check init container of a warm pool's standby runner
+                          pods; a fixed fleet's install-access-check uses the defaults.
                         properties:
                           resources:
                             description: |-
@@ -7015,13 +7023,17 @@ spec:
             - message: fixed.persistentWorkspace requires runner.settings.lockToAccount
               rule: '!has(self.fixed) || !has(self.fixed.persistentWorkspace) || (has(self.runner.settings.lockToAccount)
                 && size(self.runner.settings.lockToAccount) > 0)'
-            - message: authorization requires onDemand; restrict a fixed fleet with
-                runner.settings.lockToAccount
-              rule: '!has(self.authorization) || has(self.onDemand)'
-            - message: 'authorization cannot be combined with onDemand.orchestrator.minIdle:
-                a standby runner serves whoever dispatches next'
-              rule: '!has(self.authorization) || !has(self.onDemand) || !has(self.onDemand.orchestrator.minIdle)
-                || self.onDemand.orchestrator.minIdle == 0'
+            - message: authorization cannot be combined with fixed.persistentWorkspace
+              rule: '!has(self.authorization) || !has(self.fixed) || !has(self.fixed.persistentWorkspace)'
+            - message: 'authorization cannot be combined with --lock-to-account (runner.settings.lockToAccount,
+                runner.extraArgs or SELF_HOSTED_RUNNER_LOCK_TO_ACCOUNT in runner.env):
+                a pre-locked runner serves one account, so the list could act on that
+                account only'
+              rule: '!has(self.authorization) || ((!has(self.runner.settings.lockToAccount)
+                || size(self.runner.settings.lockToAccount) == 0) && (!has(self.runner.extraArgs)
+                || !self.runner.extraArgs.exists(a, a == ''--lock-to-account'' ||
+                a.startsWith(''--lock-to-account=''))) && (!has(self.runner.env) ||
+                !self.runner.env.exists(e, e.name == ''SELF_HOSTED_RUNNER_LOCK_TO_ACCOUNT'')))'
           status:
             description: ClaudeEnvironmentStatus defines the observed state of ClaudeEnvironment.
             properties:

@@ -366,8 +366,9 @@ func (r *ClaudeEnvironmentReconciler) resolveSecret(ctx context.Context, env *se
 // reportAccessList publishes whether the environment restricts who may use it,
 // and degrades it when the access list is missing, holds lines that are not
 // account IDs, or can be bypassed through another environment in the namespace
-// that uses the same key. It only reports: the spawn-runner hook and the ClaudeRunner
-// controller make the decisions, from an uncached read.
+// that uses the same key. It only reports: the spawn-runner hook, the access
+// check in the runner pods of a fixed fleet or a warm pool, the ClaudeRunner
+// controller and reconcileLocks make the decisions, from an uncached read.
 func (r *ClaudeEnvironmentReconciler) reportAccessList(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass) error {
 	if env.Spec.Authorization == nil {
 		meta.RemoveStatusCondition(&env.Status.Conditions, selfhostedv1alpha1.ConditionAccessRestricted)

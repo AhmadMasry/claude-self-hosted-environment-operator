@@ -177,9 +177,11 @@ networkPolicy:
 
 
 admissionPolicy:
-  # -- Install the ValidatingAdmissionPolicy that confines each on-demand orchestrator
-  # ServiceAccount to its own work orders. Needs Kubernetes 1.30 or later; set to
-  # false on older clusters.
+  # -- Install the ValidatingAdmissionPolicies: orchestrator-secrets and
+  # orchestrator-runners confine each on-demand orchestrator ServiceAccount to its own
+  # work orders, and runner-locks lets a runner pod that runs the access check (fixed
+  # fleets and warm pools with an access list) create only its own ClaudeRunnerLock.
+  # Needs Kubernetes 1.30 or later; set to false on older clusters.
   enabled: true
 
 # -- Namespaces the manager watches, comma-separated. Empty watches all namespaces, or only

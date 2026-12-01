@@ -19,9 +19,3 @@ rules:
   - clauderunnerlocks
   verbs:
   - '*'
-- apiGroups:
-  - claude.cloudeng.ps
-  resources:
-  - clauderunnerlocks/status
-  verbs:
-  - get

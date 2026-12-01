@@ -27,8 +27,9 @@ for the verification commands.
 
 ## Requirements
 
-- Kubernetes 1.30 or later for the `ValidatingAdmissionPolicy` that confines each on-demand
-  orchestrator to its own work orders (`admissionPolicy.enabled`); set it to `false` on older clusters.
+- Kubernetes 1.30 or later for the `ValidatingAdmissionPolicy` objects that confine each on-demand
+  orchestrator to its own work orders and each runner pod that runs the access check to its own
+  ClaudeRunnerLock (`admissionPolicy.enabled`); set it to `false` on older clusters.
 - `rbac.namespaced=true` gives the manager a Role in the release namespace instead of a ClusterRole, and
   the manager then watches that namespace unless `watchNamespaces` lists others; each listed namespace
   gets its own copy of the Role and a RoleBinding. Set `networkPolicy.apiServerEndpoints` whenever an on-demand environment enables
@@ -78,7 +79,7 @@ After installing, create a `ClaudeEnvironment`; see the
 | prometheus.enabled | bool | `false` |  |
 | networkPolicy.enabled | bool | `false` |  |
 | networkPolicy.apiServerEndpoints | list | `[]` | API server addresses (ip:port, IPv6 bracketed) for the orchestrator egress NetworkPolicy of on-demand environments. Empty reads the default/kubernetes Endpoints, which rbac.namespaced=true does not grant: in that mode this list is required whenever an on-demand environment enables spec.runner.networkPolicy. Find the values with: kubectl get endpoints kubernetes -n default |
-| admissionPolicy.enabled | bool | `true` | Install the ValidatingAdmissionPolicy that confines each on-demand orchestrator ServiceAccount to its own work orders. Needs Kubernetes 1.30 or later; set to false on older clusters. |
+| admissionPolicy.enabled | bool | `true` | Install the ValidatingAdmissionPolicies: orchestrator-secrets and orchestrator-runners confine each on-demand orchestrator ServiceAccount to its own work orders, and runner-locks lets a runner pod that runs the access check (fixed fleets and warm pools with an access list) create only its own ClaudeRunnerLock. Needs Kubernetes 1.30 or later; set to false on older clusters. |
 | watchNamespaces | string | `""` | Namespaces the manager watches, comma-separated. Empty watches all namespaces, or only the release namespace when rbac.namespaced is true; with rbac.namespaced, each listed namespace other than the release namespace also gets a copy of the manager Role and a RoleBinding, and the namespaces must exist (manager flag --watch-namespaces). |
 | tracing.endpoint | string | `""` | OTLP gRPC endpoint for traces; empty falls back to $OTEL_EXPORTER_OTLP_ENDPOINT, and tracing stays off when neither is set (manager flag --tracing-endpoint). |
 | tracing.sampleRatio | float | `0.1` | Fraction of root spans sampled; the manager flag is tracing-sample-ratio. |

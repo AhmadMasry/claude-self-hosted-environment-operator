@@ -115,6 +115,14 @@ spec:
               sessionUUID:
                 description: SessionUUID is the session UUID from CLAUDE_RUNNER_SESSION_UUID.
                 type: string
+              standby:
+                description: |-
+                  Standby is set by the hook for a pre-warm request of a warm pool
+                  (onDemand.orchestrator.minIdle above 0) whose environment has an access
+                  list. Such a request has no session and no account yet, so the hook lets
+                  it through unchecked; the runner's pod then runs the access check when
+                  its session arrives.
+                type: boolean
               workOrderSecretRef:
                 description: WorkOrderSecretRef names the Secret that holds the single-use
                   work-order JWT.

@@ -107,7 +107,10 @@ spec:
                       fails the session with the reason. It costs one such pod for each new
                       session or message from an account that is not on the list, about five
                       at a time for an environment (a soft bound); beyond that, and for
-                      Anthropic's automatic retries, the hook refuses as with AtSpawn.
+                      Anthropic's automatic retries, the hook refuses as with AtSpawn. Refusal
+                      has no effect on a fixed fleet, whose access check always reports the
+                      reason in the session; on a warm pool it applies to sessions that reach
+                      the hook, not to those a standby runner takes.
                     enum:
                     - AtSpawn
                     - InSession
@@ -532,7 +535,10 @@ spec:
                       hookInstaller:
                         description: |-
                           HookInstaller configures the install-hook init container the operator
-                          adds to the orchestrator pod.
+                          adds to the orchestrator pod. Its resources also apply to the
+                          install-refusal init container of a refusal pod and to the
+                          install-access-check init container of a warm pool's standby runner
+                          pods; a fixed fleet's install-access-check uses the defaults.
                         properties:
                           resources:
                             description: |-
