@@ -847,3 +847,16 @@ func TestWriteLogRecordsAStandbyRequest(t *testing.T) {
 		t.Fatalf("only a standby request logs the field: %s", buf.String())
 	}
 }
+
+func TestRunChecksAPrewarmRequestThatCarriesASessionUUID(t *testing.T) {
+	c := newClient(warmPool(1), accessList(exampleAccount+"\n"))
+	in := prewarmInput()
+	in.SessionUUID = "uuid-1"
+	res := Run(context.Background(), c, in, []byte("eyJ.fake.jwt"), "")
+	if res.ExitCode != ExitNonRetryable || res.Outcome != outcomeDenied || res.Authorization != AuthorizationDenied || res.Standby {
+		t.Fatalf("want a refusal in the hook: %+v", res)
+	}
+	if n := spawned(t, c); n != 0 {
+		t.Fatalf("a refused request must create nothing, found %d objects", n)
+	}
+}

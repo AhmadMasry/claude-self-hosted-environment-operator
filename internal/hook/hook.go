@@ -113,7 +113,7 @@ func refusesInSession(env *selfhostedv1alpha1.ClaudeEnvironment, spawnReason str
 // account, and is not one.
 func isStandbyRequest(env *selfhostedv1alpha1.ClaudeEnvironment, in Input) bool {
 	return env.Spec.OnDemand != nil && env.Spec.OnDemand.Orchestrator.MinIdle > 0 &&
-		in.SpawnReason == "prewarm" && in.SessionID == "" && in.AccountID == ""
+		in.SpawnReason == "prewarm" && in.SessionID == "" && in.SessionUUID == "" && in.AccountID == ""
 }
 
 // Run checks the session creator against the environment's access list, when
