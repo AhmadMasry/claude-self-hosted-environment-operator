@@ -629,14 +629,23 @@ func fleetGeneration(ctx context.Context, ns string) func() (int64, error) {
 }
 
 // fleetPod creates a runner pod of env by hand, as the Deployment would;
-// checked pods carry the access-check label.
+// checked pods carry the access-check label and the installer of the fleet's
+// current pod template (without its volume mounts).
 func fleetPod(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, name string, checked bool) *corev1.Pod {
 	labels := builders.RunnerSelectorLabels(env)
-	if checked {
-		labels[selfhostedv1alpha1.LabelAccessCheck] = "true"
-	}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: env.Namespace, Labels: labels},
 		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: builders.RunnerContainerName, Image: runnerImage}}}}
+	if checked {
+		labels[selfhostedv1alpha1.LabelAccessCheck] = "true"
+		tpl, err := fleetTemplate(ctx, env.Namespace)()
+		ExpectWithOffset(1, err).NotTo(HaveOccurred())
+		for _, c := range tpl.Spec.InitContainers {
+			if c.Name == builders.AccessCheckInitContainerName {
+				c.VolumeMounts = nil
+				pod.Spec.InitContainers = append(pod.Spec.InitContainers, c)
+			}
+		}
+	}
 	ExpectWithOffset(1, k8sClient.Create(ctx, pod)).To(Succeed())
 	return pod
 }
@@ -831,6 +840,47 @@ var _ = Describe("ClaudeEnvironment protected fixed fleet", func() {
 		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), timeout, interval).Should(And(
 			haveReason(metav1.ConditionTrue, selfhostedv1alpha1.ReasonAccessListEnforced),
 			HaveField("Message", HaveSuffix("; the check runs in the runner pods"))))
+	})
+
+	It("reports AccessCheckPending while pods still run the check with the previous mode", func() {
+		env := protectedFleet(newNamespace(ctx))
+		env.Spec.Authorization.Mode = selfhostedv1alpha1.AuthorizationAudit
+		key := start(env)
+		fleetPod(ctx, env, "platform-runner-audit", true)
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Authorization.Mode = selfhostedv1alpha1.AuthorizationEnforce
+		})
+		pending := And(haveReason(metav1.ConditionFalse, selfhostedv1alpha1.ReasonAccessCheckPending),
+			HaveField("Message", Equal("1 of 1 runner pods do not run the access check yet")))
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), timeout, interval).Should(pending)
+		Consistently(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), 2*time.Second, interval).Should(pending)
+
+		By("reporting True once the pods run the check with the current mode")
+		Eventually(fleetTemplate(ctx, env.Namespace), timeout, interval).Should(
+			HaveField("Spec.InitContainers", ContainElement(HaveField("Args", ContainElement(Not(ContainSubstring(`"audit":true`)))))))
+		Expect(k8sClient.Delete(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "platform-runner-audit", Namespace: env.Namespace}})).To(Succeed())
+		fleetPod(ctx, env, "platform-runner-enforce", true)
+		poke(ctx, key, "1")
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), timeout, interval).Should(
+			haveReason(metav1.ConditionTrue, selfhostedv1alpha1.ReasonAccessListEnforced))
+	})
+
+	It("reports AccessCheckPending while pods still run the check with the previous list ConfigMap", func() {
+		env := protectedFleet(newNamespace(ctx))
+		key := start(env)
+		fleetPod(ctx, env, "platform-runner-old-list", true)
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), timeout, interval).Should(
+			haveReason(metav1.ConditionTrue, selfhostedv1alpha1.ReasonAccessListEnforced))
+
+		const renamed = "renamed-access"
+		Expect(k8sClient.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: renamed, Namespace: env.Namespace},
+			Data: map[string]string{accessListKey: alice + "\n"}})).To(Succeed())
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Authorization.AllowedAccountsFrom.ConfigMapKeyRef.Name = renamed
+		})
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), timeout, interval).Should(And(
+			haveReason(metav1.ConditionFalse, selfhostedv1alpha1.ReasonAccessCheckPending),
+			HaveField("Message", Equal("1 of 1 runner pods do not run the access check yet"))))
 	})
 
 	It("does not report AccessRestricted True for a list added to a running fleet while the Secret is missing", func() {

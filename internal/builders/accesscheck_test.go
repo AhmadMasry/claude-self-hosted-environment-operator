@@ -478,3 +478,39 @@ func TestRunnerRoleBindingNeverBindsDefault(t *testing.T) {
 		}
 	}
 }
+
+func TestRunsCurrentAccessCheck(t *testing.T) {
+	both(t, func(t *testing.T, env *selfhostedv1alpha1.ClaudeEnvironment, meta metav1.ObjectMeta, spec corev1.PodSpec) {
+		pod := &corev1.Pod{ObjectMeta: meta, Spec: spec}
+		if !RunsCurrentAccessCheck(pod, env) {
+			t.Fatal("a pod built from the current settings runs the current check")
+		}
+		for name, edit := range map[string]func(e *selfhostedv1alpha1.ClaudeEnvironment){
+			"mode": func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+				e.Spec.Authorization.Mode = selfhostedv1alpha1.AuthorizationAudit
+			},
+			"ConfigMap name": func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+				e.Spec.Authorization.AllowedAccountsFrom.ConfigMapKeyRef.Name = "renamed-list"
+			},
+			"ConfigMap key": func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+				e.Spec.Authorization.AllowedAccountsFrom.ConfigMapKeyRef.Key = "renamed-key"
+			},
+		} {
+			changed := env.DeepCopy()
+			edit(changed)
+			if RunsCurrentAccessCheck(pod, changed) {
+				t.Errorf("a pod built before the %s changed does not run the current check", name)
+			}
+		}
+		unlabelled := pod.DeepCopy()
+		delete(unlabelled.Labels, selfhostedv1alpha1.LabelAccessCheck)
+		if RunsCurrentAccessCheck(unlabelled, env) {
+			t.Error("a pod without the label does not run the check")
+		}
+		noInstaller := pod.DeepCopy()
+		noInstaller.Spec.InitContainers = noInstaller.Spec.InitContainers[1:]
+		if RunsCurrentAccessCheck(noInstaller, env) {
+			t.Error("a pod without the installer does not run the check")
+		}
+	})
+}

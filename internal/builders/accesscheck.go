@@ -123,6 +123,30 @@ func accessCheckSettings(env *selfhostedv1alpha1.ClaudeEnvironment) string {
 	return string(b)
 }
 
+// accessCheckInstallerArgs are the arguments of the install-access-check init
+// container, which carry the check's settings.
+func accessCheckInstallerArgs(env *selfhostedv1alpha1.ClaudeEnvironment) []string {
+	return []string{"--install-access-check", AccessCheckInstallDir, accessCheckSettings(env)}
+}
+
+// RunsCurrentAccessCheck reports whether pod runs the access check with the
+// environment's current settings: it carries the access-check label and its
+// install-access-check init container installs what WithAccessCheck would
+// install now. A pod built for another mode, list ConfigMap or key, such as
+// one of a rollout still under way, does not.
+func RunsCurrentAccessCheck(pod *corev1.Pod, env *selfhostedv1alpha1.ClaudeEnvironment) bool {
+	if env.Spec.Authorization == nil || pod.Labels[selfhostedv1alpha1.LabelAccessCheck] != labelTrue {
+		return false
+	}
+	want := accessCheckInstallerArgs(env)
+	for _, c := range pod.Spec.InitContainers {
+		if c.Name == AccessCheckInitContainerName {
+			return slices.Equal(c.Args, want)
+		}
+	}
+	return false
+}
+
 // identityVolume projects what the check needs to prove which pod it runs
 // in: a token bound to the pod, the cluster CA, and the pod's name, UID and
 // namespace.
@@ -177,7 +201,7 @@ func WithAccessCheck(meta *metav1.ObjectMeta, spec *corev1.PodSpec, env *selfhos
 		Name:            AccessCheckInitContainerName,
 		Image:           hookImage,
 		Command:         []string{HookBinaryPath},
-		Args:            []string{"--install-access-check", AccessCheckInstallDir, accessCheckSettings(env)},
+		Args:            accessCheckInstallerArgs(env),
 		VolumeMounts:    []corev1.VolumeMount{{Name: volAccessCheck, MountPath: AccessCheckInstallDir}},
 		Resources:       hookInstallerResources(installer),
 		SecurityContext: restrictedContainerSecurityContext(),

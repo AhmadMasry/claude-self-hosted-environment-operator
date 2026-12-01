@@ -715,8 +715,10 @@ func (r *ClaudeEnvironmentReconciler) reconcileFixed(ctx context.Context, env *s
 }
 
 // uncheckedRunnerPods counts the environment's runner pods that are not being
-// deleted, and those of them that do not run the access check: for instance
-// the pods of a rollout still under way, which serve every account.
+// deleted, and those of them that do not run the access check with the
+// environment's current settings: for instance the pods of a rollout still
+// under way, which serve every account, or run the check in Audit mode or
+// against another list.
 func (r *ClaudeEnvironmentReconciler) uncheckedRunnerPods(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment) (unchecked, total int, err error) {
 	pods := &corev1.PodList{}
 	if err := r.List(ctx, pods, client.InNamespace(env.Namespace), client.MatchingLabels(builders.RunnerSelectorLabels(env))); err != nil {
@@ -727,7 +729,7 @@ func (r *ClaudeEnvironmentReconciler) uncheckedRunnerPods(ctx context.Context, e
 			continue
 		}
 		total++
-		if _, ok := pods.Items[i].Labels[selfhostedv1alpha1.LabelAccessCheck]; !ok {
+		if !builders.RunsCurrentAccessCheck(&pods.Items[i], env) {
 			unchecked++
 		}
 	}
