@@ -51,6 +51,11 @@ const (
 	// holdDuration is how long a pod that is being replaced waits to be
 	// deleted before it fails the session.
 	holdDuration = 60 * time.Second
+	// decodeWaitDelay is how long the verifier's output may stay open after
+	// the budget has killed it, for instance by a child it left behind.
+	decodeWaitDelay = 2 * time.Second
+	// diagnosticWriteTimeout bounds the write of the diagnostic line.
+	diagnosticWriteTimeout = time.Second
 	// containerLog is the runner's stdout, which is the container's log.
 	containerLog = "/proc/1/fd/1"
 
@@ -190,6 +195,7 @@ func readSettings(path string) (builders.AccessCheckSettings, error) {
 func decodeToken(ctx context.Context, environ []string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, lookupEnv(environ, claudeBinEnv), "self-hosted-runner", "decode-token")
 	cmd.Env = environ
+	cmd.WaitDelay = decodeWaitDelay
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	if err := cmd.Run(); err != nil {
@@ -211,12 +217,16 @@ func lookupEnv(environ []string, key string) string {
 }
 
 // writeDiagnostic writes the decision to the container's log. A log that
-// cannot be written does not change the decision.
+// cannot be written does not change the decision, and one that nobody reads
+// does not hold the session up: the log is opened without blocking, and a
+// write to a full pipe gives up after diagnosticWriteTimeout (where Go polls
+// the pipe; elsewhere the write fails at once).
 func (r runner) writeDiagnostic(out Outcome) {
-	f, err := os.OpenFile(r.logPath, os.O_WRONLY|os.O_APPEND, 0)
+	f, err := os.OpenFile(r.logPath, os.O_WRONLY|os.O_APPEND|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return
 	}
+	_ = f.SetWriteDeadline(time.Now().Add(diagnosticWriteTimeout))
 	_, _ = io.WriteString(f, diagnosticLine(out))
 	_ = f.Close()
 }

@@ -18,6 +18,7 @@ package accesscheck
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -450,5 +451,80 @@ func TestDiagnosticLine(t *testing.T) {
 				t.Fatalf("diagnosticLine = %q, want %q", got, c.want)
 			}
 		})
+	}
+}
+
+func TestRunDoesNotWaitOnTheContainerLog(t *testing.T) {
+	dir := scene{claims: userClaims(bob), list: onList}.build(t)
+	fifo := filepath.Join(dir, "stalled-log")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skipf("no FIFO here: %v", err)
+	}
+	done := make(chan string, 1)
+	go func() {
+		_, stderr := runIn(t, dir, func(r *runner) { r.logPath = fifo })
+		done <- stderr
+	}()
+	select {
+	case stderr := <-done:
+		if stderr != lineBobNotOn+"\n" {
+			t.Fatalf("stderr %q", stderr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the check waited on a container log nobody reads")
+	}
+}
+
+func TestDecodeTokenEndsWithinItsBudget(t *testing.T) {
+	dir := t.TempDir()
+	// The verifier leaves a child behind that holds its stdout open.
+	writeFile(t, filepath.Join(dir, "claude"), "#!/bin/sh\nsleep 20 &\nexec sleep 20\n", 0o700)
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := decodeToken(ctx, environ(dir)); err == nil {
+		t.Fatal("want an error")
+	}
+	if took := time.Since(start); took > decodeWaitDelay+5*time.Second {
+		t.Fatalf("decodeToken returned after %v, past its budget", took)
+	}
+}
+
+func TestRunDoesNotWaitOnAFullContainerLog(t *testing.T) {
+	dir := scene{claims: userClaims(bob), list: onList}.build(t)
+	fifo := filepath.Join(dir, "full-log")
+	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
+		t.Skipf("no FIFO here: %v", err)
+	}
+	// A reader that never reads, and a pipe filled to the brim.
+	rfd, err := syscall.Open(fifo, syscall.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = syscall.Close(rfd) }()
+	wfd, err := syscall.Open(fifo, syscall.O_WRONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chunk := make([]byte, 4096)
+	for {
+		if _, err := syscall.Write(wfd, chunk); err != nil {
+			break
+		}
+	}
+	_ = syscall.Close(wfd)
+
+	done := make(chan string, 1)
+	go func() {
+		_, stderr := runIn(t, dir, func(r *runner) { r.logPath = fifo })
+		done <- stderr
+	}()
+	select {
+	case stderr := <-done:
+		if stderr != lineBobNotOn+"\n" {
+			t.Fatalf("stderr %q", stderr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the check waited on a container log nobody reads")
 	}
 }
