@@ -1,0 +1,448 @@
+/*
+Copyright 2026 Ahmad Masry.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package builders
+
+import (
+	"encoding/json"
+	"net/netip"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+
+	corev1 "k8s.io/api/core/v1"
+	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	selfhostedv1alpha1 "github.com/AhmadMasry/claude-self-hosted-environment-operator/api/v1alpha1"
+)
+
+const (
+	testListConfigMap = "platform-access"
+	testListKey       = "accounts"
+	testRunnerSA      = testEnvName + "-runner"
+	testInitContainer = "fetch-ca"
+	testOperatorPull  = "operator-regcred"
+	testInstallerCPU  = "100m"
+	defaultInstallCPU = "10m"
+	defaultInstallMem = "32Mi"
+)
+
+func protect(env *selfhostedv1alpha1.ClaudeEnvironment, mode selfhostedv1alpha1.AuthorizationMode) *selfhostedv1alpha1.ClaudeEnvironment {
+	env.Spec.Authorization = &selfhostedv1alpha1.AuthorizationSpec{Mode: mode, AllowedAccountsFrom: selfhostedv1alpha1.AccountListSource{
+		ConfigMapKeyRef: selfhostedv1alpha1.ConfigMapKeyRef{Name: testListConfigMap, Key: testListKey}}}
+	return env
+}
+
+func protectedFleet() *selfhostedv1alpha1.ClaudeEnvironment {
+	env := protect(testEnv(), selfhostedv1alpha1.AuthorizationEnforce)
+	env.Spec.Runner.ExtraArgs = []string{"--some-flag", "--"}
+	env.Spec.Runner.PodTemplate.InitContainers = []selfhostedv1alpha1.InitContainer{{Name: testInitContainer, Image: "example.com/ca:1"}}
+	return env
+}
+
+func protectedPool() *selfhostedv1alpha1.ClaudeEnvironment {
+	env := protect(onDemandEnv(), selfhostedv1alpha1.AuthorizationEnforce)
+	env.Spec.OnDemand.Orchestrator.MinIdle = 1
+	env.Spec.OnDemand.Orchestrator.HookInstaller = &selfhostedv1alpha1.HookInstallerSpec{Resources: corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(testInstallerCPU)}}}
+	env.Spec.OnDemand.Orchestrator.PodTemplate.ImagePullSecrets = []corev1.LocalObjectReference{{Name: testRunnerPullSecret}, {Name: testOperatorPull}}
+	env.Spec.Runner.PodTemplate.ImagePullSecrets = []corev1.LocalObjectReference{{Name: testRunnerPullSecret}}
+	return env
+}
+
+// checkedFleetPod is the fleet's Deployment pod template after WithAccessCheck.
+func checkedFleetPod(env *selfhostedv1alpha1.ClaudeEnvironment) (metav1.ObjectMeta, corev1.PodSpec) {
+	tmpl := FixedDeployment(env, "hash", nil).Spec.Template
+	WithAccessCheck(&tmpl.ObjectMeta, &tmpl.Spec, env, testOperatorImage)
+	return tmpl.ObjectMeta, tmpl.Spec
+}
+
+func checkedPoolPod(env *selfhostedv1alpha1.ClaudeEnvironment) (metav1.ObjectMeta, corev1.PodSpec) {
+	pod := OnDemandRunnerPod(env, testRunner(), "hash", nil)
+	WithAccessCheck(&pod.ObjectMeta, &pod.Spec, env, testOperatorImage)
+	return pod.ObjectMeta, pod.Spec
+}
+
+// both runs fn on a protected fleet's pod and on a protected pool's pod.
+func both(t *testing.T, fn func(t *testing.T, env *selfhostedv1alpha1.ClaudeEnvironment, meta metav1.ObjectMeta, spec corev1.PodSpec)) {
+	t.Helper()
+	t.Run("fleet", func(t *testing.T) {
+		env := protectedFleet()
+		meta, spec := checkedFleetPod(env)
+		fn(t, env, meta, spec)
+	})
+	t.Run("pool", func(t *testing.T) {
+		env := protectedPool()
+		meta, spec := checkedPoolPod(env)
+		fn(t, env, meta, spec)
+	})
+}
+
+func runnerContainer(t *testing.T, spec corev1.PodSpec) corev1.Container {
+	t.Helper()
+	for _, c := range spec.Containers {
+		if c.Name == RunnerContainerName {
+			return c
+		}
+	}
+	t.Fatalf("no runner container: %+v", spec.Containers)
+	return corev1.Container{}
+}
+
+func settingsOf(t *testing.T, spec corev1.PodSpec) AccessCheckSettings {
+	t.Helper()
+	ic := spec.InitContainers[0]
+	var s AccessCheckSettings
+	if err := json.Unmarshal([]byte(ic.Args[len(ic.Args)-1]), &s); err != nil {
+		t.Fatalf("settings are not JSON: %v", err)
+	}
+	return s
+}
+
+func TestRunsAccessCheck(t *testing.T) {
+	pool := protectedPool()
+	onDemand := protectedPool()
+	onDemand.Spec.OnDemand.Orchestrator.MinIdle = 0
+	unprotectedFleet := testEnv()
+	unprotectedPool := onDemandEnv()
+	unprotectedPool.Spec.OnDemand.Orchestrator.MinIdle = 1
+	for name, c := range map[string]struct {
+		env  *selfhostedv1alpha1.ClaudeEnvironment
+		want bool
+	}{
+		"protected fleet":       {protectedFleet(), true},
+		"protected warm pool":   {pool, true},
+		"protected on-demand":   {onDemand, false},
+		"unprotected fleet":     {unprotectedFleet, false},
+		"unprotected warm pool": {unprotectedPool, false},
+	} {
+		if got := RunsAccessCheck(c.env); got != c.want {
+			t.Errorf("%s: got %v want %v", name, got, c.want)
+		}
+	}
+}
+
+func TestWithAccessCheckAddsTheLabel(t *testing.T) {
+	both(t, func(t *testing.T, env *selfhostedv1alpha1.ClaudeEnvironment, meta metav1.ObjectMeta, _ corev1.PodSpec) {
+		if meta.Labels[selfhostedv1alpha1.LabelAccessCheck] != labelTrue {
+			t.Errorf("labels: %v", meta.Labels)
+		}
+		if meta.Labels[selfhostedv1alpha1.LabelEnvironment] != env.Name || meta.Labels[selfhostedv1alpha1.LabelRole] != selfhostedv1alpha1.RoleRunner {
+			t.Errorf("the runner's own labels stay: %v", meta.Labels)
+		}
+	})
+}
+
+func TestWithAccessCheckPutsInstallAccessCheckFirst(t *testing.T) {
+	t.Run("fleet", func(t *testing.T) {
+		_, spec := checkedFleetPod(protectedFleet())
+		names := make([]string, 0, len(spec.InitContainers))
+		for _, c := range spec.InitContainers {
+			names = append(names, c.Name)
+		}
+		if !slices.Equal(names, []string{AccessCheckInitContainerName, testInitContainer}) {
+			t.Fatalf("init containers: %v", names)
+		}
+	})
+	both(t, func(t *testing.T, _ *selfhostedv1alpha1.ClaudeEnvironment, _ metav1.ObjectMeta, spec corev1.PodSpec) {
+		ic := spec.InitContainers[0]
+		if ic.Name != AccessCheckInitContainerName || ic.Image != testOperatorImage || !slices.Equal(ic.Command, []string{HookBinaryPath}) ||
+			len(ic.Args) != 3 || ic.Args[0] != "--install-access-check" || ic.Args[1] != AccessCheckInstallDir {
+			t.Fatalf("installer wrong: %+v", ic)
+		}
+		if len(ic.VolumeMounts) != 1 || ic.VolumeMounts[0].MountPath != AccessCheckInstallDir || ic.VolumeMounts[0].ReadOnly {
+			t.Fatalf("the installer writes the check's volume: %+v", ic.VolumeMounts)
+		}
+	})
+}
+
+func TestWithAccessCheckPassesTheSettings(t *testing.T) {
+	both(t, func(t *testing.T, env *selfhostedv1alpha1.ClaudeEnvironment, _ metav1.ObjectMeta, spec corev1.PodSpec) {
+		want := AccessCheckSettings{Environment: env.Name, ConfigMapName: testListConfigMap, ConfigMapKey: testListKey}
+		if got := settingsOf(t, spec); got != want {
+			t.Errorf("settings: got %+v want %+v", got, want)
+		}
+	})
+	audit := protect(protectedFleet(), selfhostedv1alpha1.AuthorizationAudit)
+	_, spec := checkedFleetPod(audit)
+	if s := settingsOf(t, spec); !s.Audit || s.APIServer != "" {
+		t.Errorf("Audit mode must reach the check, and the API server is the installer's to fill: %+v", s)
+	}
+	defaulted := protect(protectedFleet(), "")
+	_, spec = checkedFleetPod(defaulted)
+	if settingsOf(t, spec).Audit {
+		t.Error("an unset mode is Enforce")
+	}
+	// The settings are part of the Deployment's pod template: the same
+	// environment must give the same string, or the fleet rolls for nothing.
+	_, again := checkedFleetPod(defaulted)
+	if spec.InitContainers[0].Args[2] != again.InitContainers[0].Args[2] {
+		t.Error("the settings must be stable")
+	}
+}
+
+func TestWithAccessCheckKeepsTheInstallerUnderTheRestrictedProfile(t *testing.T) {
+	both(t, func(t *testing.T, _ *selfhostedv1alpha1.ClaudeEnvironment, _ metav1.ObjectMeta, spec corev1.PodSpec) {
+		for _, ctr := range []corev1.Container{runnerContainer(t, spec), spec.InitContainers[0]} {
+			sc := ctr.SecurityContext
+			restricted := sc != nil && sc.AllowPrivilegeEscalation != nil && !*sc.AllowPrivilegeEscalation &&
+				sc.ReadOnlyRootFilesystem != nil && *sc.ReadOnlyRootFilesystem &&
+				sc.Capabilities != nil && slices.Contains(sc.Capabilities.Drop, capabilityAll)
+			if !restricted {
+				t.Errorf("container %s must satisfy the Restricted profile: %+v", ctr.Name, sc)
+			}
+		}
+		psc := spec.SecurityContext
+		if psc == nil || psc.RunAsNonRoot == nil || !*psc.RunAsNonRoot || psc.SeccompProfile == nil || psc.SeccompProfile.Type != corev1.SeccompProfileTypeRuntimeDefault {
+			t.Errorf("pod security context must satisfy the Restricted profile: %+v", psc)
+		}
+	})
+}
+
+func TestWithAccessCheckInstallerResources(t *testing.T) {
+	_, spec := checkedPoolPod(protectedPool())
+	if got := spec.InitContainers[0].Resources.Requests.Cpu().String(); got != testInstallerCPU {
+		t.Errorf("a pool's installer uses onDemand.orchestrator.hookInstaller.resources: %s", got)
+	}
+	_, spec = checkedFleetPod(protectedFleet())
+	r := spec.InitContainers[0].Resources
+	if r.Requests.Cpu().String() != defaultInstallCPU || r.Requests.Memory().String() != "16Mi" || r.Limits.Cpu().String() != "50m" || r.Limits.Memory().String() != defaultInstallMem {
+		t.Errorf("a fleet's installer uses the defaults: %+v", r)
+	}
+}
+
+func TestWithAccessCheckMountsTheCheckReadOnly(t *testing.T) {
+	both(t, func(t *testing.T, _ *selfhostedv1alpha1.ClaudeEnvironment, _ metav1.ObjectMeta, spec corev1.PodSpec) {
+		installer := spec.InitContainers[0].VolumeMounts[0].Name
+		var mount *corev1.VolumeMount
+		for _, m := range runnerContainer(t, spec).VolumeMounts {
+			if m.MountPath == AccessCheckMountPath {
+				mount = &m
+			}
+		}
+		if mount == nil || !mount.ReadOnly || mount.Name != installer {
+			t.Fatalf("the runner must mount the installer's volume read-only at %s: %+v", AccessCheckMountPath, mount)
+		}
+		for _, v := range spec.Volumes {
+			if v.Name == installer && v.EmptyDir == nil {
+				t.Errorf("the check's volume is an emptyDir: %+v", v)
+			}
+		}
+	})
+}
+
+func TestWithAccessCheckProjectsThePodsIdentity(t *testing.T) {
+	both(t, func(t *testing.T, _ *selfhostedv1alpha1.ClaudeEnvironment, _ metav1.ObjectMeta, spec corev1.PodSpec) {
+		var mount *corev1.VolumeMount
+		for _, m := range runnerContainer(t, spec).VolumeMounts {
+			if m.MountPath == AccessCheckIdentityPath {
+				mount = &m
+			}
+		}
+		if mount == nil || !mount.ReadOnly {
+			t.Fatalf("the identity must be mounted read-only at %s: %+v", AccessCheckIdentityPath, mount)
+		}
+		var p *corev1.ProjectedVolumeSource
+		for _, v := range spec.Volumes {
+			if v.Name == mount.Name {
+				p = v.Projected
+			}
+		}
+		if p == nil || p.DefaultMode == nil || *p.DefaultMode != 0o444 || len(p.Sources) != 3 {
+			t.Fatalf("projected volume wrong: %+v", p)
+		}
+		tok := p.Sources[0].ServiceAccountToken
+		if tok == nil || tok.Path != IdentityTokenFile || tok.ExpirationSeconds == nil || *tok.ExpirationSeconds != 600 || tok.Audience != "" {
+			t.Errorf("token wrong: %+v", tok)
+		}
+		ca := p.Sources[1].ConfigMap
+		if ca == nil || ca.Name != "kube-root-ca.crt" || !slices.Equal(ca.Items, []corev1.KeyToPath{{Key: "ca.crt", Path: IdentityCAFile}}) {
+			t.Errorf("CA wrong: %+v", ca)
+		}
+		d := p.Sources[2].DownwardAPI
+		if d == nil || len(d.Items) != 3 {
+			t.Fatalf("downward API wrong: %+v", d)
+		}
+		for i, want := range [][2]string{{IdentityPodNameFile, "metadata.name"}, {IdentityPodUIDFile, "metadata.uid"}, {IdentityNamespaceFile, "metadata.namespace"}} {
+			if d.Items[i].Path != want[0] || d.Items[i].FieldRef == nil || d.Items[i].FieldRef.FieldPath != want[1] {
+				t.Errorf("downward API item %d: got %+v want %v", i, d.Items[i], want)
+			}
+		}
+	})
+}
+
+func TestWithAccessCheckLeavesAutomountAsTheEnvironmentSetsIt(t *testing.T) {
+	both(t, func(t *testing.T, _ *selfhostedv1alpha1.ClaudeEnvironment, _ metav1.ObjectMeta, spec corev1.PodSpec) {
+		if a := spec.AutomountServiceAccountToken; a == nil || *a {
+			t.Errorf("automount stays off by default: %v", a)
+		}
+	})
+	env := protectedFleet()
+	env.Spec.Runner.PodTemplate.AutomountServiceAccountToken = new(true)
+	if _, spec := checkedFleetPod(env); !*spec.AutomountServiceAccountToken {
+		t.Error("automount stays on when the environment turns it on")
+	}
+}
+
+func TestWithAccessCheckSetsExecPathBeforeExtraArgs(t *testing.T) {
+	both(t, func(t *testing.T, env *selfhostedv1alpha1.ClaudeEnvironment, _ metav1.ObjectMeta, spec corev1.PodSpec) {
+		args := runnerContainer(t, spec).Args
+		check := AccessCheckMountPath + "/" + AccessCheckName
+		want := append([]string{"--exec-path", check}, env.Spec.Runner.ExtraArgs...)
+		if len(args) < len(want) || !slices.Equal(args[len(args)-len(want):], want) {
+			t.Errorf("args must end with --exec-path %s then the extraArgs: %v", check, args)
+		}
+		if strings.Count(strings.Join(args, " "), "--exec-path") != 1 {
+			t.Errorf("one --exec-path: %v", args)
+		}
+	})
+}
+
+func TestWithAccessCheckReplacesTheWrapper(t *testing.T) {
+	env := protectedFleet()
+	env.Spec.Runner.WrapperScript = &selfhostedv1alpha1.ConfigMapKeyRef{Name: "env-wrapper", Key: "wrapper.sh"}
+	_, spec := checkedFleetPod(env)
+	c := runnerContainer(t, spec)
+	joined := strings.Join(c.Args, " ")
+	if strings.Count(joined, "--exec-path") != 1 || strings.Contains(joined, WrapperMountPath) ||
+		!strings.HasSuffix(joined, "--exec-path "+AccessCheckMountPath+"/"+AccessCheckName+" --some-flag --") {
+		t.Errorf("the check takes the wrapper's place: %v", c.Args)
+	}
+	if s := settingsOf(t, spec); s.NextProgram != WrapperMountPath+"/wrapper.sh" {
+		t.Errorf("the check hands over to the wrapper: %+v", s)
+	}
+	mounted := false
+	for _, m := range c.VolumeMounts {
+		mounted = mounted || m.MountPath == WrapperMountPath
+	}
+	if !mounted {
+		t.Error("the wrapper stays mounted")
+	}
+}
+
+func TestWithAccessCheckUsesTheRunnerServiceAccount(t *testing.T) {
+	both(t, func(t *testing.T, _ *selfhostedv1alpha1.ClaudeEnvironment, _ metav1.ObjectMeta, spec corev1.PodSpec) {
+		if spec.ServiceAccountName != testRunnerSA {
+			t.Errorf("service account: %q", spec.ServiceAccountName)
+		}
+	})
+	env := protectedFleet()
+	env.Spec.Runner.PodTemplate.ServiceAccountName = testRefusalSA
+	if _, spec := checkedFleetPod(env); spec.ServiceAccountName != testRefusalSA {
+		t.Errorf("the pod template's ServiceAccount stays: %q", spec.ServiceAccountName)
+	}
+}
+
+func TestWithAccessCheckAddsTheOrchestratorsPullSecretsOnAPool(t *testing.T) {
+	_, spec := checkedPoolPod(protectedPool())
+	if want := []corev1.LocalObjectReference{{Name: testRunnerPullSecret}, {Name: testOperatorPull}}; !slices.Equal(spec.ImagePullSecrets, want) {
+		t.Errorf("image pull secrets: got %v want %v", spec.ImagePullSecrets, want)
+	}
+	_, spec = checkedFleetPod(protectedFleet())
+	if len(spec.ImagePullSecrets) != 0 {
+		t.Errorf("a fleet has no orchestrator: %v", spec.ImagePullSecrets)
+	}
+}
+
+func TestWithAccessCheckDoesNotChangeTheEnvironment(t *testing.T) {
+	env := protectedFleet()
+	before := env.DeepCopy()
+	checkedFleetPod(env)
+	if !reflect.DeepEqual(env, before) {
+		t.Error("the environment passed in must not be changed")
+	}
+}
+
+func TestRunnerRole(t *testing.T) {
+	role := RunnerRole(protectedFleet())
+	if role.Name != testRunnerSA || role.Namespace != testNamespace || role.Kind != kindRole {
+		t.Fatalf("identity wrong: %+v", role.ObjectMeta)
+	}
+	want := []rbacv1.PolicyRule{
+		{APIGroups: []string{""}, Resources: []string{"configmaps"}, Verbs: []string{verbGet}, ResourceNames: []string{testListConfigMap}},
+		{APIGroups: []string{testAPIGroup}, Resources: []string{"clauderunnerlocks"}, Verbs: []string{verbCreate, verbGet}},
+	}
+	if !reflect.DeepEqual(role.Rules, want) {
+		t.Errorf("rules: got %+v want %+v", role.Rules, want)
+	}
+}
+
+func TestRunnerRoleBinding(t *testing.T) {
+	env := protectedFleet()
+	sa := RunnerServiceAccount(env)
+	if sa == nil || sa.Name != testRunnerSA || sa.Namespace != testNamespace || sa.Kind != kindSA {
+		t.Fatalf("the operator creates %s: %+v", testRunnerSA, sa)
+	}
+	rb := RunnerRoleBinding(env)
+	if rb.Name != testRunnerSA || rb.Namespace != testNamespace || rb.RoleRef != (rbacv1.RoleRef{APIGroup: rbacv1.GroupName, Kind: kindRole, Name: testRunnerSA}) {
+		t.Fatalf("binding wrong: %+v", rb)
+	}
+	if want := []rbacv1.Subject{{Kind: kindSA, Name: testRunnerSA, Namespace: testNamespace}}; !slices.Equal(rb.Subjects, want) {
+		t.Errorf("subjects: %+v", rb.Subjects)
+	}
+
+	env.Spec.Runner.PodTemplate.ServiceAccountName = testRefusalSA
+	if sa := RunnerServiceAccount(env); sa != nil {
+		t.Errorf("no ServiceAccount when the pod template names one: %+v", sa)
+	}
+	if want := []rbacv1.Subject{{Kind: kindSA, Name: testRefusalSA, Namespace: testNamespace}}; !slices.Equal(RunnerRoleBinding(env).Subjects, want) {
+		t.Errorf("the pod template's ServiceAccount is bound: %+v", RunnerRoleBinding(env).Subjects)
+	}
+}
+
+func TestRunnerRBACCarriesPartOf(t *testing.T) {
+	env := protectedFleet()
+	for name, labels := range map[string]map[string]string{
+		kindSA:        RunnerServiceAccount(env).Labels,
+		kindRole:      RunnerRole(env).Labels,
+		"RoleBinding": RunnerRoleBinding(env).Labels,
+	} {
+		if labels[selfhostedv1alpha1.LabelPartOf] != selfhostedv1alpha1.PartOfValue || labels[selfhostedv1alpha1.LabelEnvironment] != testEnvName {
+			t.Errorf("%s labels: %v", name, labels)
+		}
+	}
+}
+
+func TestAccessCheckNetworkPolicy(t *testing.T) {
+	env := protectedFleet()
+	apiServer := APIServerNetworkPolicyFromAddrPorts(env, []netip.AddrPort{netip.MustParseAddrPort("172.18.0.2:6443")})
+	np := AccessCheckNetworkPolicy(env, apiServer)
+	if np.Name != testEnvName+"-egress-apiserver-check" || np.Name != AccessCheckNetworkPolicyName(env) || np.Namespace != testNamespace || np.Kind != kindNetworkPolicy {
+		t.Fatalf("identity wrong: %+v", np.ObjectMeta)
+	}
+	if len(np.Labels) != 2 || np.Labels[selfhostedv1alpha1.LabelEnvironment] != testEnvName || np.Labels[selfhostedv1alpha1.LabelPartOf] != selfhostedv1alpha1.PartOfValue {
+		t.Fatalf("labels wrong: %v", np.Labels)
+	}
+	wantSel := map[string]string{
+		selfhostedv1alpha1.LabelEnvironment: testEnvName,
+		selfhostedv1alpha1.LabelRole:        selfhostedv1alpha1.RoleRunner,
+		selfhostedv1alpha1.LabelAccessCheck: labelTrue,
+	}
+	if !reflect.DeepEqual(np.Spec.PodSelector.MatchLabels, wantSel) {
+		t.Fatalf("must select only the pods that run the check: %v", np.Spec.PodSelector.MatchLabels)
+	}
+	if !slices.Equal(np.Spec.PolicyTypes, []networkingv1.PolicyType{networkingv1.PolicyTypeEgress}) || !reflect.DeepEqual(np.Spec.Egress, apiServer.Spec.Egress) {
+		t.Fatalf("must copy the API server egress rule: %+v", np.Spec)
+	}
+	np.Spec.Egress[0].To[0].IPBlock.CIDR = "10.0.0.1/32"
+	if apiServer.Spec.Egress[0].To[0].IPBlock.CIDR != "172.18.0.2/32" {
+		t.Error("the copy must not share the API server policy's rule")
+	}
+}
