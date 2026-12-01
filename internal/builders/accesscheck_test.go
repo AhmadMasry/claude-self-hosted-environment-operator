@@ -514,3 +514,60 @@ func TestRunsCurrentAccessCheck(t *testing.T) {
 		}
 	})
 }
+
+// withWrapper gives env a wrapper script.
+func withWrapper(env *selfhostedv1alpha1.ClaudeEnvironment) *selfhostedv1alpha1.ClaudeEnvironment {
+	env.Spec.Runner.WrapperScript = &selfhostedv1alpha1.ConfigMapKeyRef{Name: "check-wrapper", Key: "around-claude.sh"}
+	return env
+}
+
+func TestWithAccessCheckReplacesTheWrapperOnAPoolWithExtraArgs(t *testing.T) {
+	env := withWrapper(protectedPool())
+	env.Spec.Runner.ExtraArgs = protectedFleet().Spec.Runner.ExtraArgs
+	_, spec := checkedPoolPod(env)
+	joined := strings.Join(runnerContainer(t, spec).Args, " ")
+	if strings.Count(joined, "--exec-path") != 1 || strings.Contains(joined, WrapperMountPath) ||
+		!strings.HasSuffix(joined, "--exec-path "+AccessCheckMountPath+"/"+AccessCheckName+" --some-flag --") {
+		t.Errorf("the check takes the wrapper's place, before the extraArgs: %s", joined)
+	}
+	if s := settingsOf(t, spec); s.NextProgram != WrapperMountPath+"/"+env.Spec.Runner.WrapperScript.Key {
+		t.Errorf("the check hands over to the wrapper: %+v", s)
+	}
+}
+
+func TestWithAccessCheckFailsLoudlyOnArgsItDoesNotExpect(t *testing.T) {
+	for name, edit := range map[string]func(c *corev1.Container){
+		"no wrapper --exec-path before the extraArgs": func(c *corev1.Container) {
+			c.Args = slices.Delete(c.Args, len(c.Args)-4, len(c.Args)-2)
+		},
+		"extraArgs not at the end": func(c *corev1.Container) { c.Args = append(c.Args, "--late") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := withWrapper(protectedFleet())
+			tmpl := FixedDeployment(env, "hash", nil).Spec.Template
+			for i := range tmpl.Spec.Containers {
+				if tmpl.Spec.Containers[i].Name == RunnerContainerName {
+					edit(&tmpl.Spec.Containers[i])
+				}
+			}
+			defer func() {
+				if recover() == nil {
+					t.Errorf("want a panic, got args %v", runnerContainer(t, tmpl.Spec).Args)
+				}
+			}()
+			WithAccessCheck(&tmpl.ObjectMeta, &tmpl.Spec, env, testOperatorImage)
+		})
+	}
+}
+
+func TestRunnerServiceAccountAndItsNameAgree(t *testing.T) {
+	for _, sa := range []string{"", "default", "team-runner"} {
+		env := protectedFleet()
+		env.Spec.Runner.PodTemplate.ServiceAccountName = sa
+		created := RunnerServiceAccount(env)
+		name := RunnerServiceAccountName(env)
+		if (created != nil) != (name == RunnerRBACName(env)) || (created != nil && created.Name != name) {
+			t.Errorf("template %q: the operator creates %v and the pods run as %q", sa, created, name)
+		}
+	}
+}

@@ -18,6 +18,7 @@ package builders
 
 import (
 	"encoding/json"
+	"fmt"
 	"path"
 	"slices"
 
@@ -218,13 +219,18 @@ func WithAccessCheck(meta *metav1.ObjectMeta, spec *corev1.PodSpec, env *selfhos
 		// RunnerArgs ends with the wrapper's --exec-path, when there is a
 		// wrapper, and then the extraArgs: take both off, put the check's
 		// --exec-path in their place and the extraArgs back after it.
-		extra := env.Spec.Runner.ExtraArgs
-		args := slices.Clone(c.Args[:len(c.Args)-len(extra)])
-		if env.Spec.Runner.WrapperScript != nil {
-			args = args[:len(args)-2]
+		tail := slices.Clone(env.Spec.Runner.ExtraArgs)
+		if w := env.Spec.Runner.WrapperScript; w != nil {
+			tail = append([]string{"--exec-path", path.Join(WrapperMountPath, w.Key)}, tail...)
 		}
+		if len(c.Args) < len(tail) || !slices.Equal(c.Args[len(c.Args)-len(tail):], tail) {
+			// A runner whose wrapper's --exec-path survived next to the
+			// check's might start the wrapper instead of the check.
+			panic(fmt.Sprintf("builders: the runner's arguments do not end with the wrapper's --exec-path and the extraArgs: %q", c.Args))
+		}
+		args := slices.Clone(c.Args[:len(c.Args)-len(tail)])
 		args = append(args, "--exec-path", path.Join(AccessCheckMountPath, AccessCheckName))
-		c.Args = append(args, extra...)
+		c.Args = append(args, env.Spec.Runner.ExtraArgs...)
 	}
 }
 
@@ -243,10 +249,17 @@ const defaultServiceAccount = "default"
 // the namespace that sets no ServiceAccount runs as default, and none of them
 // may get the right to read the list or write a lock.
 func RunnerServiceAccountName(env *selfhostedv1alpha1.ClaudeEnvironment) string {
-	if sa := env.Spec.Runner.PodTemplate.ServiceAccountName; sa != "" && sa != defaultServiceAccount {
+	if sa, ok := namedServiceAccount(env); ok {
 		return sa
 	}
 	return RunnerRBACName(env)
+}
+
+// namedServiceAccount returns the ServiceAccount the pod template names, and
+// whether it names one other than default.
+func namedServiceAccount(env *selfhostedv1alpha1.ClaudeEnvironment) (string, bool) {
+	sa := env.Spec.Runner.PodTemplate.ServiceAccountName
+	return sa, sa != "" && sa != defaultServiceAccount
 }
 
 func runnerRBACMeta(env *selfhostedv1alpha1.ClaudeEnvironment) metav1.ObjectMeta {
@@ -259,7 +272,7 @@ func runnerRBACMeta(env *selfhostedv1alpha1.ClaudeEnvironment) metav1.ObjectMeta
 // that run the check, or nil when the pod template names its own (other than
 // default; see RunnerServiceAccountName).
 func RunnerServiceAccount(env *selfhostedv1alpha1.ClaudeEnvironment) *corev1.ServiceAccount {
-	if sa := env.Spec.Runner.PodTemplate.ServiceAccountName; sa != "" && sa != defaultServiceAccount {
+	if _, ok := namedServiceAccount(env); ok {
 		return nil
 	}
 	return &corev1.ServiceAccount{
