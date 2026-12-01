@@ -373,6 +373,24 @@ func (r *ClaudeEnvironmentReconciler) reportAccessList(ctx context.Context, env 
 		meta.RemoveStatusCondition(&env.Status.Conditions, selfhostedv1alpha1.ConditionAccessRestricted)
 		return nil
 	}
+	enforced := authz.Enforced(env)
+	// A protected fleet is restricted only once every runner pod runs the
+	// check. The pods are counted first, so no return path of the pass keeps
+	// or stores True without the count.
+	unchecked := 0
+	if enforced && builders.RunsAccessCheck(env) && env.Spec.Fixed != nil {
+		n, total, err := r.uncheckedRunnerPods(ctx, env)
+		if err != nil {
+			pass.set(selfhostedv1alpha1.ConditionAccessRestricted, metav1.ConditionFalse, selfhostedv1alpha1.ReasonAccessCheckPending,
+				"the runner pods could not be counted, so some may not run the access check yet")
+			return err
+		}
+		if n > 0 {
+			pass.set(selfhostedv1alpha1.ConditionAccessRestricted, metav1.ConditionFalse, selfhostedv1alpha1.ReasonAccessCheckPending,
+				fmt.Sprintf("%d of %d runner pods do not run the access check yet", n, total))
+		}
+		unchecked = n
+	}
 	list, err := authz.Load(ctx, r.Client, env)
 	if err != nil {
 		return err
@@ -388,7 +406,6 @@ func (r *ClaudeEnvironmentReconciler) reportAccessList(ctx context.Context, env 
 			key.Name, key.Key, sharerNames(sharers)))
 	}
 	ref := env.Spec.Authorization.AllowedAccountsFrom.ConfigMapKeyRef
-	enforced := authz.Enforced(env)
 	switch {
 	case list.Missing != "" && enforced:
 		pass.degradeOnce(r.Recorder, env, selfhostedv1alpha1.ReasonAccessListMissing, list.Missing+": every session is refused")
@@ -412,9 +429,12 @@ func (r *ClaudeEnvironmentReconciler) reportAccessList(ctx context.Context, env 
 	case builders.RunsAccessCheck(env):
 		msg += "; the check runs in standby runner pods"
 	}
-	if enforced {
+	switch {
+	case enforced && unchecked > 0:
+		// AccessCheckPending was set above.
+	case enforced:
 		pass.set(selfhostedv1alpha1.ConditionAccessRestricted, metav1.ConditionTrue, selfhostedv1alpha1.ReasonAccessListEnforced, msg)
-	} else {
+	default:
 		pass.set(selfhostedv1alpha1.ConditionAccessRestricted, metav1.ConditionFalse, selfhostedv1alpha1.ReasonAccessListAudited,
 			msg+"; audit mode refuses nobody")
 	}
@@ -670,23 +690,17 @@ func (r *ClaudeEnvironmentReconciler) reconcileFixed(ctx context.Context, env *s
 	if err := r.checkRunnerPods(ctx, env, pass); err != nil {
 		return ctrl.Result{}, err
 	}
-	if protected && authz.Enforced(env) {
-		if err := r.reportAccessCheckPending(ctx, env, pass); err != nil {
-			return ctrl.Result{}, err
-		}
-	}
 	return ctrl.Result{RequeueAfter: resyncPeriod}, nil
 }
 
-// reportAccessCheckPending sets AccessRestricted False while some of the
-// fleet's runner pods, for instance those of a rollout still under way, do not
-// run the access check: they serve every account.
-func (r *ClaudeEnvironmentReconciler) reportAccessCheckPending(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass) error {
+// uncheckedRunnerPods counts the environment's runner pods that are not being
+// deleted, and those of them that do not run the access check: for instance
+// the pods of a rollout still under way, which serve every account.
+func (r *ClaudeEnvironmentReconciler) uncheckedRunnerPods(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment) (unchecked, total int, err error) {
 	pods := &corev1.PodList{}
 	if err := r.List(ctx, pods, client.InNamespace(env.Namespace), client.MatchingLabels(builders.RunnerSelectorLabels(env))); err != nil {
-		return err
+		return 0, 0, err
 	}
-	var total, unchecked int
 	for i := range pods.Items {
 		if !pods.Items[i].DeletionTimestamp.IsZero() {
 			continue
@@ -696,11 +710,7 @@ func (r *ClaudeEnvironmentReconciler) reportAccessCheckPending(ctx context.Conte
 			unchecked++
 		}
 	}
-	if unchecked > 0 {
-		pass.set(selfhostedv1alpha1.ConditionAccessRestricted, metav1.ConditionFalse, selfhostedv1alpha1.ReasonAccessCheckPending,
-			fmt.Sprintf("%d of %d runner pods do not run the access check yet", unchecked, total))
-	}
-	return nil
+	return unchecked, total, nil
 }
 
 func (r *ClaudeEnvironmentReconciler) reconcileOnDemand(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass, secret *corev1.Secret) (ctrl.Result, error) {

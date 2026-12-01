@@ -833,6 +833,28 @@ var _ = Describe("ClaudeEnvironment protected fixed fleet", func() {
 			HaveField("Message", HaveSuffix("; the check runs in the runner pods"))))
 	})
 
+	It("does not report AccessRestricted True for a list added to a running fleet while the Secret is missing", func() {
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, envSecret(ns, "environment-secret"))).To(Succeed())
+		Expect(k8sClient.Create(ctx, accessList(ns, alice))).To(Succeed())
+		env := fixedEnv(ns)
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		key := client.ObjectKeyFromObject(env)
+		Eventually(fleetTemplate(ctx, ns), timeout, interval).Should(HaveField("Labels", Not(HaveKey(selfhostedv1alpha1.LabelAccessCheck))))
+		fleetPod(ctx, env, "platform-runner-old", false)
+
+		Expect(k8sClient.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: envSecretName, Namespace: ns}})).To(Succeed())
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionSecretFound), timeout, interval).Should(
+			haveReason(metav1.ConditionFalse, selfhostedv1alpha1.ReasonSecretMissing))
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Authorization = accessListSpec(selfhostedv1alpha1.AuthorizationEnforce)
+		})
+		pending := And(haveReason(metav1.ConditionFalse, selfhostedv1alpha1.ReasonAccessCheckPending),
+			HaveField("Message", Equal("1 of 1 runner pods do not run the access check yet")))
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), timeout, interval).Should(pending)
+		Consistently(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), 2*time.Second, interval).Should(pending)
+	})
+
 	It("degrades with AccessCheckBypassed for a command lifecycle hook", func() {
 		ns := newNamespace(ctx)
 		Expect(k8sClient.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: hooksName, Namespace: ns},
