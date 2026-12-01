@@ -133,7 +133,7 @@ func (r *ClaudeEnvironmentReconciler) apiServerEndpoints() []netip.AddrPort {
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles;rolebindings,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups=claude.cloudeng.ps,resources=clauderunners,verbs=get;list;watch
-// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups="",resources=endpoints,verbs=get,resourceNames=kubernetes
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch;create;update;patch;delete
@@ -690,6 +690,9 @@ func (r *ClaudeEnvironmentReconciler) reconcileFixed(ctx context.Context, env *s
 	if err := r.checkRunnerPods(ctx, env, pass); err != nil {
 		return ctrl.Result{}, err
 	}
+	if err := r.reconcileLocks(ctx, env, pass); err != nil {
+		return ctrl.Result{}, err
+	}
 	return ctrl.Result{RequeueAfter: resyncPeriod}, nil
 }
 
@@ -766,6 +769,9 @@ func (r *ClaudeEnvironmentReconciler) reconcileOnDemand(ctx context.Context, env
 	counts.OrchestratorReadyReplicas = dep.Status.ReadyReplicas
 	env.Status.OnDemand = &counts
 	if err := r.sweepOrphanedWorkOrders(ctx, env); err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := r.reconcileLocks(ctx, env, pass); err != nil {
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: resyncPeriod}, nil
@@ -1093,6 +1099,7 @@ func (r *ClaudeEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			}
 			return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: name, Namespace: o.GetNamespace()}}}
 		}), builder.WithPredicates(podStatusChanged())).
+		Watches(&selfhostedv1alpha1.ClaudeRunnerLock{}, handler.EnqueueRequestsFromMapFunc(environmentOfLock)).
 		Named("claudeenvironment").
 		Complete(r)
 }

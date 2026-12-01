@@ -1,0 +1,381 @@
+/*
+Copyright 2026 Ahmad Masry.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package controller
+
+import (
+	"context"
+	"sync"
+	"testing"
+	"time"
+
+	. "github.com/onsi/ginkgo/v2"
+	. "github.com/onsi/gomega"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	selfhostedv1alpha1 "github.com/AhmadMasry/claude-self-hosted-environment-operator/api/v1alpha1"
+	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/builders"
+	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/metrics"
+	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/metrics/metricstest"
+)
+
+// crashLoopBackOff is the kubelet's reason for a container waiting to restart.
+const crashLoopBackOff = "CrashLoopBackOff"
+
+func TestRunnerGone(t *testing.T) {
+	checkedAt := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	lock := &selfhostedv1alpha1.ClaudeRunnerLock{Spec: selfhostedv1alpha1.ClaudeRunnerLockSpec{CheckedAt: metav1.NewTime(checkedAt)}}
+	running := func(at time.Time, restarts int32) []corev1.ContainerStatus {
+		return []corev1.ContainerStatus{{Name: builders.RunnerContainerName, RestartCount: restarts,
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(at)}}}}
+	}
+	cases := []struct {
+		name     string
+		statuses []corev1.ContainerStatus
+		want     bool
+	}{
+		{"running since before the lock", running(checkedAt.Add(-10*time.Second), 0), false},
+		{"restarted once before the lock, then served", running(checkedAt.Add(-10*time.Second), 1), false},
+		{"running since after the lock", running(checkedAt.Add(25*time.Second), 1), true},
+		{"running since the lock's second", running(checkedAt, 1), false},
+		{"terminated", []corev1.ContainerStatus{{Name: builders.RunnerContainerName,
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}}}}, true},
+		{"waiting in back-off", []corev1.ContainerStatus{{Name: builders.RunnerContainerName, RestartCount: 2,
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: crashLoopBackOff}}}}, true},
+		{"no status for the runner container", []corev1.ContainerStatus{{Name: "sidecar",
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}}}}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &corev1.Pod{Status: corev1.PodStatus{ContainerStatuses: tc.statuses}}
+			if got := runnerGone(pod, lock); got != tc.want {
+				t.Errorf("runnerGone = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// setRunnerState reports the runner container of pod in state, after restarts.
+func setRunnerState(ctx context.Context, pod *corev1.Pod, state corev1.ContainerState, restarts int32) {
+	cur := &corev1.Pod{}
+	ExpectWithOffset(1, k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), cur)).To(Succeed())
+	cur.Status.Phase = corev1.PodRunning
+	cur.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: builders.RunnerContainerName, RestartCount: restarts, State: state}}
+	ExpectWithOffset(1, k8sClient.Status().Update(ctx, cur)).To(Succeed())
+}
+
+func runningSince(at time.Time) corev1.ContainerState {
+	return corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(at)}}
+}
+
+// fleetLock creates, as the access check would, a lock for pod that carries
+// the environment label. podName is normally the pod's own name.
+func fleetLock(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, pod *corev1.Pod, podName, account string,
+	refused bool, checkedAt time.Time) *selfhostedv1alpha1.ClaudeRunnerLock {
+	lock := &selfhostedv1alpha1.ClaudeRunnerLock{
+		ObjectMeta: metav1.ObjectMeta{Name: string(pod.UID), Namespace: pod.Namespace,
+			Labels: map[string]string{selfhostedv1alpha1.LabelEnvironment: env.Name}},
+		Spec: selfhostedv1alpha1.ClaudeRunnerLockSpec{PodName: podName, AccountID: account, SessionID: standbySession,
+			Refused: refused, CheckedAt: metav1.NewTime(checkedAt)},
+	}
+	ExpectWithOffset(1, k8sClient.Create(ctx, lock)).To(Succeed())
+	return lock
+}
+
+var _ = Describe("ClaudeEnvironment controller and the locks of fleet pods", func() {
+	ctx := context.Background()
+
+	// startFleet creates the Secret, the access list and env, and waits for the
+	// fleet's Deployment.
+	startFleet := func(env *selfhostedv1alpha1.ClaudeEnvironment) types.NamespacedName {
+		ExpectWithOffset(1, k8sClient.Create(ctx, envSecret(env.Namespace, "environment-secret"))).To(Succeed())
+		ExpectWithOffset(1, k8sClient.Create(ctx, accessList(env.Namespace, alice))).To(Succeed())
+		ExpectWithOffset(1, k8sClient.Create(ctx, env)).To(Succeed())
+		EventuallyWithOffset(1, fleetTemplate(ctx, env.Namespace), timeout, interval).Should(
+			HaveField("Labels", HaveKeyWithValue(selfhostedv1alpha1.LabelAccessCheck, "true")))
+		return client.ObjectKeyFromObject(env)
+	}
+	// servingPod creates a checked fleet pod whose runner runs since startedAt.
+	servingPod := func(env *selfhostedv1alpha1.ClaudeEnvironment, name string, startedAt time.Time) *corev1.Pod {
+		pod := fleetPod(ctx, env, name, true)
+		setRunnerState(ctx, pod, runningSince(startedAt), 0)
+		return pod
+	}
+	gone := func(obj client.Object) func() bool {
+		return func() bool {
+			return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(obj), obj.DeepCopyObject().(client.Object)))
+		}
+	}
+	kept := func(pod *corev1.Pod) {
+		ConsistentlyWithOffset(1, func() (types.UID, error) {
+			cur := &corev1.Pod{}
+			err := k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), cur)
+			return cur.UID, err
+		}, "2s", interval).Should(Equal(pod.UID))
+	}
+	unauthorized := func(ns string) float64 { return metricstest.RunnersTotal(ns, envName, metrics.OutcomeUnauthorized) }
+	// now is truncated to the second, as the lock and the container status store it.
+	now := func() time.Time { return time.Now().Truncate(time.Second) }
+
+	It("keeps a pod whose account is listed", func() {
+		env := protectedFleet(newNamespace(ctx))
+		key := startFleet(env)
+		t := now()
+		pod := servingPod(env, "platform-runner-a", t.Add(-10*time.Second))
+		fleetLock(ctx, env, pod, pod.Name, alice, false, t)
+		poke(ctx, key, "1")
+		kept(pod)
+	})
+
+	It("deletes a pod whose lock names an account that is not listed", func() {
+		env := protectedFleet(newNamespace(ctx))
+		key := startFleet(env)
+		t := now()
+		pod := servingPod(env, "platform-runner-a", t.Add(-10*time.Second))
+		fleetLock(ctx, env, pod, pod.Name, bob, false, t)
+
+		Eventually(gone(pod), timeout, interval).Should(BeTrue())
+		Eventually(eventMessages(ctx, env.Namespace, selfhostedv1alpha1.ReasonUnauthorized), timeout, interval).Should(
+			ConsistOf(And(ContainSubstring(pod.Name), ContainSubstring(standbySession), ContainSubstring("account "+bob+" is not on"))))
+		Expect(unauthorized(env.Namespace)).To(Equal(1.0))
+
+		By("making both once")
+		poke(ctx, key, "1")
+		Consistently(eventCount(ctx, env.Namespace, selfhostedv1alpha1.ReasonUnauthorized), "2s", interval).Should(Equal(int32(1)))
+		Expect(unauthorized(env.Namespace)).To(Equal(1.0))
+	})
+
+	It("deletes it when the account is taken off the list later", func() {
+		env := protectedFleet(newNamespace(ctx))
+		startFleet(env)
+		t := now()
+		pod := servingPod(env, "platform-runner-a", t.Add(-10*time.Second))
+		fleetLock(ctx, env, pod, pod.Name, alice, false, t)
+		kept(pod)
+
+		setAccessList(ctx, env.Namespace, bob)
+		Eventually(gone(pod), timeout, interval).Should(BeTrue())
+		Eventually(eventMessages(ctx, env.Namespace, selfhostedv1alpha1.ReasonUnauthorized), timeout, interval).Should(
+			ConsistOf(ContainSubstring("account " + alice + " is not on")))
+	})
+
+	It("does not delete a pod over a refusal lock while its runner runs", func() {
+		env := protectedFleet(newNamespace(ctx))
+		key := startFleet(env)
+		t := now()
+		pod := servingPod(env, "platform-runner-a", t.Add(-10*time.Second))
+		fleetLock(ctx, env, pod, pod.Name, bob, true, t)
+		poke(ctx, key, "1")
+		kept(pod)
+		Expect(eventMessages(ctx, env.Namespace, selfhostedv1alpha1.ReasonUnauthorized)()).To(BeEmpty())
+	})
+
+	It("deletes a pod with a refusal lock once its runner has exited", func() {
+		env := protectedFleet(newNamespace(ctx))
+		key := startFleet(env)
+		t := now()
+		pod := servingPod(env, "platform-runner-a", t.Add(-10*time.Second))
+		fleetLock(ctx, env, pod, pod.Name, bob, true, t)
+		kept(pod)
+
+		setRunnerState(ctx, pod, corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, FinishedAt: metav1.Now()}}, 0)
+		Eventually(gone(pod), timeout, interval).Should(BeTrue())
+		Eventually(eventMessages(ctx, env.Namespace, selfhostedv1alpha1.ReasonUnauthorized), timeout, interval).Should(
+			ConsistOf(And(ContainSubstring(pod.Name), ContainSubstring("refused session "+standbySession), ContainSubstring(bob))))
+		poke(ctx, key, "1")
+		Consistently(eventCount(ctx, env.Namespace, selfhostedv1alpha1.ReasonUnauthorized), "2s", interval).Should(Equal(int32(1)))
+		Expect(unauthorized(env.Namespace)).To(Equal(1.0))
+	})
+
+	It("replaces a pod whose runner exited after serving a listed account", func() {
+		env := protectedFleet(newNamespace(ctx))
+		startFleet(env)
+		t := now()
+		pod := servingPod(env, "platform-runner-a", t.Add(-10*time.Second))
+		fleetLock(ctx, env, pod, pod.Name, alice, false, t)
+		kept(pod)
+
+		By("restarting the runner after the lock was written")
+		setRunnerState(ctx, pod, runningSince(t.Add(25*time.Second)), 1)
+		Eventually(gone(pod), timeout, interval).Should(BeTrue())
+		Consistently(eventMessages(ctx, env.Namespace, selfhostedv1alpha1.ReasonUnauthorized), "2s", interval).Should(BeEmpty())
+		Expect(eventMessages(ctx, env.Namespace, selfhostedv1alpha1.ReasonUnauthorizedAudit)()).To(BeEmpty())
+		Expect(unauthorized(env.Namespace)).To(Equal(0.0))
+	})
+
+	It("keeps a pod that restarted before its lock was written", func() {
+		env := protectedFleet(newNamespace(ctx))
+		key := startFleet(env)
+		t := now()
+		pod := fleetPod(ctx, env, "platform-runner-a", true)
+		setRunnerState(ctx, pod, runningSince(t.Add(-10*time.Second)), 1)
+		fleetLock(ctx, env, pod, pod.Name, alice, false, t)
+		poke(ctx, key, "1")
+		kept(pod)
+	})
+
+	It("leaves a pod without a lock to the kubelet", func() {
+		env := protectedFleet(newNamespace(ctx))
+		key := startFleet(env)
+		pod := fleetPod(ctx, env, "platform-runner-a", true)
+		setRunnerState(ctx, pod, corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: crashLoopBackOff}}, 1)
+		poke(ctx, key, "1")
+		kept(pod)
+	})
+
+	It("deletes nothing when the list cannot be read", func() {
+		env := protectedFleet(newNamespace(ctx))
+		key := startFleet(env)
+		t := now()
+		pod := servingPod(env, "platform-runner-a", t.Add(-10*time.Second))
+
+		envReader.failConfigMaps.Store(true)
+		DeferCleanup(func() { envReader.failConfigMaps.Store(false) })
+		fleetLock(ctx, env, pod, pod.Name, bob, false, t)
+		poke(ctx, key, "1")
+		kept(pod)
+
+		envReader.failConfigMaps.Store(false)
+		poke(ctx, key, "2")
+		Eventually(gone(pod), timeout, interval).Should(BeTrue())
+	})
+
+	It("in Audit mode deletes no running pod and reports UnauthorizedAudit when the pod is replaced", func() {
+		env := protectedFleet(newNamespace(ctx))
+		env.Spec.Authorization.Mode = selfhostedv1alpha1.AuthorizationAudit
+		key := startFleet(env)
+		t := now()
+		pod := servingPod(env, "platform-runner-a", t.Add(-10*time.Second))
+		fleetLock(ctx, env, pod, pod.Name, bob, false, t)
+		poke(ctx, key, "1")
+		kept(pod)
+		Expect(eventMessages(ctx, env.Namespace, selfhostedv1alpha1.ReasonUnauthorizedAudit)()).To(BeEmpty(), "reported when the pod is replaced, not before")
+
+		setRunnerState(ctx, pod, corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, FinishedAt: metav1.Now()}}, 0)
+		Eventually(gone(pod), timeout, interval).Should(BeTrue())
+		Eventually(eventMessages(ctx, env.Namespace, selfhostedv1alpha1.ReasonUnauthorizedAudit), timeout, interval).Should(
+			ConsistOf(And(ContainSubstring(pod.Name), ContainSubstring("account "+bob+" is not on"))))
+		poke(ctx, key, "2")
+		Consistently(eventCount(ctx, env.Namespace, selfhostedv1alpha1.ReasonUnauthorizedAudit), "2s", interval).Should(Equal(int32(1)))
+		Expect(eventMessages(ctx, env.Namespace, selfhostedv1alpha1.ReasonUnauthorized)()).To(BeEmpty())
+		Expect(unauthorized(env.Namespace)).To(Equal(0.0))
+	})
+
+	It("deletes with a UID precondition", func() {
+		env := protectedFleet(newNamespace(ctx))
+		startFleet(env)
+		t := now()
+		pod := servingPod(env, "platform-runner-a", t.Add(-10*time.Second))
+
+		By("recreating the pod under the same name just before the operator deletes it")
+		var once sync.Once
+		recreated := make(chan types.UID, 1)
+		envClient.onPodDelete(func(obj client.Object) {
+			if obj.GetName() != pod.Name {
+				return
+			}
+			once.Do(func() {
+				old := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: pod.Namespace}}
+				if err := k8sClient.Delete(ctx, old); err != nil {
+					return
+				}
+				fresh := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: pod.Namespace, Labels: pod.Labels},
+					Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: builders.RunnerContainerName, Image: runnerImage}}}}
+				if err := k8sClient.Create(ctx, fresh); err == nil {
+					recreated <- fresh.UID
+				}
+			})
+		})
+		lock := fleetLock(ctx, env, pod, pod.Name, bob, false, t)
+
+		var uid types.UID
+		Eventually(recreated, timeout, interval).Should(Receive(&uid))
+		Expect(uid).NotTo(Equal(pod.UID))
+		kept(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: pod.Namespace, UID: uid}})
+		Expect(eventMessages(ctx, env.Namespace, selfhostedv1alpha1.ReasonUnauthorized)()).To(BeEmpty())
+		Expect(unauthorized(env.Namespace)).To(Equal(0.0))
+
+		By("removing the old pod's lock, which no live pod has now")
+		Eventually(gone(lock), timeout, interval).Should(BeTrue())
+	})
+
+	It("removes a lock whose pod is gone", func() {
+		env := protectedFleet(newNamespace(ctx))
+		startFleet(env)
+		t := now()
+		pod := servingPod(env, "platform-runner-a", t.Add(-10*time.Second))
+		lock := fleetLock(ctx, env, pod, pod.Name, alice, false, t)
+		kept(pod)
+
+		Expect(k8sClient.Delete(ctx, pod)).To(Succeed())
+		Eventually(gone(lock), timeout, interval).Should(BeTrue())
+
+		By("doing the same on an on-demand environment with a pool")
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, envSecret(ns, "environment-secret"))).To(Succeed())
+		Expect(k8sClient.Create(ctx, accessList(ns, alice))).To(Succeed())
+		pool := protectedPool(ns)
+		Expect(k8sClient.Create(ctx, pool)).To(Succeed())
+		ghost := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "platform-runner-gone", Namespace: ns,
+			UID: "00000000-0000-4000-8000-000000000001"}}
+		poolLock := fleetLock(ctx, pool, ghost, ghost.Name, alice, false, t)
+		Eventually(gone(poolLock), timeout, interval).Should(BeTrue())
+	})
+
+	It("removes a lock whose podName is not the pod with that UID", func() {
+		env := protectedFleet(newNamespace(ctx))
+		startFleet(env)
+		t := now()
+		pod := servingPod(env, "platform-runner-a", t.Add(-10*time.Second))
+		other := servingPod(env, "platform-runner-b", t.Add(-10*time.Second))
+		lock := fleetLock(ctx, env, pod, other.Name, bob, false, t)
+
+		Eventually(gone(lock), timeout, interval).Should(BeTrue())
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), &corev1.Pod{})).To(Succeed())
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(other), &corev1.Pod{})).To(Succeed())
+	})
+
+	It("removes the locks left when the access list is removed", func() {
+		env := protectedFleet(newNamespace(ctx))
+		key := startFleet(env)
+		t := now()
+		pod := servingPod(env, "platform-runner-a", t.Add(-10*time.Second))
+		lock := fleetLock(ctx, env, pod, pod.Name, alice, false, t)
+		kept(pod)
+
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) { e.Spec.Authorization = nil })
+		Eventually(gone(lock), timeout, interval).Should(BeTrue())
+
+		By("leaving the pod to the kubelet, even once its runner has exited")
+		setRunnerState(ctx, pod, corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, FinishedAt: metav1.Now()}}, 0)
+		kept(pod)
+	})
+
+	It("reconciles the environment when a lock appears", func() {
+		env := protectedFleet(newNamespace(ctx))
+		startFleet(env)
+		t := now()
+		pod := servingPod(env, "platform-runner-a", t.Add(-10*time.Second))
+		kept(pod)
+
+		fleetLock(ctx, env, pod, pod.Name, bob, false, t)
+		Eventually(gone(pod), timeout, interval).Should(BeTrue())
+	})
+})
