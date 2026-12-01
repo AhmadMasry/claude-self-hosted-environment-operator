@@ -86,6 +86,33 @@ ClaudeRunners created during the handover get their pods as soon as it is in.
   Upgrade while no order is in flight if that matters, and update anything that matched pod names on the
   order ID alone.
 
+### Notes for the access-lists-on-fleets-and-pools release
+
+- **A new CRD**, `clauderunnerlocks.claude.cloudeng.ps`, and changed `claudeenvironments` and `clauderunners`
+  CRDs. The installer and the chart carry all three; with a custom deployment, apply the CRDs from
+  `config/crd` before the new manager starts. A third admission policy, `runner-locks`, ships next to the two
+  orchestrator policies and follows `admissionPolicy.enabled` (see
+  [hardening](hardening.md#admission-policy)).
+- **Before upgrading, remove `lockToAccount` or the access list from any environment that sets both.** An
+  access list together with `--lock-to-account` is now rejected in every mode, on-demand included: a
+  pre-locked runner serves one account, so the list could act on that account only. The rule covers
+  `runner.settings.lockToAccount`, `--lock-to-account` in `runner.extraArgs` and
+  `SELF_HOSTED_RUNNER_LOCK_TO_ACCOUNT` in `runner.env`. Kubernetes does not re-validate a stored object, so
+  such an environment keeps running. From Kubernetes 1.30, validation ratcheting lets the API server accept
+  an update that leaves the `spec` unchanged, and the object is refused at its next `spec` edit with
+  `authorization cannot be combined with --lock-to-account (...)`. On older clusters every update to it can
+  be refused. Find them with:
+
+      kubectl get cenv -A -o json | jq -r '.items[] | select(.spec.authorization and
+        ((.spec.runner.settings.lockToAccount // "") != "" or
+         any(.spec.runner.extraArgs[]?; startswith("--lock-to-account")) or
+         any(.spec.runner.env[]?; .name == "SELF_HOSTED_RUNNER_LOCK_TO_ACCOUNT")))
+        | "\(.metadata.namespace)/\(.metadata.name)"'
+
+- An existing fixed fleet or warm pool has no access list, because validation rejected that combination
+  until this release. Setting `authorization` on one is the opt-in; it rolls a fixed fleet onto pods that
+  run the [access check](authorization.md#fixed-fleets-and-warm-pools-the-access-check).
+
 ## Rollback
 
 - Installer: apply the previous release's `install.yaml` with `kubectl apply --server-side`. The CRDs

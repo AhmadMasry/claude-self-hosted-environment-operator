@@ -45,7 +45,9 @@ environment is `Degraded` with reason `HookImageUnset`.
 The init container copies one binary and exits, so its resources are small by default: requests of 10m CPU
 and 16Mi memory, limits of 50m and 32Mi. A namespace `LimitRange` whose minimums are above those values
 rejects the orchestrator pod; set `spec.onDemand.orchestrator.hookInstaller.resources` to replace them
-(the whole block replaces the defaults, so set both requests and limits when the LimitRange needs both):
+(the whole block replaces the defaults, so set both requests and limits when the LimitRange needs both).
+The same resources apply to the `install-refusal` init container of refusal pods and to the
+`install-access-check` init container of a protected warm pool's standby pods:
 
 ```yaml
 spec:
@@ -82,20 +84,37 @@ Anthropic; the hook recognises a redelivered order by its ClaudeRunner name and 
 
 ## Access lists
 
-Restricting who may use an environment is a feature of on-demand mode only, because only here does every
-session begin with a spawn request that names its creator. `spec.authorization` names a ConfigMap of allowed
-Anthropic account IDs; the hook refuses any other creator before anything is created, and the ClaudeRunner
-controller stops a running session whose account is removed from the list. It requires
-`orchestrator.minIdle: 0`: a standby runner is started before any session exists. With
-`authorization.refusal: InSession` a refused creator gets a short-lived refusal pod instead, which fails the
-session with the reason so that the person's client stops and shows it. See
+`spec.authorization` names a ConfigMap of allowed Anthropic account IDs. With `orchestrator.minIdle: 0` every
+session begins with a spawn request that names its creator: the hook refuses any other creator before
+anything is created, and the ClaudeRunner controller stops a running session whose account is removed from
+the list. With `authorization.refusal: InSession` a refused creator gets a short-lived refusal pod instead,
+which fails the session with the reason so that the person's client stops and shows it. See
 [access lists](authorization.md).
+
+A warm pool (`minIdle` above 0) may have an access list too. A standby runner is started before any session
+exists, so the hook cannot check it. The hook lets a request through without the list check, and marks the
+ClaudeRunner it creates `spec.standby: true`, only when all of these hold:
+
+- the environment has `onDemand.orchestrator.minIdle` above 0,
+- `CLAUDE_RUNNER_SPAWN_REASON` is `prewarm`,
+- the request has no session ID and no account ID.
+
+The standby runner's pod then runs the
+[access check](authorization.md#fixed-fleets-and-warm-pools-the-access-check), which decides on the session
+the runner takes before Claude starts. An agent session also has no account ID, but it is not a pre-warm
+request without a session, so it stays refused. Every other request is handled as with `minIdle: 0`: a
+session that reaches the hook because no standby runner was idle is checked by the hook and gets an ordinary
+pod without the check, and `authorization.refusal` applies to it. For the standby pods the operator also
+creates a ServiceAccount, Role and RoleBinding named `<env>-runner`; see
+[what these runner pods get](authorization.md#what-these-runner-pods-get).
 
 ## Hook contract
 
 The orchestrator runs the hook once per work order. In order:
 
-1. If the environment has an [access list](authorization.md) and it does not allow the session creator's
+1. If the environment has an [access list](authorization.md) and the request is a warm pool's pre-warm
+   request (see [access lists](#access-lists) above), skip the list check and mark the ClaudeRunner created
+   in step 4 `spec.standby: true`. Otherwise, if the list does not allow the session creator's
    account ID, exit 2 with outcome `denied`. Nothing is created. In Audit mode the hook continues. With
    `authorization.refusal: InSession` the hook also continues, and the ClaudeRunner it creates in step 4 is
    marked `spec.refused: true`, when the spawn reason is `session_created`, `requeued`, `resumed` or
@@ -139,7 +158,7 @@ ClaudeRunners are created by the hook, never by users. Phases: `Pending`, `Runni
 | `PodLost` | The runner pod disappeared (evicted or deleted) before it finished; it is never re-created, because its work order is single-use |
 | `EnvironmentMissing` | The ClaudeEnvironment no longer exists |
 | `EnvironmentMismatch` | The ClaudeRunner is not controlled by the on-demand ClaudeEnvironment its `environmentRef` names; no pod is created |
-| `Unauthorized` | The environment's [access list](authorization.md) does not allow the runner's account. No pod is created; a pod that was running is deleted. A refusal runner (`spec.refused: true`) ends with this reason once its pod has finished; the message says so when the pod failed before it could report |
+| `Unauthorized` | The environment's [access list](authorization.md) does not allow the runner's account. No pod is created; a pod that was running is deleted. A refusal runner (`spec.refused: true`) ends with this reason once its pod has finished; the message says so when the pod failed before it could report. A standby runner (`spec.standby: true`) ends with it when its pod's access check refused a session (once the pod has finished), when the account in its pod's lock is taken off the list (the pod is deleted), or, in Enforce mode, when its pod does not run the check because it started before the list applied (the pod is deleted) |
 
 The JWT is mounted at `/etc/claude/environment-secret`, the same volume path as in fixed mode. The
 finalizer `claude.cloudeng.ps/runner-pod` makes deletion remove the pod first.

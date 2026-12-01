@@ -1,0 +1,51 @@
+# A warm pool (on-demand mode with standby runners) that serves only the accounts listed in
+# examples/access-list-configmap.yaml (docs/authorization.md). The standby runner pods run the operator's
+# access check before Claude starts and refuse a session from any other account with the reason. A
+# session that arrives while no standby runner is idle is checked by the spawn hook, as on any on-demand
+# environment, and authorization.refusal applies to it. Requires the namespace from
+# examples/namespace.yaml and the Secret from the README quickstart (step 3). Start with mode: Audit to
+# see who would be refused. An access list cannot be combined with runner.settings.lockToAccount.
+apiVersion: claude.cloudeng.ps/v1alpha1
+kind: ClaudeEnvironment
+metadata:
+  name: platform
+  namespace: claude-runners
+spec:
+  environmentSecretRef:
+    name: claude-env-secret
+  runner:
+    image: registry.example.com/claude-runner:2.1.280
+    capacity: 1
+    settings:
+      configureGit: true
+      confineRepoSettings: enforce
+      drainWaitSeconds: 300
+      killSessionAfterMinutes: 240
+      releaseIdleSessionMinutes: 30
+      removeSessionState: true
+      exitIfUnusedMinutes: 15      # standby runners exit if unused
+    env:
+      # Keeps the Artifact tool off in sessions and drops the *.frame.claudeusercontent.com egress requirement.
+      - name: CLAUDE_CODE_DISABLE_ARTIFACT
+        value: "1"
+    podTemplate:
+      resources:
+        requests: {cpu: "1", memory: 4Gi}
+        limits: {memory: 8Gi}
+  onDemand:
+    orchestrator:
+      replicas: 2
+      expectedSpawnSeconds: 120
+      hookTimeoutSeconds: 60
+      minIdle: 2                   # standby runners; each refused attempt uses one
+      podTemplate:
+        resources:
+          requests: {cpu: 100m, memory: 256Mi}
+          limits: {memory: 512Mi}
+    runnerTTLSecondsAfterFinished: 300
+    maxConcurrentRunners: 20
+  authorization:
+    mode: Enforce
+    refusal: InSession             # for sessions that reach the hook; standby pods always show the reason
+    allowedAccountsFrom:
+      configMapKeyRef: {name: platform-access, key: accounts}
