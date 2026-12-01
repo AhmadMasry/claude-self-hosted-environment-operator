@@ -87,6 +87,9 @@ const (
 	// LabelRefusal marks the pod of a refused ClaudeRunner: it reports the
 	// refusal to the session and never runs Claude.
 	LabelRefusal = "claude.cloudeng.ps/refusal"
+	// LabelAccessCheck marks a fixed-fleet or warm-pool runner pod that checks
+	// each session against the access list before Claude starts.
+	LabelAccessCheck = "claude.cloudeng.ps/access-check"
 	// AnnotationRefusalMessage carries the reason a refusal pod reports.
 	AnnotationRefusalMessage = "claude.cloudeng.ps/refusal-message"
 	LabelSessionID           = "claude.cloudeng.ps/session-id"
