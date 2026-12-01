@@ -1,7 +1,7 @@
 # Access lists on fixed fleets and warm pools: design
 
 Date: 2026-12-01
-Status: draft for review; nothing is built
+Status: approved by the user on 2026-12-01; nothing is built
 Extends: `docs/authorization.md` (access lists as shipped in v0.4.0, v0.4.1 and v0.5.0) and
 `docs/superpowers/specs/2026-10-02-claude-selfhosted-operator-design.md`
 
@@ -29,6 +29,10 @@ Decisions made with the user:
 - 2026-12-01, on an access list together with `runner.settings.lockToAccount`: "then also refuse
   it on on-demand, the behaviour should be consistant". The combination is rejected in every mode
   (section 4.7). This is the only change to on-demand.
+- 2026-12-01: "keep lockToAccount". The field is not removed in favour of a list with one ID
+  (section 13).
+- 2026-12-01: "I reviewed the spec, proceed." The three points that section 14 left to the
+  reviewer stand as written.
 
 Terms used below:
 
@@ -183,6 +187,8 @@ kind: ClaudeRunnerLock
 metadata:
   name: 00000000-0000-4000-8000-000000000001     # the pod's UID
   namespace: claude
+  labels:
+    claude.cloudeng.ps/environment: prod
   ownerReferences:
     - apiVersion: v1
       kind: Pod
@@ -193,6 +199,7 @@ spec:
   accountID: user_01EXAMPLE0000000000000001
   sessionID: cse_01EXAMPLE0000000000000001       # the first session, for reference only
   refused: false
+  checkedAt: "2026-12-01T10:00:00Z"              # the pod's clock when the check wrote the lock
 ```
 
 - **One per pod, named after the pod's UID.** A UID is never reused, so a new pod never meets the
@@ -203,6 +210,13 @@ spec:
 - **Deleted with the pod**, through the owner reference.
 - `refused: true` records that the pod turned a session away. It is how the operator learns of
   refusals on fleets and pools (section 4.8).
+- `checkedAt` is the pod's own clock at the moment the check wrote the lock. The operator
+  compares it with the start time of the runner container, which the same node's clock sets, to
+  tell whether the runner that wrote the lock has exited (section 4.6). No clock of another
+  machine takes part in that comparison.
+- The `claude.cloudeng.ps/environment` label names the environment, so each controller finds the
+  locks of its own environment. It is not trusted: a lock counts only when its name and
+  `podName` match a live runner pod of that environment.
 
 When the lock already exists, the check reads it. Same account and not a refusal: the session
 starts (a second session of the same owner, for example at `capacity` above 1). Anything else: the
@@ -253,8 +267,10 @@ Only for pods that run the check:
   `automountServiceAccountToken` stays as the environment sets it; the default remains off.
 - `--exec-path` set to the check, placed before `extraArgs`.
 - Label `claude.cloudeng.ps/access-check: "true"`, so the operator can tell these pods apart.
-- With `runner.networkPolicy.enabled`, the `<env>-egress-apiserver` policy also selects these
-  pods, so they can reach the API server.
+- With `runner.networkPolicy.enabled`, a second policy, `<env>-egress-apiserver-check`, gives
+  these pods the egress rule of `<env>-egress-apiserver`, so they can reach the API server. It is
+  a separate object because one policy has one pod selector, and the on-demand pods of a warm
+  pool must stay without that route.
 
 The mode and the list's ConfigMap name and key become part of the pod, so changing them rolls a
 fixed fleet. Edits to the list's content do not: the check reads it on every session start.
@@ -289,7 +305,7 @@ refused.
 | Standby runner; its pod finished and its lock is a refusal | Runner ends Failed/`Unauthorized` with the refusal's reason, not Succeeded | ClaudeRunner |
 | Standby runner in a protected pool whose pod lacks the `access-check` label (started before the list applied) | Runner ends Failed/`Unauthorized`, pod deleted | ClaudeRunner |
 | Fleet pod; its lock records a started session for an account that is not listed (Enforce) | Pod deleted | ClaudeEnvironment |
-| Fleet pod that has a lock, of either kind, and whose runner container has restarted or terminated | Pod deleted; the Deployment starts a fresh one | ClaudeEnvironment |
+| Fleet pod that has a lock, of either kind, and whose runner container is not running or was started after the lock's `checkedAt` | Pod deleted; the Deployment starts a fresh one | ClaudeEnvironment |
 | Lock that matches no live runner pod by name and UID | Lock deleted (for a pod that is gone, the owner reference has normally done it) | ClaudeEnvironment |
 
 A pod whose lock is a refusal is not deleted at once. Its runner must first report the refusal to
@@ -315,7 +331,9 @@ Why a fleet pod is replaced:
   5 minutes).
 
 The rule is tied to the lock on purpose. A pod without a lock has served nobody, so a runner that
-crashes at start is left to the kubelet's back-off as today.
+crashes at start is left to the kubelet's back-off as today. A restart that happened before the
+lock was written does not count either: a runner that failed once at start and then took a
+session is not interrupted.
 
 The kubelet restarts the container about a second after the runner exits, before the pod is gone.
 If the restarted runner has already taken a session, the delete interrupts it and Anthropic gives
@@ -572,6 +590,10 @@ actions-runner-controller (ARC), GitHub's operator for self-hosted runners:
 - **Keep the fleet pod and restart the runner in it.** No pod churn, but one pod then serves
   several accounts in turn, and the record of the current one would have to be writable by the
   pod, which means by session code.
+- **Remove `lockToAccount` in favour of a list with one ID.** Not done; the user decided on
+  2026-12-01 to keep it. Anthropic enforces the lock before a session reaches the pod, where the
+  list refuses after the pod has cloned the repository; `fixed.persistentWorkspace` depends on
+  it; and without the field an upgrade would restart locked fleets unlocked.
 - **Verify the token in Go** instead of calling `decode-token`. It would work at the checkout
   step too, but passing sessions cannot fall through to the built-in clone from there, and it puts
   a JWT library and Anthropic's token format in the operator.
@@ -590,7 +612,7 @@ To prove first in the implementation:
   that is brought back to the user before going on.
 - The cases with two accounts on one pod, on the real environment.
 
-For the reviewer to decide:
+Left to the reviewer, and settled as written by the user's approval on 2026-12-01:
 
 1. The kind's name, `ClaudeRunnerLock`.
 2. Recording refusals as locks (`refused: true`). It gives the operator an event and a count per
