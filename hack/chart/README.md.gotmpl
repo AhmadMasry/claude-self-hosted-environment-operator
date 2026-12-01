@@ -32,8 +32,9 @@ for the verification commands.
   ClaudeRunnerLock (`admissionPolicy.enabled`); set it to `false` on older clusters.
 - `rbac.namespaced=true` gives the manager a Role in the release namespace instead of a ClusterRole, and
   the manager then watches that namespace unless `watchNamespaces` lists others; each listed namespace
-  gets its own copy of the Role and a RoleBinding. Set `networkPolicy.apiServerEndpoints` whenever an on-demand environment enables
-  `spec.runner.networkPolicy` (a Role cannot read the `default/kubernetes` Endpoints). See
+  gets its own copy of the Role and a RoleBinding. Set `networkPolicy.apiServerEndpoints` whenever an on-demand environment, or a fixed fleet or
+  warm pool with an access list, enables `spec.runner.networkPolicy` (a Role cannot read the
+  `default/kubernetes` Endpoints). See
   [namespaced install](https://github.com/AhmadMasry/claude-self-hosted-environment-operator/blob/master/docs/hardening.md#namespaced-install).
 - `prometheus.enabled` needs the Prometheus Operator CRDs (ServiceMonitor and PodMonitor).
 

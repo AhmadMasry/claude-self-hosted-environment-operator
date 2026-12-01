@@ -924,4 +924,26 @@ var _ = Describe("ClaudeEnvironment protected fixed fleet", func() {
 			return apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: builders.APIServerNetworkPolicyName(env), Namespace: env.Namespace}, &networkingv1.NetworkPolicy{}))
 		}, time.Second, interval).Should(BeTrue())
 	})
+
+	It("applies default-deny egress to a protected fleet even when the API server addresses cannot be read", func() {
+		envReader.fail.Store(true)
+		DeferCleanup(func() { envReader.fail.Store(false) })
+		env := protectedFleet(newNamespace(ctx))
+		env.Spec.Runner.NetworkPolicy = &selfhostedv1alpha1.NetworkPolicySpec{Enabled: true, EgressCIDRs: []string{testEgressCIDR}}
+		key := start(env)
+
+		Eventually(func(g Gomega) {
+			c, err := condition(ctx, key, selfhostedv1alpha1.ConditionFleetAvailable)()
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(c.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(c.Reason).To(Equal(selfhostedv1alpha1.ReasonWorkloadApplyFailed))
+			g.Expect(c.Message).To(ContainSubstring("injected endpoints failure"))
+		}, timeout, interval).Should(Succeed())
+		Eventually(func() error {
+			return k8sClient.Get(ctx, types.NamespacedName{Name: builders.NetworkPolicyName(env), Namespace: env.Namespace}, &networkingv1.NetworkPolicy{})
+		}, timeout, interval).Should(Succeed())
+		Consistently(func() bool {
+			return apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: builders.AccessCheckNetworkPolicyName(env), Namespace: env.Namespace}, &networkingv1.NetworkPolicy{}))
+		}, 2*time.Second, interval).Should(BeTrue())
+	})
 })

@@ -208,10 +208,12 @@ if ! grep -q '^  apiServerEndpoints:' "$chart/values.yaml"; then
     /^networkPolicy:$/ { inblock = 1; next }
     inblock && /^  enabled: / {
       print ""
-      print "  ## API server addresses (ip:port, IPv6 bracketed) for the orchestrator egress"
-      print "  ## NetworkPolicy of on-demand environments. Empty reads the default/kubernetes"
-      print "  ## Endpoints, which rbac.namespaced=true does not grant: in that mode this list"
-      print "  ## is required whenever an on-demand environment enables spec.runner.networkPolicy."
+      print "  ## API server addresses (ip:port, IPv6 bracketed) for the egress NetworkPolicies"
+      print "  ## of on-demand orchestrators and of runner pods that run the access check."
+      print "  ## Empty reads the default/kubernetes Endpoints, which rbac.namespaced=true does"
+      print "  ## not grant: in that mode this list is required whenever an on-demand environment,"
+      print "  ## or a fixed fleet or warm pool with an access list, enables"
+      print "  ## spec.runner.networkPolicy."
       print "  ## Find the values with: kubectl get endpoints kubernetes -n default"
       print "  apiServerEndpoints: []"
       inblock = 0

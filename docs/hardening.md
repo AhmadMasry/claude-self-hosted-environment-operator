@@ -141,13 +141,17 @@ the 10-minute resync); until then an enforcing CNI blocks the hook.
   `ip:port`, IPv6 bracketed) is set, the policy allows every listed port to every listed address instead (an address x port cross-product, so
   `10.0.0.1:6443,10.0.0.2:443` also opens 10.0.0.1:443 and 10.0.0.2:6443),
   and the Endpoints are not read. The chart's `rbac.namespaced=true` cannot grant `get` on
-  `default/kubernetes`, so that mode requires the value whenever an on-demand environment enables the
-  policy; a control-plane IP change then needs a value update and a manager restart.
+  `default/kubernetes`, so that mode requires the value whenever an on-demand environment, or a fixed
+  fleet or warm pool with an access list, enables the policy; a control-plane IP change then needs a value
+  update and a manager restart.
 - `<env>-egress-apiserver-check`, for an environment with an access list whose runner pods run the
   [access check](authorization.md#fixed-fleets-and-warm-pools-the-access-check), selecting the pods labelled
   `claude.cloudeng.ps/access-check=true`: the same API server rule as `<env>-egress-apiserver`, so the check
   can read the list and write its lock. A fixed fleet gets this policy without `<env>-egress-apiserver`, and
-  the Endpoints and `--apiserver-endpoints` rules above apply to it too. The other runner pods of a warm pool
+  the Endpoints and `--apiserver-endpoints` rules above apply to it too. On a fixed fleet the default-deny
+  policy `<env>-egress` is applied first: when the API server addresses cannot be read, the fleet has
+  default-deny without this policy, the check in its pods cannot reach the API server and does not start
+  sessions (`try again`), and the environment reports the failure until a later pass applies it. The other runner pods of a warm pool
   stay without the route.
 
 `additionalEgress` takes up to 16 standard `NetworkPolicyEgressRule` objects for what `egressCIDRs` cannot
@@ -231,8 +235,8 @@ operator may act. In this mode:
   namespace the chart also installs a copy of the manager Role and a RoleBinding to the manager
   ServiceAccount, so environments there need no hand-made RBAC. The namespaces must exist before the
   install or upgrade.
-- Set `networkPolicy.apiServerEndpoints` if any on-demand environment, or any fixed fleet with an access
-  list, enables `spec.runner.networkPolicy`;
+- Set `networkPolicy.apiServerEndpoints` if any on-demand environment, or any fixed fleet or warm pool
+  with an access list, enables `spec.runner.networkPolicy`;
   a Role cannot grant `get` on the `default/kubernetes` Endpoints. The symptom without it is in
   [troubleshooting](../TROUBLESHOOTING.md#--watch-namespaces-mistakes).
 

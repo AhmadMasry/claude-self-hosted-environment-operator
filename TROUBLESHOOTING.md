@@ -140,8 +140,8 @@ Exclude the namespace from the injector, or label the pods out of it. A containe
   namespace listed in `watchNamespaces`; an empty list means the release namespace only. An environment
   elsewhere is both unwatched and unauthorised, so add its namespace to the list. A namespaced Role cannot grant `get`
   on the `default/kubernetes` Endpoints, so in this mode `networkPolicy.apiServerEndpoints` is required
-  whenever an on-demand environment sets `spec.runner.networkPolicy.enabled`. Without it those environments
-  report `FleetAvailable=False`, reason `WorkloadApplyFailed`, message
+  whenever an on-demand environment, or a fixed fleet or warm pool with an access list, sets
+  `spec.runner.networkPolicy.enabled`. Without it those environments report `FleetAvailable=False`, reason `WorkloadApplyFailed`, message
   `could not apply NetworkPolicy (Forbidden): read API server endpoints: ...`. Set the value to the
   `ip:port` pairs from `kubectl get endpoints kubernetes -n default` (for example
   `--set 'networkPolicy.apiServerEndpoints={172.18.0.2:6443}'`); the chart passes it as the manager flag

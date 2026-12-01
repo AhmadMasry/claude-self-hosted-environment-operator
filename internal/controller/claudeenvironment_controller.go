@@ -258,8 +258,8 @@ func (r *ClaudeEnvironmentReconciler) withNetworkPolicy(ctx context.Context, env
 // reconcileNetworkPolicy applies or removes the egress policies. Apply,
 // delete and endpoint-read failures mark the fleet unavailable. In on-demand mode the
 // API server policy is applied before the default-deny policy, so a failure
-// never leaves the orchestrator cut off from the API server; the same holds
-// for the access check's policy on a protected fixed fleet.
+// never leaves the orchestrator cut off from the API server. On a fixed fleet
+// the default-deny policy comes first and the access check's policy after it.
 func (r *ClaudeEnvironmentReconciler) reconcileNetworkPolicy(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass) error {
 	np := env.Spec.Runner.NetworkPolicy
 	egress := builders.EnvironmentNetworkPolicy(env)
@@ -280,7 +280,13 @@ func (r *ClaudeEnvironmentReconciler) reconcileNetworkPolicy(ctx context.Context
 	// Only on-demand environments have an orchestrator that needs the API
 	// server. A protected fleet's pods do, for the access check: they get the
 	// rule of the orchestrator's policy, which is built only to be copied.
+	// Default-deny comes first, so a failure to read the API server's
+	// addresses never leaves the fleet without it: the check then cannot reach
+	// the API server and fails closed until a later pass applies its policy.
 	if env.Spec.OnDemand == nil {
+		if err := r.apply(ctx, env, egress); err != nil {
+			return r.applyFailed(env, pass, "NetworkPolicy", err)
+		}
 		keep, err := r.needsRunnerAccess(ctx, env)
 		if err != nil {
 			return r.applyFailed(env, pass, "NetworkPolicy", err)
@@ -294,9 +300,6 @@ func (r *ClaudeEnvironmentReconciler) reconcileNetworkPolicy(ctx context.Context
 				return r.applyFailed(env, pass, "NetworkPolicy", err)
 			}
 		} else if err := r.deleteIfOwned(ctx, env, check); err != nil {
-			return r.applyFailed(env, pass, "NetworkPolicy", err)
-		}
-		if err := r.apply(ctx, env, egress); err != nil {
 			return r.applyFailed(env, pass, "NetworkPolicy", err)
 		}
 		if err := r.deleteIfOwned(ctx, env, apiServer); err != nil {

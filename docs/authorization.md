@@ -258,7 +258,10 @@ reach the hook, stay as they are.
   the token can do nothing else. Session code in the pod can read the token, so it can read the list too:
   the account IDs on it, which are never email addresses.
 - **The NetworkPolicy `<env>-egress-apiserver-check`**, with `runner.networkPolicy.enabled`, which lets
-  these pods reach the API server.
+  these pods reach the API server. It is built from the API server's addresses, like the orchestrator's
+  policy: with the chart's `rbac.namespaced=true`, set `networkPolicy.apiServerEndpoints` (see
+  [hardening](hardening.md#namespaced-install)). Without the policy the check cannot reach the API server
+  and does not start sessions.
 - **The label `claude.cloudeng.ps/access-check=true`.**
 
 The ServiceAccount, Role, RoleBinding and NetworkPolicy exist while the environment has an access list and

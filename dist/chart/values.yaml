@@ -168,10 +168,12 @@ prometheus:
 networkPolicy:
   enabled: false
 
-  # -- API server addresses (ip:port, IPv6 bracketed) for the orchestrator egress
-  # NetworkPolicy of on-demand environments. Empty reads the default/kubernetes
-  # Endpoints, which rbac.namespaced=true does not grant: in that mode this list
-  # is required whenever an on-demand environment enables spec.runner.networkPolicy.
+  # -- API server addresses (ip:port, IPv6 bracketed) for the egress NetworkPolicies
+  # of on-demand orchestrators and of runner pods that run the access check.
+  # Empty reads the default/kubernetes Endpoints, which rbac.namespaced=true does
+  # not grant: in that mode this list is required whenever an on-demand environment,
+  # or a fixed fleet or warm pool with an access list, enables
+  # spec.runner.networkPolicy.
   # Find the values with: kubectl get endpoints kubernetes -n default
   apiServerEndpoints: []
 
