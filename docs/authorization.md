@@ -178,17 +178,20 @@ the list applies to the next session without restarting anything.
 
 Two rules hold on every pod that runs the check:
 
-- **A pod runs Claude only for the account in its lock, and never after it has refused a session.** A
-  second session of the same account starts (with `runner.capacity` above 1, for example); a session of
-  another account waits, without starting Claude, for the pod to be replaced.
+- **A pod runs Claude only for the account in its lock, never after it has refused a session, and only in
+  the runner that wrote the lock.** A second session of the same account in that runner starts (with
+  `runner.capacity` above 1, for example); a session of another account, or any session that reaches a
+  runner started after the lock was written, waits without starting Claude for the pod to be replaced. The
+  check compares the start time of the container's first process (from `/proc`) with the lock's
+  `checkedAt`, in whole seconds.
 - **A fixed-fleet pod serves one account for its whole life.** After its runner has served or refused a
   session it exits. The kubelet restarts the runner in the same pod about a second later, and the operator
-  then deletes the pod; the Deployment starts a fresh one. A session the restarted runner has already taken
-  in the meantime, even one of the same, listed account, is interrupted by the delete and handed to another
-  runner (7 seconds in the spike for this feature). A session of another account is held by the check until
-  the pod is gone. The operator decides that the runner has exited from the runner container's start and
-  exit times against the lock's `checkedAt`. A runner that fails before any lock exists has served nobody and is left
-  to the kubelet's restart back-off, as without a list.
+  then deletes the pod; the Deployment starts a fresh one. A session the restarted runner takes in the
+  meantime, even one of the same, listed account, is held by the check until the pod is gone, and Anthropic
+  then gives it to another runner; it is not started and then interrupted. The operator decides that the
+  runner has exited from the runner container's start and exit times against the lock's `checkedAt`. A
+  runner that fails before any lock exists has served nobody and is left to the kubelet's restart back-off,
+  as without a list.
 
 When a lock's account is taken off the list, the operator stops the session: on a fixed fleet it deletes the
 pod; on a warm pool it ends the standby runner as `Failed` with reason `Unauthorized` and deletes its pod.
@@ -206,9 +209,10 @@ The person sees the check's last line under the failed session. "Access denied" 
 | The ConfigMap or the key does not exist | Refused | Starts | `Access denied: this self-hosted environment's access list is unavailable, so every session is refused; ask the environment's administrators` |
 | The token could not be verified, or a claim is wrong | Not started | Not started | `Access check failed: this session's identity could not be verified on this self-hosted environment` |
 | The list could not be read, or the lock could not be read or written | Not started | Starts | `Access check failed: this self-hosted environment could not check its access list just now; try again` |
-| The pod's lock names another account, or records a refusal | Held, then not started | The same | `Access check failed: this runner is being replaced; the session is retried on another runner` |
+| The pod's lock names another account, or records a refusal, or was written before this runner started | Held, then not started | The same | `Access check failed: this runner is being replaced; the session is retried on another runner` |
+| The pod has a lock from an earlier session and the runner's start time cannot be read | Not started | Starts | `Access check failed: this self-hosted environment could not check its access list just now; try again` |
 
-The last row is a pod the operator is about to replace. The check waits up to 60 seconds for the pod to be
+The `being_replaced` row is a pod the operator is about to replace. The check waits up to 60 seconds for the pod to be
 deleted, without starting Claude. If the pod goes, the runner hands the session back and Anthropic gives it
 to another runner with no failure shown; if it is still there, the session fails with that line. The check
 never prints the token, an email address or the name of the list's ConfigMap.

@@ -67,10 +67,14 @@ type fakes struct {
 	listErr   error
 	stored    *selfhostedv1alpha1.ClaudeRunnerLockSpec // nil: the lock is created as wanted
 	lockErr   error
+	// runnerStart is when the runner that started the check was started.
+	runnerStart    time.Time
+	runnerStartErr error
 
-	listCalls int
-	lockCalls int
-	wanted    selfhostedv1alpha1.ClaudeRunnerLockSpec
+	listCalls  int
+	lockCalls  int
+	startCalls int
+	wanted     selfhostedv1alpha1.ClaudeRunnerLockSpec
 }
 
 func (f *fakes) deps() Deps {
@@ -97,13 +101,21 @@ func (f *fakes) deps() Deps {
 			return want, nil
 		},
 		Now: func() time.Time { return now },
+		RunnerStart: func() (time.Time, error) {
+			f.startCalls++
+			return f.runnerStart, f.runnerStartErr
+		},
 	}
 }
+
+// storedAt is when the lock of storedLock was written, an hour before this
+// check.
+var storedAt = now.Add(-time.Hour)
 
 func storedLock(account string, refused bool) *selfhostedv1alpha1.ClaudeRunnerLockSpec {
 	return &selfhostedv1alpha1.ClaudeRunnerLockSpec{
 		PodName: pod.Name, AccountID: account, SessionID: "cse_01EXAMPLE0000000000000002",
-		Refused: refused, CheckedAt: metav1.NewTime(now.Add(-time.Hour)),
+		Refused: refused, CheckedAt: metav1.NewTime(storedAt),
 	}
 }
 
@@ -133,7 +145,12 @@ func TestCheck(t *testing.T) {
 		unrecorded bool
 		noList     bool      // ReadList not called
 		lock       *lockWant // nil: EnsureLock not called
+		judged     bool      // RunnerStart called once; otherwise not at all
 	}
+	// The runner that wrote the stored lock, and one the kubelet started
+	// after it.
+	sameLife := storedAt.Add(-10 * time.Second)
+	restarted := storedAt.Add(10 * time.Second)
 	cases := []tc{
 		{name: "1 account on the list, Enforce",
 			f:      fakes{claims: userClaims(alice), list: onList},
@@ -190,11 +207,11 @@ func TestCheck(t *testing.T) {
 			f:      fakes{claims: userClaims(bob), list: onList, lockErr: errFake},
 			action: Start, result: resultAudit, identity: bobID, unrecorded: true, lock: &lockWant{bob, false}},
 		{name: "13 stored lock of the same account, Enforce",
-			f:      fakes{claims: userClaims(alice), list: onList, stored: storedLock(alice, false)},
-			action: Start, result: resultAllowed, identity: aliceID, lock: &lockWant{alice, false}},
+			f:      fakes{claims: userClaims(alice), list: onList, stored: storedLock(alice, false), runnerStart: sameLife},
+			action: Start, result: resultAllowed, identity: aliceID, lock: &lockWant{alice, false}, judged: true},
 		{name: "13 stored lock of an agent session, Audit", audit: true,
-			f:      fakes{claims: agentClaims, list: onList, stored: storedLock("", false)},
-			action: Start, result: resultAudit, identity: agentID, lock: &lockWant{"", false}},
+			f:      fakes{claims: agentClaims, list: onList, stored: storedLock("", false), runnerStart: sameLife},
+			action: Start, result: resultAudit, identity: agentID, lock: &lockWant{"", false}, judged: true},
 		{name: "14 stored lock of another account, Enforce",
 			f:      fakes{claims: userClaims(alice), list: onList, stored: storedLock(bob, false)},
 			action: Hold, result: resultBeingReplaced, identity: aliceID, lock: &lockWant{alice, false}},
@@ -215,6 +232,32 @@ func TestCheck(t *testing.T) {
 			action: Refuse, result: resultRefused, line: lineBobNotOn, identity: bobID, lock: &lockWant{bob, true}},
 		{name: "16 refused, stored refusal of another account",
 			f:      fakes{claims: userClaims(bob), list: onList, stored: storedLock(alice, true)},
+			action: Refuse, result: resultRefused, line: lineBobNotOn, identity: bobID, lock: &lockWant{bob, true}},
+		{name: "17 stored lock of the same account, runner restarted since, Enforce",
+			f:      fakes{claims: userClaims(alice), list: onList, stored: storedLock(alice, false), runnerStart: restarted},
+			action: Hold, result: resultBeingReplaced, identity: aliceID, lock: &lockWant{alice, false}, judged: true},
+		{name: "17 stored lock of the same account, runner restarted since, Audit", audit: true,
+			f:      fakes{claims: userClaims(bob), list: onList, stored: storedLock(bob, false), runnerStart: restarted},
+			action: Hold, result: resultBeingReplaced, identity: bobID, lock: &lockWant{bob, false}, judged: true},
+		{name: "17 runner started in the second the stored lock was written",
+			f: fakes{claims: userClaims(alice), list: onList, stored: storedLock(alice, false),
+				runnerStart: storedAt.Add(900 * time.Millisecond)},
+			action: Start, result: resultAllowed, identity: aliceID, lock: &lockWant{alice, false}, judged: true},
+		{name: "18 runner start unknown, stored lock, Enforce",
+			f:      fakes{claims: userClaims(alice), list: onList, stored: storedLock(alice, false), runnerStartErr: errFake},
+			action: Fail, result: resultCheckFailed, line: lineNoCheck, identity: aliceID, lock: &lockWant{alice, false}, judged: true},
+		{name: "18 runner start unknown, stored lock, Audit", audit: true,
+			f:      fakes{claims: userClaims(alice), list: onList, stored: storedLock(alice, false), runnerStartErr: errFake},
+			action: Start, result: resultAllowed, identity: aliceID, lock: &lockWant{alice, false}, judged: true},
+		{name: "19 a lock this check created is not judged",
+			f:      fakes{claims: userClaims(alice), list: onList, runnerStart: now.Add(time.Hour), runnerStartErr: errFake},
+			action: Start, result: resultAllowed, identity: aliceID, lock: &lockWant{alice, false}},
+		{name: "19 a stored lock written in this check's second is not judged",
+			f: fakes{claims: userClaims(alice), list: onList, runnerStartErr: errFake,
+				stored: &selfhostedv1alpha1.ClaudeRunnerLockSpec{PodName: pod.Name, AccountID: alice, CheckedAt: metav1.NewTime(now)}},
+			action: Start, result: resultAllowed, identity: aliceID, lock: &lockWant{alice, false}},
+		{name: "20 refused in a restarted runner: refused with the line, never held",
+			f:      fakes{claims: userClaims(bob), list: onList, stored: storedLock(bob, true), runnerStart: restarted},
 			action: Refuse, result: resultRefused, line: lineBobNotOn, identity: bobID, lock: &lockWant{bob, true}},
 	}
 	for _, c := range cases {
@@ -253,6 +296,9 @@ func TestCheck(t *testing.T) {
 			}
 			if wantList := map[bool]int{true: 0, false: 1}[c.noList]; f.listCalls != wantList {
 				t.Fatalf("ReadList called %d times, want %d", f.listCalls, wantList)
+			}
+			if wantStart := map[bool]int{true: 1, false: 0}[c.judged]; f.startCalls != wantStart {
+				t.Fatalf("RunnerStart called %d times, want %d", f.startCalls, wantStart)
 			}
 			if c.lock == nil {
 				if f.lockCalls != 0 {

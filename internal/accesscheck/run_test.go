@@ -69,6 +69,9 @@ type scene struct {
 	stored     string  // the account of a lock that exists already
 	noIdentity bool
 	next       string // the body of the environment's wrapper script, if any
+	// restarted puts the runner's start after the stored lock's time; it
+	// is otherwise before.
+	restarted bool
 }
 
 // fixture is the part of a scene the fake API serves.
@@ -129,6 +132,19 @@ echo "claude $*"
 	}
 	// The stand-in for /proc/1/fd/1 exists, as that one does.
 	writeFile(t, filepath.Join(dir, "container-log"), "", 0o600)
+
+	// The stand-in for /proc: the runner started 10 s before or after the
+	// stored lock's time, which is now.
+	start := now.Add(-10 * time.Second)
+	if sc.restarted {
+		start = now.Add(10 * time.Second)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "proc", "1"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	boot := start.Add(-time.Hour)
+	writeFile(t, filepath.Join(dir, "proc", "stat"), fmt.Sprintf("btime %d\n", boot.Unix()), 0o600)
+	writeFile(t, filepath.Join(dir, "proc", "1", "stat"), procStat("self-hosted-run", "360000"), 0o600)
 	return dir
 }
 
@@ -161,6 +177,7 @@ func sceneRunner(dir string) (runner, error) {
 			return c, nil
 		},
 		logPath: filepath.Join(dir, "container-log"),
+		procDir: filepath.Join(dir, "proc"),
 		hold:    50 * time.Millisecond,
 		notify:  signal.Notify,
 	}, nil
@@ -256,6 +273,15 @@ func TestRunHandsOver(t *testing.T) {
 		}
 	})
 
+	t.Run("hands over a second session of the same account in the runner life that wrote the lock", func(t *testing.T) {
+		const handedOver = "claude --print hello\n"
+		dir := scene{claims: userClaims(alice), list: onList, stored: alice}.build(t)
+		code, stdout, stderr := runOut(t, dir, nil)
+		if code != 0 || stdout != handedOver || stderr != "" {
+			t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
+		}
+	})
+
 	t.Run("starts without identity files in Audit", func(t *testing.T) {
 		dir := scene{claims: userClaims(alice), list: onList, noIdentity: true, audit: true}.build(t)
 		code, stdout, stderr := runOut(t, dir, nil)
@@ -340,6 +366,22 @@ func TestRunHold(t *testing.T) {
 		dir := scene{claims: userClaims(alice), list: bothOn, stored: bob}.build(t)
 		code, stderr := runIn(t, dir, nil)
 		if code != 1 || stderr != LineReplaced+"\n" {
+			t.Fatalf("exit %d, stderr %q", code, stderr)
+		}
+	})
+
+	t.Run("holds a session of the same account in a restarted runner", func(t *testing.T) {
+		dir := scene{claims: userClaims(alice), list: onList, stored: alice, restarted: true}.build(t)
+		code, stderr := runIn(t, dir, nil)
+		if code != 1 || stderr != LineReplaced+"\n" {
+			t.Fatalf("exit %d, stderr %q", code, stderr)
+		}
+	})
+
+	t.Run("fails closed when the runner's start cannot be read", func(t *testing.T) {
+		dir := scene{claims: userClaims(alice), list: onList, stored: alice}.build(t)
+		code, stderr := runIn(t, dir, func(r *runner) { r.procDir = filepath.Join(dir, "missing") })
+		if code != 1 || stderr != lineNoCheck+"\n" {
 			t.Fatalf("exit %d, stderr %q", code, stderr)
 		}
 	})

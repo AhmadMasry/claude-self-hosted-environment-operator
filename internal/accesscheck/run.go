@@ -68,6 +68,7 @@ type runner struct {
 	identityDir  string
 	newClient    func(s builders.AccessCheckSettings, identityDir string) (client.Client, error)
 	logPath      string
+	procDir      string
 	hold         time.Duration
 	notify       func(c chan<- os.Signal, sig ...os.Signal)
 }
@@ -86,6 +87,7 @@ func Run(args, environ []string, stderr io.Writer) int {
 		identityDir: builders.AccessCheckIdentityPath,
 		newClient:   newClient,
 		logPath:     containerLog,
+		procDir:     procRoot,
 		hold:        holdDuration,
 		notify:      signal.Notify,
 	}
@@ -125,6 +127,9 @@ func (r runner) run(args, environ []string, stderr io.Writer) int {
 			return EnsureLock(ctx, c, pod, s.Environment, want)
 		},
 		Now: time.Now,
+		// PID 1 is the runner, or the init that started it: either way it
+		// started when the container did.
+		RunnerStart: func() (time.Time, error) { return runnerStart(r.procDir) },
 	})
 	cancel()
 
