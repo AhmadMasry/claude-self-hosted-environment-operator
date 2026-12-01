@@ -34,22 +34,33 @@ import (
 	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/redact"
 )
 
-// runnerGone reports whether the runner that wrote lock has exited: the
-// runner container is not running, or was started after lock.Spec.CheckedAt.
-// Both times come from the node's clock with one-second precision; a start in
-// the lock's own second counts as before it, so a runner that failed once at
-// start and then took a session is not interrupted. A pod with no status for
-// the runner container has not run it.
+// runnerGone reports whether the runner that wrote lock has exited, from the
+// runner container's times, never from its state alone: it was started after
+// lock.Spec.CheckedAt, or it (or, while waiting, its last run) finished at or
+// after it. A status older than the lock, such as the back-off of a runner that
+// failed at start and has since taken a session, does not count. Both times
+// come from the node's clock with one-second precision. A missing time counts
+// as not gone: that only delays the replacement to the next status update,
+// while the check in the pod still holds it to one account, whereas a wrong
+// "gone" would interrupt a listed person's session.
 func runnerGone(pod *corev1.Pod, lock *selfhostedv1alpha1.ClaudeRunnerLock) bool {
+	checkedAt := lock.Spec.CheckedAt.Time
+	endedSince := func(t *corev1.ContainerStateTerminated) bool {
+		return t != nil && !t.FinishedAt.IsZero() && !t.FinishedAt.Time.Before(checkedAt)
+	}
 	for i := range pod.Status.ContainerStatuses {
 		cs := &pod.Status.ContainerStatuses[i]
 		if cs.Name != builders.RunnerContainerName {
 			continue
 		}
-		if cs.State.Running == nil {
-			return true
+		switch {
+		case cs.State.Running != nil:
+			return cs.State.Running.StartedAt.After(checkedAt)
+		case cs.State.Terminated != nil:
+			return endedSince(cs.State.Terminated)
+		default:
+			return endedSince(cs.LastTerminationState.Terminated)
 		}
-		return cs.State.Running.StartedAt.After(lock.Spec.CheckedAt.Time)
 	}
 	return false
 }

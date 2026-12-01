@@ -46,6 +46,15 @@ func TestRunnerGone(t *testing.T) {
 		return []corev1.ContainerStatus{{Name: builders.RunnerContainerName, RestartCount: restarts,
 			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(at)}}}}
 	}
+	terminated := func(finished time.Time) []corev1.ContainerStatus {
+		return []corev1.ContainerStatus{{Name: builders.RunnerContainerName,
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, FinishedAt: metav1.NewTime(finished)}}}}
+	}
+	backOff := func(finished time.Time) []corev1.ContainerStatus {
+		return []corev1.ContainerStatus{{Name: builders.RunnerContainerName, RestartCount: 1,
+			State:                corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: crashLoopBackOff}},
+			LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, FinishedAt: metav1.NewTime(finished)}}}}
+	}
 	cases := []struct {
 		name     string
 		statuses []corev1.ContainerStatus
@@ -55,10 +64,14 @@ func TestRunnerGone(t *testing.T) {
 		{"restarted once before the lock, then served", running(checkedAt.Add(-10*time.Second), 1), false},
 		{"running since after the lock", running(checkedAt.Add(25*time.Second), 1), true},
 		{"running since the lock's second", running(checkedAt, 1), false},
-		{"terminated", []corev1.ContainerStatus{{Name: builders.RunnerContainerName,
-			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}}}}, true},
-		{"waiting in back-off", []corev1.ContainerStatus{{Name: builders.RunnerContainerName, RestartCount: 2,
-			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: crashLoopBackOff}}}}, true},
+		{"terminated after the lock", terminated(checkedAt.Add(20 * time.Second)), true},
+		{"terminated in the lock's second", terminated(checkedAt), true},
+		{"terminated before the lock: the status is older than the lock", terminated(checkedAt.Add(-5 * time.Second)), false},
+		{"terminated with no finish time", terminated(time.Time{}), false},
+		{"waiting in back-off after a run that ended after the lock", backOff(checkedAt.Add(20 * time.Second)), true},
+		{"Review Focus 1: failed at start, restarted, the status still shows the back-off", backOff(checkedAt.Add(-5 * time.Second)), false},
+		{"waiting with no last termination", []corev1.ContainerStatus{{Name: builders.RunnerContainerName,
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}}}}, false},
 		{"no status for the runner container", []corev1.ContainerStatus{{Name: "sidecar",
 			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0}}}}, false},
 	}
@@ -83,6 +96,11 @@ func setRunnerState(ctx context.Context, pod *corev1.Pod, state corev1.Container
 
 func runningSince(at time.Time) corev1.ContainerState {
 	return corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(at)}}
+}
+
+// exitedAt is a runner container that exited at finished.
+func exitedAt(finished time.Time) corev1.ContainerState {
+	return corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, FinishedAt: metav1.NewTime(finished)}}
 }
 
 // fleetLock creates, as the access check would, a lock for pod that carries
@@ -195,7 +213,7 @@ var _ = Describe("ClaudeEnvironment controller and the locks of fleet pods", fun
 		fleetLock(ctx, env, pod, pod.Name, bob, true, t)
 		kept(pod)
 
-		setRunnerState(ctx, pod, corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, FinishedAt: metav1.Now()}}, 0)
+		setRunnerState(ctx, pod, exitedAt(t.Add(20*time.Second)), 0)
 		Eventually(gone(pod), timeout, interval).Should(BeTrue())
 		Eventually(eventMessages(ctx, env.Namespace, selfhostedv1alpha1.ReasonUnauthorized), timeout, interval).Should(
 			ConsistOf(And(ContainSubstring(pod.Name), ContainSubstring("refused session "+standbySession), ContainSubstring(bob))))
@@ -226,6 +244,23 @@ var _ = Describe("ClaudeEnvironment controller and the locks of fleet pods", fun
 		t := now()
 		pod := fleetPod(ctx, env, "platform-runner-a", true)
 		setRunnerState(ctx, pod, runningSince(t.Add(-10*time.Second)), 1)
+		fleetLock(ctx, env, pod, pod.Name, alice, false, t)
+		poke(ctx, key, "1")
+		kept(pod)
+	})
+
+	It("keeps a pod whose status still shows the back-off from before its lock was written", func() {
+		env := protectedFleet(newNamespace(ctx))
+		key := startFleet(env)
+		t := now()
+		pod := fleetPod(ctx, env, "platform-runner-a", true)
+		cur := &corev1.Pod{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(pod), cur)).To(Succeed())
+		cur.Status.Phase = corev1.PodRunning
+		cur.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: builders.RunnerContainerName, RestartCount: 1,
+			State:                corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: crashLoopBackOff}},
+			LastTerminationState: exitedAt(t.Add(-5 * time.Second))}}
+		Expect(k8sClient.Status().Update(ctx, cur)).To(Succeed())
 		fleetLock(ctx, env, pod, pod.Name, alice, false, t)
 		poke(ctx, key, "1")
 		kept(pod)
@@ -268,7 +303,7 @@ var _ = Describe("ClaudeEnvironment controller and the locks of fleet pods", fun
 		kept(pod)
 		Expect(eventMessages(ctx, env.Namespace, selfhostedv1alpha1.ReasonUnauthorizedAudit)()).To(BeEmpty(), "reported when the pod is replaced, not before")
 
-		setRunnerState(ctx, pod, corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, FinishedAt: metav1.Now()}}, 0)
+		setRunnerState(ctx, pod, exitedAt(t.Add(20*time.Second)), 0)
 		Eventually(gone(pod), timeout, interval).Should(BeTrue())
 		Eventually(eventMessages(ctx, env.Namespace, selfhostedv1alpha1.ReasonUnauthorizedAudit), timeout, interval).Should(
 			ConsistOf(And(ContainSubstring(pod.Name), ContainSubstring("account "+bob+" is not on"))))
@@ -364,7 +399,7 @@ var _ = Describe("ClaudeEnvironment controller and the locks of fleet pods", fun
 		Eventually(gone(lock), timeout, interval).Should(BeTrue())
 
 		By("leaving the pod to the kubelet, even once its runner has exited")
-		setRunnerState(ctx, pod, corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, FinishedAt: metav1.Now()}}, 0)
+		setRunnerState(ctx, pod, exitedAt(t.Add(20*time.Second)), 0)
 		kept(pod)
 	})
 
