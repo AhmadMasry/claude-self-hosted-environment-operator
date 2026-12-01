@@ -46,6 +46,14 @@ const (
 	// ReasonEnvironmentKeyShared degrades an environment with an access list
 	// whose environment key another environment in the namespace also uses.
 	ReasonEnvironmentKeyShared = "EnvironmentKeyShared"
+	// ReasonAccessCheckBypassed degrades an environment whose runner pods run
+	// the access check while a command lifecycle hook or
+	// SELF_HOSTED_RUNNER_EXEC_PATH asks the runner to start something else;
+	// the runner ignores both once the check is its --exec-path.
+	ReasonAccessCheckBypassed = "AccessCheckBypassed"
+	// ReasonAccessCheckPending sets AccessRestricted False in Enforce mode
+	// while some runner pods of a protected fleet do not run the check yet.
+	ReasonAccessCheckPending = "AccessCheckPending"
 
 	LabelEnvironment     = "claude.cloudeng.ps/environment"
 	LabelRole            = "claude.cloudeng.ps/role"

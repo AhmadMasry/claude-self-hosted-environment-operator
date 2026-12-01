@@ -344,7 +344,7 @@ type AuthorizationSpec struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.onDemand) || self.runner.capacity == 1",message="onDemand requires runner.capacity == 1"
 // +kubebuilder:validation:XValidation:rule="!has(self.runner.settings.useAnthropicGitProxy) || !self.runner.settings.useAnthropicGitProxy || self.runner.capacity == 1",message="useAnthropicGitProxy requires runner.capacity == 1"
 // +kubebuilder:validation:XValidation:rule="!has(self.fixed) || !has(self.fixed.persistentWorkspace) || (has(self.runner.settings.lockToAccount) && size(self.runner.settings.lockToAccount) > 0)",message="fixed.persistentWorkspace requires runner.settings.lockToAccount"
-// +kubebuilder:validation:XValidation:rule="!has(self.authorization) || has(self.onDemand)",message="authorization requires onDemand; restrict a fixed fleet with runner.settings.lockToAccount"
+// +kubebuilder:validation:XValidation:rule="!has(self.authorization) || !has(self.fixed) || !has(self.fixed.persistentWorkspace)",message="authorization cannot be combined with fixed.persistentWorkspace"
 // +kubebuilder:validation:XValidation:rule="!has(self.authorization) || ((!has(self.runner.settings.lockToAccount) || size(self.runner.settings.lockToAccount) == 0) && (!has(self.runner.extraArgs) || !self.runner.extraArgs.exists(a, a == '--lock-to-account' || a.startsWith('--lock-to-account='))) && (!has(self.runner.env) || !self.runner.env.exists(e, e.name == 'SELF_HOSTED_RUNNER_LOCK_TO_ACCOUNT')))",message="authorization cannot be combined with --lock-to-account (runner.settings.lockToAccount, runner.extraArgs or SELF_HOSTED_RUNNER_LOCK_TO_ACCOUNT in runner.env): a pre-locked runner serves one account, so the list could act on that account only"
 type ClaudeEnvironmentSpec struct {
 	EnvironmentSecretRef SecretKeyRef `json:"environmentSecretRef"`
@@ -354,7 +354,9 @@ type ClaudeEnvironmentSpec struct {
 	// +optional
 	OnDemand *OnDemandSpec `json:"onDemand,omitempty"`
 	// Authorization restricts who may run sessions on this environment. Unset
-	// means every member of the Anthropic organization may. On-demand only.
+	// means every member of the Anthropic organization may. It applies in every
+	// mode; on a fixed fleet or a warm pool, an access check runs in the runner
+	// pods before Claude starts.
 	// +optional
 	Authorization *AuthorizationSpec `json:"authorization,omitempty"`
 }

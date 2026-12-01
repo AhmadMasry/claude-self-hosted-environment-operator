@@ -57,7 +57,9 @@ spec:
               authorization:
                 description: |-
                   Authorization restricts who may run sessions on this environment. Unset
-                  means every member of the Anthropic organization may. On-demand only.
+                  means every member of the Anthropic organization may. It applies in every
+                  mode; on a fixed fleet or a warm pool, an access check runs in the runner
+                  pods before Claude starts.
                 properties:
                   allowedAccountsFrom:
                     description: |-
@@ -7012,9 +7014,8 @@ spec:
             - message: fixed.persistentWorkspace requires runner.settings.lockToAccount
               rule: '!has(self.fixed) || !has(self.fixed.persistentWorkspace) || (has(self.runner.settings.lockToAccount)
                 && size(self.runner.settings.lockToAccount) > 0)'
-            - message: authorization requires onDemand; restrict a fixed fleet with
-                runner.settings.lockToAccount
-              rule: '!has(self.authorization) || has(self.onDemand)'
+            - message: authorization cannot be combined with fixed.persistentWorkspace
+              rule: '!has(self.authorization) || !has(self.fixed) || !has(self.fixed.persistentWorkspace)'
             - message: 'authorization cannot be combined with --lock-to-account (runner.settings.lockToAccount,
                 runner.extraArgs or SELF_HOSTED_RUNNER_LOCK_TO_ACCOUNT in runner.env):
                 a pre-locked runner serves one account, so the list could act on that

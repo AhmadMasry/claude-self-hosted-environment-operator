@@ -143,9 +143,14 @@ var _ = Describe("ClaudeEnvironment CEL validation", func() {
 			e.Spec.OnDemand = &selfhostedv1alpha1.OnDemandSpec{Orchestrator: selfhostedv1alpha1.OrchestratorSpec{
 				ExpectedSpawnSeconds: 60, HookTimeoutSeconds: 60}}
 		}, "hookTimeoutSeconds + 5 must be below"),
-		Entry("access list on a fixed fleet", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+		Entry("fixed fleet with an access list and a persistent workspace", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
 			e.Spec.Authorization = accessListSpec(selfhostedv1alpha1.AuthorizationEnforce)
-		}, "authorization requires onDemand"),
+			e.Spec.Fixed.PersistentWorkspace = &selfhostedv1alpha1.PersistentWorkspaceSpec{}
+		}, "authorization cannot be combined with fixed.persistentWorkspace"),
+		Entry("fixed fleet with an access list and lockToAccount", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Authorization = accessListSpec(selfhostedv1alpha1.AuthorizationEnforce)
+			e.Spec.Runner.Settings.LockToAccount = exampleLockAccount
+		}, lockWithAccessListMessage),
 		Entry("warm pool with an access list and lockToAccount", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
 			withOnDemandAccessList(e)
 			e.Spec.OnDemand.Orchestrator.MinIdle = 1
@@ -248,6 +253,9 @@ var _ = Describe("ClaudeEnvironment CEL validation", func() {
 		Entry("an access list on a warm pool", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
 			withOnDemandAccessList(e)
 			e.Spec.OnDemand.Orchestrator.MinIdle = 1
+		}),
+		Entry("accepts an access list on a fixed fleet", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Authorization = accessListSpec(selfhostedv1alpha1.AuthorizationEnforce)
 		}),
 		Entry("lockToAccount without an access list", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
 			e.Spec.Fixed = nil
