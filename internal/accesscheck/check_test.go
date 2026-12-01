@@ -1,0 +1,285 @@
+/*
+Copyright 2026 Ahmad Masry.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package accesscheck
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	selfhostedv1alpha1 "github.com/AhmadMasry/claude-self-hosted-environment-operator/api/v1alpha1"
+	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/authz"
+	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/builders"
+)
+
+const (
+	// fakeToken stands in for the session token the decoder was given. It
+	// is in every error the fakes return, so a line that echoed an error
+	// would show it.
+	fakeToken = "FAKE-SESSION-TOKEN-NOT-A-JWT"
+	listName  = "prod-access-list"
+
+	lineIdentity = "Access check failed: this session's identity could not be verified on this self-hosted environment"
+	lineNoCheck  = "Access check failed: this self-hosted environment could not check its access list just now; try again"
+	lineBobNotOn = "Access denied: account " + bob + " is not on this self-hosted environment's access list; ask the environment's administrators to add this account ID"
+)
+
+var (
+	now = time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	pod = PodIdentity{Namespace: "claude", Name: "prod-runner-5d8c7b9f4-abcde", UID: "00000000-0000-4000-8000-000000000001"}
+
+	// The claims carry an email to prove it never reaches a line or a lock.
+	userClaims = func(account string) []byte {
+		return []byte(`{"iss":"ccr","ccr:role":"session_worker","ccr:account_id":"` + account +
+			`","ccr:session_id":"` + session + `","act":{"sub":"user:` + account + `","email":"person@example.com"}}`)
+	}
+	agentClaims = []byte(`{"iss":"ccr","ccr:role":"session_worker","ccr:session_id":"` + session +
+		`","act":{"sub":"agent:svc_1"}}`)
+	wrongClaims = []byte(`{"iss":"ccr","ccr:role":"session_worker","ccr:account_id":"` + bob +
+		`","ccr:session_id":"` + session + `","act":{"sub":"user:` + alice + `"}}`)
+
+	errFake = fmt.Errorf("configmaps %q is forbidden for token %s", listName, fakeToken)
+)
+
+// fakes are Deps that record their calls.
+type fakes struct {
+	claims    []byte
+	decodeErr error
+	list      *authz.AccessList
+	listErr   error
+	stored    *selfhostedv1alpha1.ClaudeRunnerLockSpec // nil: the lock is created as wanted
+	lockErr   error
+
+	listCalls int
+	lockCalls int
+	wanted    selfhostedv1alpha1.ClaudeRunnerLockSpec
+}
+
+func (f *fakes) deps() Deps {
+	return Deps{
+		Decode: func(context.Context) ([]byte, error) {
+			if f.decodeErr != nil {
+				return nil, f.decodeErr
+			}
+			return f.claims, nil
+		},
+		ReadList: func(context.Context) (*authz.AccessList, error) {
+			f.listCalls++
+			return f.list, f.listErr
+		},
+		EnsureLock: func(_ context.Context, want selfhostedv1alpha1.ClaudeRunnerLockSpec) (selfhostedv1alpha1.ClaudeRunnerLockSpec, error) {
+			f.lockCalls++
+			f.wanted = want
+			if f.lockErr != nil {
+				return selfhostedv1alpha1.ClaudeRunnerLockSpec{}, f.lockErr
+			}
+			if f.stored != nil {
+				return *f.stored, nil
+			}
+			return want, nil
+		},
+		Now: func() time.Time { return now },
+	}
+}
+
+func storedLock(account string, refused bool) *selfhostedv1alpha1.ClaudeRunnerLockSpec {
+	return &selfhostedv1alpha1.ClaudeRunnerLockSpec{
+		PodName: pod.Name, AccountID: account, SessionID: "cse_01EXAMPLE0000000000000002",
+		Refused: refused, CheckedAt: metav1.NewTime(now.Add(-time.Hour)),
+	}
+}
+
+// lockWant is the lock a case expects Check to ask for.
+type lockWant struct {
+	account string
+	refused bool
+}
+
+func TestCheck(t *testing.T) {
+	onList := authz.Parse(alice)
+	missing := &authz.AccessList{Missing: fmt.Sprintf("ConfigMap %q not found", listName)}
+	aliceID := Identity{AccountID: alice, SessionID: session}
+	bobID := Identity{AccountID: bob, SessionID: session}
+	agentID := Identity{SessionID: session}
+
+	type tc struct {
+		name  string
+		audit bool
+		f     fakes
+
+		action     Action
+		result     string
+		line       string // exact
+		linePrefix string
+		identity   Identity
+		unrecorded bool
+		noList     bool      // ReadList not called
+		lock       *lockWant // nil: EnsureLock not called
+	}
+	cases := []tc{
+		{name: "1 account on the list, Enforce",
+			f:      fakes{claims: userClaims(alice), list: onList},
+			action: Start, result: resultAllowed, identity: aliceID, lock: &lockWant{alice, false}},
+		{name: "1 account on the list, Audit", audit: true,
+			f:      fakes{claims: userClaims(alice), list: onList},
+			action: Start, result: resultAllowed, identity: aliceID, lock: &lockWant{alice, false}},
+		{name: "2 account not on the list, Enforce",
+			f:      fakes{claims: userClaims(bob), list: onList},
+			action: Refuse, result: resultRefused, line: lineBobNotOn, identity: bobID, lock: &lockWant{bob, true}},
+		{name: "3 account not on the list, Audit", audit: true,
+			f:      fakes{claims: userClaims(bob), list: onList},
+			action: Start, result: resultAudit, identity: bobID, lock: &lockWant{bob, false}},
+		{name: "4 agent session, Enforce",
+			f:      fakes{claims: agentClaims, list: onList},
+			action: Refuse, result: resultRefused, linePrefix: "Access denied: this session has no user account ID",
+			identity: agentID, lock: &lockWant{"", true}},
+		{name: "5 agent session, Audit", audit: true,
+			f:      fakes{claims: agentClaims, list: onList},
+			action: Start, result: resultAudit, identity: agentID, lock: &lockWant{"", false}},
+		{name: "6 list missing, Enforce",
+			f:      fakes{claims: userClaims(alice), list: missing},
+			action: Refuse, result: resultRefused,
+			linePrefix: "Access denied: this self-hosted environment's access list is unavailable",
+			identity:   aliceID, lock: &lockWant{alice, true}},
+		{name: "6 list missing, Audit", audit: true,
+			f:      fakes{claims: userClaims(alice), list: missing},
+			action: Start, result: resultAudit, identity: aliceID, lock: &lockWant{alice, false}},
+		{name: "7 decode fails, Enforce",
+			f:      fakes{decodeErr: errFake, list: onList},
+			action: Fail, result: resultIdentityFailed, line: lineIdentity, noList: true},
+		{name: "7 decode fails, Audit", audit: true,
+			f:      fakes{decodeErr: errFake, list: onList},
+			action: Fail, result: resultIdentityFailed, line: lineIdentity, noList: true},
+		{name: "8 claims wrong, Enforce",
+			f:      fakes{claims: wrongClaims, list: onList},
+			action: Fail, result: resultIdentityFailed, line: lineIdentity, noList: true},
+		{name: "8 claims wrong, Audit", audit: true,
+			f:      fakes{claims: wrongClaims, list: onList},
+			action: Fail, result: resultIdentityFailed, line: lineIdentity, noList: true},
+		{name: "9 list read fails, Enforce",
+			f:      fakes{claims: userClaims(alice), listErr: errFake},
+			action: Fail, result: resultCheckFailed, line: lineNoCheck, identity: aliceID},
+		{name: "10 list read fails, Audit", audit: true,
+			f:      fakes{claims: userClaims(alice), listErr: errFake},
+			action: Start, result: resultAudit, identity: aliceID, unrecorded: true},
+		{name: "11 lock write fails, Enforce",
+			f:      fakes{claims: userClaims(alice), list: onList, lockErr: errFake},
+			action: Fail, result: resultCheckFailed, line: lineNoCheck, identity: aliceID, lock: &lockWant{alice, false}},
+		{name: "11 lock write fails for a refusal, Enforce",
+			f:      fakes{claims: userClaims(bob), list: onList, lockErr: errFake},
+			action: Fail, result: resultCheckFailed, line: lineNoCheck, identity: bobID, lock: &lockWant{bob, true}},
+		{name: "12 lock write fails, Audit", audit: true,
+			f:      fakes{claims: userClaims(bob), list: onList, lockErr: errFake},
+			action: Start, result: resultAudit, identity: bobID, unrecorded: true, lock: &lockWant{bob, false}},
+		{name: "13 stored lock of the same account, Enforce",
+			f:      fakes{claims: userClaims(alice), list: onList, stored: storedLock(alice, false)},
+			action: Start, result: resultAllowed, identity: aliceID, lock: &lockWant{alice, false}},
+		{name: "13 stored lock of an agent session, Audit", audit: true,
+			f:      fakes{claims: agentClaims, list: onList, stored: storedLock("", false)},
+			action: Start, result: resultAudit, identity: agentID, lock: &lockWant{"", false}},
+		{name: "14 stored lock of another account, Enforce",
+			f:      fakes{claims: userClaims(alice), list: onList, stored: storedLock(bob, false)},
+			action: Hold, result: resultBeingReplaced, identity: aliceID, lock: &lockWant{alice, false}},
+		{name: "14 stored lock of another account, Audit", audit: true,
+			f:      fakes{claims: userClaims(alice), list: onList, stored: storedLock(bob, false)},
+			action: Hold, result: resultBeingReplaced, identity: aliceID, lock: &lockWant{alice, false}},
+		{name: "14 stored lock of an agent session, user session, Enforce",
+			f:      fakes{claims: userClaims(alice), list: onList, stored: storedLock("", false)},
+			action: Hold, result: resultBeingReplaced, identity: aliceID, lock: &lockWant{alice, false}},
+		{name: "15 stored refusal of the same account, Enforce",
+			f:      fakes{claims: userClaims(alice), list: onList, stored: storedLock(alice, true)},
+			action: Hold, result: resultBeingReplaced, identity: aliceID, lock: &lockWant{alice, false}},
+		{name: "16 refused, stored lock of the same refused account",
+			f:      fakes{claims: userClaims(bob), list: onList, stored: storedLock(bob, true)},
+			action: Refuse, result: resultRefused, line: lineBobNotOn, identity: bobID, lock: &lockWant{bob, true}},
+		{name: "16 refused, stored lock of an allowed account",
+			f:      fakes{claims: userClaims(bob), list: onList, stored: storedLock(alice, false)},
+			action: Refuse, result: resultRefused, line: lineBobNotOn, identity: bobID, lock: &lockWant{bob, true}},
+		{name: "16 refused, stored refusal of another account",
+			f:      fakes{claims: userClaims(bob), list: onList, stored: storedLock(alice, true)},
+			action: Refuse, result: resultRefused, line: lineBobNotOn, identity: bobID, lock: &lockWant{bob, true}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s := builders.AccessCheckSettings{Environment: "prod", ConfigMapName: listName, ConfigMapKey: "accounts", Audit: c.audit}
+			f := c.f
+			got := Check(context.Background(), s, pod, f.deps())
+
+			if got.Action != c.action || got.Result != c.result {
+				t.Fatalf("got action %d result %q, want %d %q", got.Action, got.Result, c.action, c.result)
+			}
+			switch {
+			case c.line != "":
+				if got.Line != c.line {
+					t.Fatalf("line:\n got %q\nwant %q", got.Line, c.line)
+				}
+			case c.linePrefix != "":
+				if !strings.HasPrefix(got.Line, c.linePrefix) {
+					t.Fatalf("line %q does not start with %q", got.Line, c.linePrefix)
+				}
+			default:
+				if got.Line != "" {
+					t.Fatalf("want no line, got %q", got.Line)
+				}
+			}
+			for _, v := range []string{listName, fakeToken, "@"} {
+				if strings.Contains(got.Line, v) {
+					t.Fatalf("line %q contains %q", got.Line, v)
+				}
+			}
+			if got.Identity != c.identity {
+				t.Fatalf("identity: got %+v want %+v", got.Identity, c.identity)
+			}
+			if got.Unrecorded != c.unrecorded {
+				t.Fatalf("unrecorded: got %v want %v", got.Unrecorded, c.unrecorded)
+			}
+			if wantList := map[bool]int{true: 0, false: 1}[c.noList]; f.listCalls != wantList {
+				t.Fatalf("ReadList called %d times, want %d", f.listCalls, wantList)
+			}
+			if c.lock == nil {
+				if f.lockCalls != 0 {
+					t.Fatalf("EnsureLock called with %+v, want no call", f.wanted)
+				}
+				return
+			}
+			if f.lockCalls != 1 {
+				t.Fatalf("EnsureLock called %d times, want 1", f.lockCalls)
+			}
+			want := selfhostedv1alpha1.ClaudeRunnerLockSpec{
+				PodName: pod.Name, AccountID: c.lock.account, SessionID: session,
+				Refused: c.lock.refused, CheckedAt: metav1.NewTime(now),
+			}
+			if !f.wanted.CheckedAt.Equal(&want.CheckedAt) || f.wanted.PodName != want.PodName ||
+				f.wanted.AccountID != want.AccountID || f.wanted.SessionID != want.SessionID ||
+				f.wanted.Refused != want.Refused {
+				t.Fatalf("lock:\n got %+v\nwant %+v", f.wanted, want)
+			}
+		})
+	}
+}
+
+// TestCheckErrorsNeverReachTheLine guards the fakes above: their error does
+// carry the values a line must not show.
+func TestCheckErrorsNeverReachTheLine(t *testing.T) {
+	if !strings.Contains(errFake.Error(), listName) || !strings.Contains(errFake.Error(), fakeToken) {
+		t.Fatal("the fake error must carry the ConfigMap name and the token text")
+	}
+}
