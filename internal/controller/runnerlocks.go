@@ -128,7 +128,7 @@ func (r *ClaudeEnvironmentReconciler) removeUnlistedLocks(ctx context.Context, e
 		return nil
 	}
 	for i := range locks {
-		if err := r.deleteLock(ctx, &locks[i]); err != nil {
+		if err := r.deleteLock(ctx, &locks[i], lockListRemoved); err != nil {
 			return err
 		}
 	}
@@ -148,14 +148,28 @@ func (r *ClaudeEnvironmentReconciler) removeOrphanLock(ctx context.Context, lock
 	case err != nil && !apierrors.IsNotFound(err):
 		return fmt.Errorf("confirm the pod of a runner lock: %w", err)
 	}
-	return r.deleteLock(ctx, lock)
+	return r.deleteLock(ctx, lock, lockOrphaned)
 }
 
-func (r *ClaudeEnvironmentReconciler) deleteLock(ctx context.Context, lock *selfhostedv1alpha1.ClaudeRunnerLock) error {
-	if err := r.Delete(ctx, lock, client.Preconditions{UID: &lock.UID}); client.IgnoreNotFound(err) != nil {
+// lockRemoval is why a lock is removed; its value is the log message.
+type lockRemoval string
+
+const (
+	lockOrphaned    lockRemoval = "Removed a runner lock that matches no runner pod of the environment"
+	lockListRemoved lockRemoval = "Removed a runner lock of an environment whose access list was removed"
+)
+
+// deleteLock deletes lock and logs why. A lock that is already gone is not
+// logged.
+func (r *ClaudeEnvironmentReconciler) deleteLock(ctx context.Context, lock *selfhostedv1alpha1.ClaudeRunnerLock, why lockRemoval) error {
+	err := r.Delete(ctx, lock, client.Preconditions{UID: &lock.UID})
+	switch {
+	case apierrors.IsNotFound(err):
+		return nil
+	case err != nil:
 		return fmt.Errorf("delete a runner lock: %w", err)
 	}
-	logf.FromContext(ctx).Info("Removed a runner lock that matches no runner pod of the environment", "lock", lock.Name, "pod", lock.Spec.PodName)
+	logf.FromContext(ctx).Info(string(why), "lock", lock.Name, "pod", lock.Spec.PodName)
 	return nil
 }
 

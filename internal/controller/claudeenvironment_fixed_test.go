@@ -842,6 +842,17 @@ var _ = Describe("ClaudeEnvironment protected fixed fleet", func() {
 			HaveField("Message", HaveSuffix("; the check runs in the runner pods"))))
 	})
 
+	It("does not say refusals are shown in the session on a fixed fleet", func() {
+		env := protectedFleet(newNamespace(ctx))
+		env.Spec.Authorization.Refusal = selfhostedv1alpha1.RefusalInSession
+		key := start(env)
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), timeout, interval).Should(
+			HaveField("Message", ContainSubstring("the check runs in the runner pods")))
+		c, err := condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted)()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(c.Message).NotTo(ContainSubstring("refusals are shown in the session"))
+	})
+
 	It("reports AccessCheckPending while pods still run the check with the previous mode", func() {
 		env := protectedFleet(newNamespace(ctx))
 		env.Spec.Authorization.Mode = selfhostedv1alpha1.AuthorizationAudit

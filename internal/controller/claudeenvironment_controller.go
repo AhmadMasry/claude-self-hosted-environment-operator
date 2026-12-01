@@ -441,7 +441,9 @@ func (r *ClaudeEnvironmentReconciler) reportAccessList(ctx context.Context, env 
 		noun = "account"
 	}
 	msg := fmt.Sprintf("%d %s allowed by ConfigMap %q key %q", list.Len(), noun, ref.Name, ref.Key)
-	if enforced && env.Spec.Authorization.Refusal == selfhostedv1alpha1.RefusalInSession {
+	// authorization.refusal has no effect on a fixed fleet, which has no
+	// spawn hook.
+	if enforced && env.Spec.Fixed == nil && env.Spec.Authorization.Refusal == selfhostedv1alpha1.RefusalInSession {
 		msg += "; refusals are shown in the session"
 	}
 	switch {

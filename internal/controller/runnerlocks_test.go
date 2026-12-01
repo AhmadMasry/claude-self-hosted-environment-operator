@@ -18,17 +18,23 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/go-logr/logr/funcr"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	selfhostedv1alpha1 "github.com/AhmadMasry/claude-self-hosted-environment-operator/api/v1alpha1"
 	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/builders"
@@ -82,6 +88,40 @@ func TestRunnerGone(t *testing.T) {
 				t.Errorf("runnerGone = %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestDeleteLockLogsWhy(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := selfhostedv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	lock := func() *selfhostedv1alpha1.ClaudeRunnerLock {
+		return &selfhostedv1alpha1.ClaudeRunnerLock{ObjectMeta: metav1.ObjectMeta{Name: "00000000-0000-4000-8000-000000000001", Namespace: "claude"},
+			Spec: selfhostedv1alpha1.ClaudeRunnerLockSpec{PodName: "platform-runner-a"}}
+	}
+	run := func(t *testing.T, stored bool, reason lockRemoval) string {
+		t.Helper()
+		b := fake.NewClientBuilder().WithScheme(scheme)
+		if stored {
+			b = b.WithObjects(lock())
+		}
+		r := &ClaudeEnvironmentReconciler{Client: b.Build()}
+		var lines []string
+		ctx := logf.IntoContext(context.Background(), funcr.New(func(prefix, args string) { lines = append(lines, args) }, funcr.Options{}))
+		if err := r.deleteLock(ctx, lock(), reason); err != nil {
+			t.Fatal(err)
+		}
+		return strings.Join(lines, "\n")
+	}
+	if got := run(t, true, lockOrphaned); !strings.Contains(got, "Removed a runner lock that matches no runner pod of the environment") {
+		t.Errorf("orphan: %s", got)
+	}
+	if got := run(t, true, lockListRemoved); !strings.Contains(got, "Removed a runner lock of an environment whose access list was removed") {
+		t.Errorf("list removed: %s", got)
+	}
+	if got := run(t, false, lockOrphaned); strings.Contains(got, "Removed") {
+		t.Errorf("a lock that was already gone is not reported removed: %s", got)
 	}
 }
 
