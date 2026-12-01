@@ -53,18 +53,18 @@ func InstallRefusal(dir, message string) error {
 	if err := os.Link(filepath.Join(dir, builders.RefusalWrapperName), checkout); err != nil {
 		return fmt.Errorf("link the checkout hook to the wrapper: %w", err)
 	}
-	return writeMessage(dir, message)
+	return writeFile(dir, builders.RefusalMessageName, message+"\n")
 }
 
-// writeMessage puts message in <dir>/message, mode 0444, replacing an earlier
-// one by rename: an init container can run twice, and a second run could not
+// writeFile puts content in <dir>/<name>, mode 0444, replacing an earlier
+// file by rename: an init container can run twice, and a second run could not
 // write over the read-only file of the first.
-func writeMessage(dir, message string) error {
-	tmp, err := os.CreateTemp(dir, "."+builders.RefusalMessageName+"-*")
+func writeFile(dir, name, content string) error {
+	tmp, err := os.CreateTemp(dir, "."+name+"-*")
 	if err != nil {
 		return fmt.Errorf("create temp file in %s: %w", dir, err)
 	}
-	_, err = tmp.WriteString(message + "\n")
+	_, err = tmp.WriteString(content)
 	if err == nil {
 		// Read by the runner container's user, which may differ from the installer's.
 		err = tmp.Chmod(0o444)
@@ -73,7 +73,7 @@ func writeMessage(dir, message string) error {
 		err = cerr
 	}
 	if err == nil {
-		err = os.Rename(tmp.Name(), filepath.Join(dir, builders.RefusalMessageName))
+		err = os.Rename(tmp.Name(), filepath.Join(dir, name))
 	}
 	if err != nil {
 		_ = os.Remove(tmp.Name())
