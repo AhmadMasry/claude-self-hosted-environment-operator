@@ -17,6 +17,7 @@ limitations under the License.
 package hook
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -56,9 +57,47 @@ func installSelf(dir, name string) error {
 	return nil
 }
 
-// writeExecutable copies src into tmp, marks it 0555 and closes it.
+// copyChunk bounds the unwritten page cache of a copy: a few MiB stays well
+// inside the installer's 32Mi memory limit.
+const copyChunk = 4 << 20
+
+// syncWriter is a destination whose written data can be forced to disk.
+type syncWriter interface {
+	io.Writer
+	Sync() error
+}
+
+// copySynced copies src into dst chunk bytes at a time and syncs dst after
+// each chunk. Unwritten (dirty) page cache is charged to the container's
+// memory cgroup and cannot be reclaimed until it is written back, so a plain
+// copy of a binary larger than the installer's memory limit can get the
+// installer OOMKilled when writeback falls behind; synced pages are clean and
+// reclaimable.
+func copySynced(dst syncWriter, src io.Reader, chunk int) error {
+	buf := make([]byte, chunk)
+	for {
+		n, rerr := io.ReadFull(src, buf)
+		if n > 0 {
+			if _, err := dst.Write(buf[:n]); err != nil {
+				return err
+			}
+			if err := dst.Sync(); err != nil {
+				return err
+			}
+		}
+		switch {
+		case errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF):
+			return nil
+		case rerr != nil:
+			return rerr
+		}
+	}
+}
+
+// writeExecutable copies src into tmp, never more than copyChunk of it
+// unsynced (see copySynced), marks it 0555 and closes it.
 func writeExecutable(tmp *os.File, src io.Reader) error {
-	if _, err := io.Copy(tmp, src); err != nil {
+	if err := copySynced(tmp, src, copyChunk); err != nil {
 		_ = tmp.Close()
 		return err
 	}
