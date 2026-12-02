@@ -163,26 +163,11 @@ func (r *ClaudeRunnerReconciler) reconcile(ctx context.Context, runner *selfhost
 		return res, err
 	}
 	ph := derivePhase(pod, r.now())
-	if deletedBeforeFinished(pod) {
-		// Someone else cut the session: the controller stores a runner as
-		// terminal before it deletes its pod. A pass that reads such a runner
-		// from a cache that does not show that yet fails to store this outcome
-		// in conclude, and so counts and reports nothing. A pod being deleted
-		// needs no access stop. A pod that started keeps its start time,
-		// and its spawn is observed once the outcome is stored, unless an
-		// earlier pass saw it running and observed it then.
-		runner.Status.PodName = runner.Name
-		var observeSpawn func()
-		if ph.StartedAt != nil {
-			runner.Status.StartedAt = ph.StartedAt
-			if !wasRunning {
-				observeSpawn = func() {
-					metrics.ObserveSpawn(runner.Namespace, runner.Spec.EnvironmentRef.Name, spawnDuration(runner, pod, r.now()))
-				}
-			}
-		}
-		return r.concludeThen(ctx, runner, selfhostedv1alpha1.ReasonPodLost,
-			fmt.Sprintf("runner pod %s was deleted before it finished", pod.Name), metrics.OutcomeFailed, false, observeSpawn)
+	if !runner.Spec.Refused && deletedBeforeFinished(pod) {
+		// Someone else cut the session. A refusal pod has none: however it
+		// ends, the branch for Spec.Refused below ends its runner
+		// Unauthorized. A pod being deleted needs no access stop.
+		return r.concludePodLost(ctx, runner, pod, ph, wasRunning)
 	}
 	if hadPod && !ph.Phase.IsTerminal() && !runner.Spec.Refused && !runner.Spec.Standby {
 		// A session that is still running ends when its account leaves the
@@ -335,6 +320,29 @@ func (r *ClaudeRunnerReconciler) podFor(ctx context.Context, env *selfhostedv1al
 	}
 	pod, err := r.createPod(ctx, env, runner)
 	return pod, ctrl.Result{}, err
+}
+
+// concludePodLost ends a runner whose pod is being deleted before it
+// finished as PodLost. The controller stores a runner as terminal before it
+// deletes its pod, so a pass that reads such a runner from a cache that does
+// not show that yet fails to store this outcome in conclude, and so counts
+// and reports nothing. A pod that started keeps its start time, and its spawn
+// is observed once the outcome is stored, unless an earlier pass saw it
+// running (wasRunning) and observed it then.
+func (r *ClaudeRunnerReconciler) concludePodLost(ctx context.Context, runner *selfhostedv1alpha1.ClaudeRunner, pod *corev1.Pod,
+	ph phaseResult, wasRunning bool) (ctrl.Result, error) {
+	runner.Status.PodName = runner.Name
+	var observeSpawn func()
+	if ph.StartedAt != nil {
+		runner.Status.StartedAt = ph.StartedAt
+		if !wasRunning {
+			observeSpawn = func() {
+				metrics.ObserveSpawn(runner.Namespace, runner.Spec.EnvironmentRef.Name, spawnDuration(runner, pod, r.now()))
+			}
+		}
+	}
+	return r.concludeThen(ctx, runner, selfhostedv1alpha1.ReasonPodLost,
+		fmt.Sprintf("runner pod %s was deleted before it finished", pod.Name), metrics.OutcomeFailed, false, observeSpawn)
 }
 
 // conclude fails the runner with reason, counting outcome next to the

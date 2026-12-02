@@ -97,6 +97,8 @@ All notable changes to this project are recorded here. The format follows
   the runner hands the session back on SIGTERM and exits 0. A runner that had finished before the
   deletion was requested keeps its own outcome. A pod that had started gives the runner its
   `status.startedAt` and its spawn duration, also when the operator first sees it running as it is deleted.
+  A refusal runner (`authorization.refusal: InSession`) whose pod is deleted still ends `Unauthorized` once
+  its pod has finished, and counts as `unauthorized`, as before.
 - Removing `runner.podTemplate.serviceAccountName` from a fixed fleet without an access list left the pods
   running as the removed ServiceAccount: the API server copies the name into the deprecated field
   `serviceAccount`, which the operator's apply did not own, and read it back as the name. The operator now
