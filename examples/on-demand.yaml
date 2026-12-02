@@ -46,8 +46,8 @@ spec:
     # defaults to the ClaudeEnvironment name (here "platform").
     # runnerNamePrefix: claude-runner
   # Run sessions only for the accounts listed in examples/access-list-configmap.yaml
-  # (docs/authorization.md). Needs orchestrator.minIdle: 0. Start with mode: Audit
-  # to see who would be refused.
+  # (docs/authorization.md). With orchestrator.minIdle above 0, see
+  # examples/warm-pool-access-list.yaml. Start with mode: Audit to see who would be refused.
   # authorization:
   #   mode: Enforce
   #   refusal: InSession      # the refused person's client stops and shows why; default AtSpawn starts nothing

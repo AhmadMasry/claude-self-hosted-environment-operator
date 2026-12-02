@@ -5,6 +5,69 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-02
+
+The access check on fixed fleets and warm pools is tested on envtest and on kind with a stand-in runner. It
+has not been run against a real Anthropic environment yet.
+
+### Validation change that affects on-demand environments
+
+- An access list together with `--lock-to-account` is rejected, in every mode, on-demand included. The
+  rule covers `runner.settings.lockToAccount`, `--lock-to-account` in `runner.extraArgs` and
+  `SELF_HOSTED_RUNNER_LOCK_TO_ACCOUNT` in `runner.env`, with the message `authorization cannot be combined
+  with --lock-to-account (...)`. A pre-locked runner serves one account, so the list could act on that
+  account only. An environment stored with both keeps running and is refused at its next `spec` edit
+  (validation ratcheting, Kubernetes 1.30 and later). Remove one of the two before upgrading; see
+  [docs/upgrade.md](docs/upgrade.md#notes-for-the-access-lists-on-fleets-and-pools-release).
+
+### Added
+
+- Access lists on fixed fleets and warm pools. `spec.authorization` is no longer limited to on-demand
+  environments with `onDemand.orchestrator.minIdle` at 0. On a fixed fleet, and in the standby runner pods
+  of a warm pool, an access check runs in the runner pod in place of Claude: it verifies the session's token
+  with `claude self-hosted-runner decode-token` and its claims, reads the list from the API server, records
+  the pod's account in a lock, and then hands over to Claude (through `runner.wrapperScript` when set) or
+  fails the session with the `Access denied: ...` line, which the person's client shows. When an account is
+  taken off the list, the operator deletes the fleet pod, or ends the standby runner as `Failed` with reason
+  `Unauthorized`, and the next runner refuses the session. A fleet pod is replaced after its runner has
+  exited, so it serves one account. Weaker than on-demand mode: a pod has cloned the repository before a
+  refusal, Anthropic's retries cannot be cut off, and these pods hold a Kubernetes API token. See
+  [docs/authorization.md](docs/authorization.md#the-three-modes).
+- New kind `ClaudeRunnerLock` (short name `crlock`, columns Pod, Account, Refused, Age): one per runner pod
+  that runs the access check, named after the pod's UID, written by the pod, immutable.
+- ValidatingAdmissionPolicy `runner-locks`: a ServiceAccount may create a lock only for the pod its token is
+  bound to. Requires Kubernetes 1.30 (ValidatingAdmissionPolicy v1); tested on 1.37 (envtest and kind).
+  Follows `admissionPolicy.enabled`.
+- For the pods that run the check: init container `install-access-check`, a projected token bound to the
+  pod, the ServiceAccount, Role and RoleBinding `<env>-runner` (`get` on the list's ConfigMap by name,
+  `create` and `get` on `clauderunnerlocks`), and the NetworkPolicy `<env>-egress-apiserver-check` with
+  `runner.networkPolicy.enabled`. The namespace's `default` ServiceAccount is never used for them, so pull
+  secrets attached to it no longer apply there.
+- `AccessRestricted` reason `AccessCheckPending` while a fixed fleet has pods without the check; `Degraded`
+  reason `AccessCheckBypassed` for a `command` lifecycle hook or `SELF_HOSTED_RUNNER_EXEC_PATH` in
+  `runner.env`, which the runner ignores once the check is its `--exec-path`; Warning events `Unauthorized`
+  and `UnauthorizedAudit` on the ClaudeEnvironment for fleet pods; `claude_operator_runners_total{outcome="unauthorized"}`
+  also counts fleet pods deleted for a refusal or a removed account.
+- `authorization` cannot be combined with `fixed.persistentWorkspace`.
+
+### Changed
+
+- `ClaudeRunner.spec.standby`, a new optional field, set by the hook for a pre-warm request of a warm pool
+  with an access list. The hook lets such a request through without the list check; its pod runs the access
+  check.
+- A fixed fleet with an access list is not started without the operator's image (`--hook-image`): the
+  environment is `Degraded` with `HookImageUnset` and an existing runner Deployment is deleted.
+- Dependencies: Ginkgo 2.35.0 and helm-docs 1.15.1; indirect `google.golang.org/genproto` modules refreshed
+  and indirect `github.com/go-openapi/swag` modules 0.29.3; the reply-sink build image digest refreshed.
+
+### Fixed
+
+- The init containers that install the operator's binary (`install-hook`, `install-refusal` and the new
+  `install-access-check`) could be OOMKilled under their default 32Mi memory limit when the node's disk was
+  busy. The kubelet retried the installer of an orchestrator pod and of a fixed fleet pod (restart policy
+  Always), while a standby or refusal pod whose installer was killed was lost. The copy is now written in chunks
+  and synced to disk; the defaults are unchanged. The defect is present in earlier versions too.
+
 ## [0.5.0] - 2026-11-30
 
 ### Added
@@ -252,7 +315,8 @@ section for what that promises.
 
 - The manager's `--zap-*` flags; use `--log-level` and `--log-format`.
 
-[Unreleased]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.3.1...v0.4.0

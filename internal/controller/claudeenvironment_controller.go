@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
 	"slices"
@@ -70,6 +71,8 @@ const (
 	maxReportedLines = 10
 	// maxReportedSharers caps the environments an EnvironmentKeyShared message names.
 	maxReportedSharers = 5
+
+	hookImageUnsetMessage = "operator has no hook image configured; set --hook-image or OPERATOR_IMAGE on the manager"
 )
 
 // ClaudeEnvironmentReconciler reconciles a ClaudeEnvironment object.
@@ -131,11 +134,16 @@ func (r *ClaudeEnvironmentReconciler) apiServerEndpoints() []netip.AddrPort {
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles;rolebindings,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;patch;delete
 // +kubebuilder:rbac:groups=claude.cloudeng.ps,resources=clauderunners,verbs=get;list;watch
-// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups="",resources=endpoints,verbs=get,resourceNames=kubernetes
 // +kubebuilder:rbac:groups=networking.k8s.io,resources=networkpolicies,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=policy,resources=poddisruptionbudgets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// The operator never creates a ClaudeRunnerLock; only the access check in a
+// runner pod does. create and get are here only because the API server lets
+// the operator grant them in the runner Role (builders.RunnerRole) only if it
+// holds them itself.
+// +kubebuilder:rbac:groups=claude.cloudeng.ps,resources=clauderunnerlocks,verbs=get;list;watch;create;delete
 
 // Reconcile drives one ClaudeEnvironment towards its desired state.
 func (r *ClaudeEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -177,10 +185,26 @@ func (r *ClaudeEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 	return res, err
 }
 
+// reconcile runs the lock pass on every pass, whatever the rest of the pass
+// does: stopping a removed account's session and replacing a fleet pod whose
+// runner has exited must not wait for a Secret, a ConfigMap or a workload
+// apply. Its error and the rest of the pass's are returned together.
 func (r *ClaudeEnvironmentReconciler) reconcile(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass) (ctrl.Result, error) {
-	if err := r.reportAccessList(ctx, env, pass); err != nil {
+	accessErr := r.reportAccessList(ctx, env, pass)
+	lockErr := r.reconcileLocks(ctx, env, pass)
+	if accessErr != nil {
+		return ctrl.Result{}, errors.Join(accessErr, lockErr)
+	}
+	res, err := r.reconcileWorkload(ctx, env, pass)
+	if err := errors.Join(lockErr, err); err != nil {
 		return ctrl.Result{}, err
 	}
+	return res, nil
+}
+
+// reconcileWorkload is the pass after the access list and the locks: the
+// Secret, the ConfigMaps, the mode's workload and the egress policies.
+func (r *ClaudeEnvironmentReconciler) reconcileWorkload(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass) (ctrl.Result, error) {
 	secret, ok, err := r.resolveSecret(ctx, env, pass)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -194,6 +218,9 @@ func (r *ClaudeEnvironmentReconciler) reconcile(ctx context.Context, env *selfho
 	}
 	if !ok {
 		return ctrl.Result{RequeueAfter: requeueAfterUserFix}, nil
+	}
+	if builders.RunsAccessCheck(env) {
+		r.reportAccessCheckBypass(env, pass, configMaps)
 	}
 
 	env.Status.ComputedDrainBudgetSeconds = builders.DrainBudgetSeconds(env.Spec.Runner.Settings)
@@ -231,11 +258,13 @@ func (r *ClaudeEnvironmentReconciler) withNetworkPolicy(ctx context.Context, env
 // reconcileNetworkPolicy applies or removes the egress policies. Apply,
 // delete and endpoint-read failures mark the fleet unavailable. In on-demand mode the
 // API server policy is applied before the default-deny policy, so a failure
-// never leaves the orchestrator cut off from the API server.
+// never leaves the orchestrator cut off from the API server. On a fixed fleet
+// the default-deny policy comes first and the access check's policy after it.
 func (r *ClaudeEnvironmentReconciler) reconcileNetworkPolicy(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass) error {
 	np := env.Spec.Runner.NetworkPolicy
 	egress := builders.EnvironmentNetworkPolicy(env)
 	apiServer := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: builders.APIServerNetworkPolicyName(env), Namespace: env.Namespace}}
+	check := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: builders.AccessCheckNetworkPolicyName(env), Namespace: env.Namespace}}
 	if np == nil || !np.Enabled {
 		if err := r.deleteIfOwned(ctx, env, &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: egress.Name, Namespace: egress.Namespace}}); err != nil {
 			return r.applyFailed(env, pass, "NetworkPolicy", err)
@@ -243,11 +272,34 @@ func (r *ClaudeEnvironmentReconciler) reconcileNetworkPolicy(ctx context.Context
 		if err := r.deleteIfOwned(ctx, env, apiServer); err != nil {
 			return r.applyFailed(env, pass, "NetworkPolicy", err)
 		}
+		if err := r.deleteIfOwned(ctx, env, check); err != nil {
+			return r.applyFailed(env, pass, "NetworkPolicy", err)
+		}
 		return nil
 	}
-	// Only on-demand environments have an orchestrator that needs the API server.
+	// Only on-demand environments have an orchestrator that needs the API
+	// server. A protected fleet's pods do, for the access check: they get the
+	// rule of the orchestrator's policy, which is built only to be copied.
+	// Default-deny comes first, so a failure to read the API server's
+	// addresses never leaves the fleet without it: the check then cannot reach
+	// the API server and fails closed until a later pass applies its policy.
 	if env.Spec.OnDemand == nil {
 		if err := r.apply(ctx, env, egress); err != nil {
+			return r.applyFailed(env, pass, "NetworkPolicy", err)
+		}
+		keep, err := r.needsRunnerAccess(ctx, env)
+		if err != nil {
+			return r.applyFailed(env, pass, "NetworkPolicy", err)
+		}
+		if keep {
+			obj, err := r.reachableAPIServerNetworkPolicy(ctx, env)
+			if err != nil {
+				return r.applyFailed(env, pass, "NetworkPolicy", err)
+			}
+			if err := r.apply(ctx, env, builders.AccessCheckNetworkPolicy(env, obj)); err != nil {
+				return r.applyFailed(env, pass, "NetworkPolicy", err)
+			}
+		} else if err := r.deleteIfOwned(ctx, env, check); err != nil {
 			return r.applyFailed(env, pass, "NetworkPolicy", err)
 		}
 		if err := r.deleteIfOwned(ctx, env, apiServer); err != nil {
@@ -255,14 +307,25 @@ func (r *ClaudeEnvironmentReconciler) reconcileNetworkPolicy(ctx context.Context
 		}
 		return nil
 	}
-	obj, err := r.apiServerNetworkPolicy(ctx, env)
+	obj, err := r.reachableAPIServerNetworkPolicy(ctx, env)
 	if err != nil {
 		return r.applyFailed(env, pass, "NetworkPolicy", err)
 	}
-	if len(obj.Spec.Egress[0].To) == 0 || len(obj.Spec.Egress[0].Ports) == 0 {
-		return r.applyFailed(env, pass, "NetworkPolicy", fmt.Errorf("read API server endpoints: default/kubernetes lists no addresses or ports"))
-	}
 	if err := r.apply(ctx, env, obj); err != nil {
+		return r.applyFailed(env, pass, "NetworkPolicy", err)
+	}
+	// The pods that run the access check reach the API server too; a warm
+	// pool's on-demand pods stay without the route.
+	keep, err := r.needsRunnerAccess(ctx, env)
+	if err != nil {
+		return r.applyFailed(env, pass, "NetworkPolicy", err)
+	}
+	if keep {
+		err = r.apply(ctx, env, builders.AccessCheckNetworkPolicy(env, obj))
+	} else {
+		err = r.deleteIfOwned(ctx, env, check)
+	}
+	if err != nil {
 		return r.applyFailed(env, pass, "NetworkPolicy", err)
 	}
 	if err := r.apply(ctx, env, egress); err != nil {
@@ -282,6 +345,19 @@ func (r *ClaudeEnvironmentReconciler) apiServerNetworkPolicy(ctx context.Context
 		return nil, fmt.Errorf("read API server endpoints: %w", err)
 	}
 	return builders.APIServerNetworkPolicy(env, endpoints), nil
+}
+
+// reachableAPIServerNetworkPolicy is apiServerNetworkPolicy, refused when it
+// would allow no address or port.
+func (r *ClaudeEnvironmentReconciler) reachableAPIServerNetworkPolicy(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment) (*networkingv1.NetworkPolicy, error) {
+	obj, err := r.apiServerNetworkPolicy(ctx, env)
+	if err != nil {
+		return nil, err
+	}
+	if len(obj.Spec.Egress[0].To) == 0 || len(obj.Spec.Egress[0].Ports) == 0 {
+		return nil, fmt.Errorf("read API server endpoints: default/kubernetes lists no addresses or ports")
+	}
+	return obj, nil
 }
 
 func (r *ClaudeEnvironmentReconciler) resolveSecret(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass) (*corev1.Secret, bool, error) {
@@ -310,12 +386,31 @@ func (r *ClaudeEnvironmentReconciler) resolveSecret(ctx context.Context, env *se
 // reportAccessList publishes whether the environment restricts who may use it,
 // and degrades it when the access list is missing, holds lines that are not
 // account IDs, or can be bypassed through another environment in the namespace
-// that uses the same key. It only reports: the spawn-runner hook and the ClaudeRunner
-// controller make the decisions, from an uncached read.
+// that uses the same key. It only reports: the spawn-runner hook, the access
+// check in the runner pods of a fixed fleet or a warm pool, the ClaudeRunner
+// controller and reconcileLocks make the decisions, from an uncached read.
 func (r *ClaudeEnvironmentReconciler) reportAccessList(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass) error {
 	if env.Spec.Authorization == nil {
 		meta.RemoveStatusCondition(&env.Status.Conditions, selfhostedv1alpha1.ConditionAccessRestricted)
 		return nil
+	}
+	enforced := authz.Enforced(env)
+	// A protected fleet is restricted only once every runner pod runs the
+	// check. The pods are counted first, so no return path of the pass keeps
+	// or stores True without the count.
+	unchecked := 0
+	if enforced && builders.RunsAccessCheck(env) && env.Spec.Fixed != nil {
+		n, total, err := r.uncheckedRunnerPods(ctx, env)
+		if err != nil {
+			pass.set(selfhostedv1alpha1.ConditionAccessRestricted, metav1.ConditionFalse, selfhostedv1alpha1.ReasonAccessCheckPending,
+				"the runner pods could not be counted, so some may not run the access check yet")
+			return err
+		}
+		if n > 0 {
+			pass.set(selfhostedv1alpha1.ConditionAccessRestricted, metav1.ConditionFalse, selfhostedv1alpha1.ReasonAccessCheckPending,
+				fmt.Sprintf("%d of %d runner pods do not run the access check yet", n, total))
+		}
+		unchecked = n
 	}
 	list, err := authz.Load(ctx, r.Client, env)
 	if err != nil {
@@ -332,7 +427,6 @@ func (r *ClaudeEnvironmentReconciler) reportAccessList(ctx context.Context, env 
 			key.Name, key.Key, sharerNames(sharers)))
 	}
 	ref := env.Spec.Authorization.AllowedAccountsFrom.ConfigMapKeyRef
-	enforced := authz.Enforced(env)
 	switch {
 	case list.Missing != "" && enforced:
 		pass.degradeOnce(r.Recorder, env, selfhostedv1alpha1.ReasonAccessListMissing, list.Missing+": every session is refused")
@@ -347,12 +441,23 @@ func (r *ClaudeEnvironmentReconciler) reportAccessList(ctx context.Context, env 
 		noun = "account"
 	}
 	msg := fmt.Sprintf("%d %s allowed by ConfigMap %q key %q", list.Len(), noun, ref.Name, ref.Key)
-	if enforced && env.Spec.Authorization.Refusal == selfhostedv1alpha1.RefusalInSession {
+	// authorization.refusal has no effect on a fixed fleet, which has no
+	// spawn hook.
+	if enforced && env.Spec.Fixed == nil && env.Spec.Authorization.Refusal == selfhostedv1alpha1.RefusalInSession {
 		msg += "; refusals are shown in the session"
 	}
-	if enforced {
+	switch {
+	case builders.RunsAccessCheck(env) && env.Spec.Fixed != nil:
+		msg += "; the check runs in the runner pods"
+	case builders.RunsAccessCheck(env):
+		msg += "; the check runs in standby runner pods"
+	}
+	switch {
+	case enforced && unchecked > 0:
+		// AccessCheckPending was set above.
+	case enforced:
 		pass.set(selfhostedv1alpha1.ConditionAccessRestricted, metav1.ConditionTrue, selfhostedv1alpha1.ReasonAccessListEnforced, msg)
-	} else {
+	default:
 		pass.set(selfhostedv1alpha1.ConditionAccessRestricted, metav1.ConditionFalse, selfhostedv1alpha1.ReasonAccessListAudited,
 			msg+"; audit mode refuses nobody")
 	}
@@ -439,6 +544,35 @@ func invalidLines(lines []int) string {
 	return out + " are not account IDs (user_...) and are ignored"
 }
 
+// runnerExecPathEnv is the runner's variable for --exec-path.
+const runnerExecPathEnv = "SELF_HOSTED_RUNNER_EXEC_PATH"
+
+// reportAccessCheckBypass degrades an environment whose runner pods run the
+// access check while its lifecycle hooks hold a command hook or runner.env
+// sets the runner's exec path. Both ask the runner to start something other
+// than Claude; the runner ignores them once the check is its --exec-path, so
+// the check still runs, but what was asked for does not.
+func (r *ClaudeEnvironmentReconciler) reportAccessCheckBypass(env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass, configMaps []*corev1.ConfigMap) {
+	const fix = "use runner.wrapperScript to run a program around Claude"
+	if hooks := env.Spec.Runner.LifecycleHooks; hooks != nil {
+		for _, cm := range configMaps {
+			if cm.Name != hooks.Name {
+				continue
+			}
+			_, inData := cm.Data["command"]
+			_, inBinary := cm.BinaryData["command"]
+			if inData || inBinary {
+				pass.degradeOnce(r.Recorder, env, selfhostedv1alpha1.ReasonAccessCheckBypassed, fmt.Sprintf(
+					"the command hook in lifecycle hooks ConfigMap %q is ignored: the runner starts the access check instead; %s", cm.Name, fix))
+			}
+		}
+	}
+	if slices.ContainsFunc(env.Spec.Runner.Env, func(e corev1.EnvVar) bool { return e.Name == runnerExecPathEnv }) {
+		pass.degradeOnce(r.Recorder, env, selfhostedv1alpha1.ReasonAccessCheckBypassed,
+			runnerExecPathEnv+" in runner.env is ignored: the runner starts the access check instead; "+fix)
+	}
+}
+
 // configMapRefs lists the ConfigMaps a runner spec references, with the key a
 // wrapper script must contain ("" when any content is fine).
 func configMapRefs(r selfhostedv1alpha1.RunnerSpec) map[string]string {
@@ -508,6 +642,30 @@ func (r *ClaudeEnvironmentReconciler) reconcileFixed(ctx context.Context, env *s
 		desired = *env.Spec.Fixed.Replicas
 	}
 
+	// A protected fleet without the check would serve everyone, so without the
+	// operator's image to install it from, the fleet does not run at all.
+	protected := builders.RunsAccessCheck(env)
+	if protected && r.hookImage() == "" {
+		name := builders.FixedWorkloadName(env)
+		for _, workload := range []client.Object{
+			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: env.Namespace}},
+			&appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: env.Namespace}},
+		} {
+			if err := r.deleteIfOwned(ctx, env, workload); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		msg := hookImageUnsetMessage + "; a fixed fleet with an access list does not run without it"
+		pass.set(selfhostedv1alpha1.ConditionFleetAvailable, metav1.ConditionFalse, selfhostedv1alpha1.ReasonHookImageUnset, msg)
+		pass.degradeOnce(r.Recorder, env, selfhostedv1alpha1.ReasonHookImageUnset, msg)
+		env.Status.Fixed = nil
+		return ctrl.Result{RequeueAfter: requeueAfterUserFix}, nil
+	}
+	if err := r.reconcileRunnerRBAC(ctx, env, pass); err != nil {
+		env.Status.Fixed = nil
+		return ctrl.Result{}, err
+	}
+
 	var available bool
 	if env.Spec.Fixed.PersistentWorkspace != nil {
 		sts := builders.FixedStatefulSet(env, hash, builders.HostConfigKeys(env, configMaps))
@@ -522,6 +680,15 @@ func (r *ClaudeEnvironmentReconciler) reconcileFixed(ctx context.Context, env *s
 		env.Status.Fixed = &selfhostedv1alpha1.FixedFleetStatus{Replicas: sts.Status.Replicas, ReadyReplicas: sts.Status.ReadyReplicas, UpdatedReplicas: sts.Status.UpdatedReplicas}
 	} else {
 		dep := builders.FixedDeployment(env, hash, builders.HostConfigKeys(env, configMaps))
+		if protected {
+			tpl := &dep.Spec.Template
+			builders.WithAccessCheck(&tpl.ObjectMeta, &tpl.Spec, env, r.hookImage())
+			// The API server copies serviceAccountName into its deprecated
+			// alias, which no apply then owns: left there, it would keep the
+			// runner ServiceAccount on the pods after the list is removed.
+			// Applying the alias too lets the next apply remove both.
+			tpl.Spec.DeprecatedServiceAccount = tpl.Spec.ServiceAccountName //nolint:staticcheck // see above
+		}
 		if err := r.apply(ctx, env, dep); err != nil {
 			env.Status.Fixed = nil
 			return ctrl.Result{}, r.applyFailed(env, pass, "Deployment", err)
@@ -549,6 +716,28 @@ func (r *ClaudeEnvironmentReconciler) reconcileFixed(ctx context.Context, env *s
 	return ctrl.Result{RequeueAfter: resyncPeriod}, nil
 }
 
+// uncheckedRunnerPods counts the environment's runner pods that are not being
+// deleted, and those of them that do not run the access check with the
+// environment's current settings: for instance the pods of a rollout still
+// under way, which serve every account, or run the check in Audit mode or
+// against another list.
+func (r *ClaudeEnvironmentReconciler) uncheckedRunnerPods(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment) (unchecked, total int, err error) {
+	pods := &corev1.PodList{}
+	if err := r.List(ctx, pods, client.InNamespace(env.Namespace), client.MatchingLabels(builders.RunnerSelectorLabels(env))); err != nil {
+		return 0, 0, err
+	}
+	for i := range pods.Items {
+		if !pods.Items[i].DeletionTimestamp.IsZero() {
+			continue
+		}
+		total++
+		if !builders.RunsCurrentAccessCheck(&pods.Items[i], env) {
+			unchecked++
+		}
+	}
+	return unchecked, total, nil
+}
+
 func (r *ClaudeEnvironmentReconciler) reconcileOnDemand(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass, secret *corev1.Secret) (ctrl.Result, error) {
 	pass.set(selfhostedv1alpha1.ConditionSecretOnRunners, metav1.ConditionFalse, selfhostedv1alpha1.ReasonOnDemandSecretOnOrchestrator,
 		"the environment secret is mounted only on the orchestrator; runners receive single-use work orders")
@@ -564,7 +753,7 @@ func (r *ClaudeEnvironmentReconciler) reconcileOnDemand(ctx context.Context, env
 	}
 
 	if r.hookImage() == "" {
-		msg := "operator has no hook image configured; set --hook-image or OPERATOR_IMAGE on the manager"
+		msg := hookImageUnsetMessage
 		pass.set(selfhostedv1alpha1.ConditionFleetAvailable, metav1.ConditionFalse, selfhostedv1alpha1.ReasonHookImageUnset, msg)
 		pass.degradeOnce(r.Recorder, env, selfhostedv1alpha1.ReasonHookImageUnset, msg)
 		env.Status.OnDemand = nil
@@ -572,6 +761,10 @@ func (r *ClaudeEnvironmentReconciler) reconcileOnDemand(ctx context.Context, env
 	}
 
 	if err := r.applyOrchestratorRBAC(ctx, env, pass); err != nil {
+		env.Status.OnDemand = nil
+		return ctrl.Result{}, err
+	}
+	if err := r.reconcileRunnerRBAC(ctx, env, pass); err != nil {
 		env.Status.OnDemand = nil
 		return ctrl.Result{}, err
 	}
@@ -673,6 +866,68 @@ func (r *ClaudeEnvironmentReconciler) applyOrchestratorRBAC(ctx context.Context,
 	for _, obj := range []client.Object{
 		builders.OrchestratorServiceAccount(env), builders.OrchestratorRole(env), builders.OrchestratorRoleBinding(env),
 	} {
+		if err := r.apply(ctx, env, obj); err != nil {
+			return r.applyFailed(env, pass, obj.GetObjectKind().GroupVersionKind().Kind, err)
+		}
+	}
+	return nil
+}
+
+// needsRunnerAccess reports whether the pods that run the access check need
+// their ServiceAccount, Role, RoleBinding and NetworkPolicy: while the
+// environment has an access list and either runs the check
+// (builders.RunsAccessCheck) or still has a standby runner that has not
+// ended. A standby runner's pod keeps the check when minIdle drops to 0, so
+// its rights stay until it ends. The environment is reconciled when one of its
+// runners changes phase or is deleted.
+func (r *ClaudeEnvironmentReconciler) needsRunnerAccess(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment) (bool, error) {
+	if env.Spec.Authorization == nil {
+		return false, nil
+	}
+	if builders.RunsAccessCheck(env) {
+		return true, nil
+	}
+	if env.Spec.OnDemand == nil {
+		return false, nil
+	}
+	list := &selfhostedv1alpha1.ClaudeRunnerList{}
+	if err := r.List(ctx, list, client.InNamespace(env.Namespace), client.MatchingLabels{selfhostedv1alpha1.LabelEnvironment: env.Name}); err != nil {
+		return false, fmt.Errorf("list standby runners: %w", err)
+	}
+	for i := range list.Items {
+		if list.Items[i].Spec.Standby && !list.Items[i].Status.Phase.IsTerminal() {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// reconcileRunnerRBAC gives the pods that run the access check their
+// ServiceAccount, Role and RoleBinding while needsRunnerAccess holds, and
+// otherwise removes the ones the environment owns. The ServiceAccount is the
+// operator's only while the pod template names none of its own; one left from
+// before is removed.
+func (r *ClaudeEnvironmentReconciler) reconcileRunnerRBAC(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass) error {
+	om := metav1.ObjectMeta{Name: builders.RunnerRBACName(env), Namespace: env.Namespace}
+	keep, err := r.needsRunnerAccess(ctx, env)
+	if err != nil {
+		return err
+	}
+	if !keep {
+		for _, obj := range []client.Object{&rbacv1.RoleBinding{ObjectMeta: om}, &rbacv1.Role{ObjectMeta: om}, &corev1.ServiceAccount{ObjectMeta: om}} {
+			if err := r.deleteIfOwned(ctx, env, obj); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	objs := []client.Object{builders.RunnerRole(env), builders.RunnerRoleBinding(env)}
+	if sa := builders.RunnerServiceAccount(env); sa != nil {
+		objs = append([]client.Object{sa}, objs...)
+	} else if err := r.deleteIfOwned(ctx, env, &corev1.ServiceAccount{ObjectMeta: om}); err != nil {
+		return err
+	}
+	for _, obj := range objs {
 		if err := r.apply(ctx, env, obj); err != nil {
 			return r.applyFailed(env, pass, obj.GetObjectKind().GroupVersionKind().Kind, err)
 		}
@@ -863,6 +1118,7 @@ func (r *ClaudeEnvironmentReconciler) SetupWithManager(mgr ctrl.Manager) error {
 			}
 			return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: name, Namespace: o.GetNamespace()}}}
 		}), builder.WithPredicates(podStatusChanged())).
+		Watches(&selfhostedv1alpha1.ClaudeRunnerLock{}, handler.EnqueueRequestsFromMapFunc(environmentOfLock)).
 		Named("claudeenvironment").
 		Complete(r)
 }

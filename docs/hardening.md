@@ -1,7 +1,7 @@
 # Hardening
 
 This page maps Anthropic's production hardening checklist to what the operator does and what is left to
-you, then covers the operator's own security controls: Pod Security, the admission policy, the egress
+you, then covers the operator's own security controls: Pod Security, the admission policies, the egress
 NetworkPolicy, Secret hygiene, RBAC and cache scope, and the image supply chain.
 
 Sources: [Deploy self-hosted environments to production, "Harden your deployment"](https://code.claude.com/docs/en/self-hosted-environments-deploy#harden-your-deployment),
@@ -12,15 +12,15 @@ and the [reference](https://code.claude.com/docs/en/self-hosted-environments-ref
 
 | Checklist item | What the operator does | What you do |
 | :- | :- | :- |
-| **Ephemeral, per-session containers** (`--capacity 1`, default `--drain-grace-sec 0`, no filesystem reuse) | On-demand mode (`spec.onDemand`) creates one pod per session with `restartPolicy: Never` and deletes it after `runnerTTLSecondsAfterFinished`; CEL requires `runner.capacity == 1` in on-demand mode ("onDemand requires runner.capacity == 1"). `settings.drainGraceSeconds` defaults to `0`. In fixed mode the pods are a Deployment with `restartPolicy: Always`: a runner that exits is restarted in the same pod, so its `emptyDir` workspace survives the restart. `fixed.persistentWorkspace` reuses a PVC on purpose and CEL requires `settings.lockToAccount` with it ("fixed.persistentWorkspace requires runner.settings.lockToAccount"), so a workspace never crosses owners. | Prefer on-demand mode. In fixed mode keep `capacity: 1` and `drainGraceSeconds: 0` if you need one session per container. |
-| **No broad credentials in the image** | Runner pods do not mount a ServiceAccount token unless you set `podTemplate.automountServiceAccountToken: true`. Per-session credentials go through `runner.wrapperScript` (rendered as `--exec-path`) and the `checkout` hook in `runner.lifecycleHooks` (rendered as `--hooks-dir`), or `settings.useAnthropicGitProxy`. | Build the runner image without long-lived keys or tokens. |
+| **Ephemeral, per-session containers** (`--capacity 1`, default `--drain-grace-sec 0`, no filesystem reuse) | On-demand mode (`spec.onDemand`) creates one pod per session with `restartPolicy: Never` and deletes it after `runnerTTLSecondsAfterFinished`; CEL requires `runner.capacity == 1` in on-demand mode ("onDemand requires runner.capacity == 1"). `settings.drainGraceSeconds` defaults to `0`. In fixed mode the pods are a Deployment with `restartPolicy: Always`: a runner that exits is restarted in the same pod, so its `emptyDir` workspace survives the restart. `fixed.persistentWorkspace` reuses a PVC on purpose and CEL requires `settings.lockToAccount` with it ("fixed.persistentWorkspace requires runner.settings.lockToAccount"), so a workspace never crosses owners. On a fixed fleet with an [access list](authorization.md), the operator also deletes a pod once its runner has exited after a session, so each pod serves one account; the kubelet has usually restarted the runner by then, and the access check holds any session that restarted runner takes, without starting Claude, until the pod is gone and the session goes to another runner. | Prefer on-demand mode. In fixed mode keep `capacity: 1` and `drainGraceSeconds: 0` if you need one session per container. |
+| **No broad credentials in the image** | Runner pods do not mount a ServiceAccount token unless you set `podTemplate.automountServiceAccountToken: true`. The exception is the pods that run the [access check](authorization.md#fixed-fleets-and-warm-pools-the-access-check) (a fixed fleet or the standby runners of a warm pool, with an access list): they get a projected token bound to the pod, valid for 600 seconds, that can read the list's ConfigMap, read a lock by name and create the pod's lock. With the operator's `<env>-runner` ServiceAccount that is all it can do; a ServiceAccount named in `podTemplate.serviceAccountName` keeps its other bindings, so give it no other Kubernetes rights. Per-session credentials go through `runner.wrapperScript` (rendered as `--exec-path`) and the `checkout` hook in `runner.lifecycleHooks` (rendered as `--hooks-dir`), or `settings.useAnthropicGitProxy`. | Build the runner image without long-lived keys or tokens. |
 | **Keep the environment secret off session-running hosts** | In on-demand mode the environment Secret is mounted only on the orchestrator pod; each runner pod gets its single-use work-order JWT. The `SecretOnRunners` condition reports `False/OnDemandSecretOnOrchestrator` in on-demand mode and `True/FixedModeSecretOnPods` in fixed mode, so the posture is visible on every environment. | Prefer on-demand mode. On a fixed fleet, treat the key as readable by every session and rotate it after any suspected compromise. |
 | **Default-deny network egress** | `spec.runner.networkPolicy.enabled: true` adds a default-deny egress NetworkPolicy for every pod of the environment (see [NetworkPolicy](#networkpolicy)). Off by default. | Enable it, list `egressCIDRs`, and run a CNI that enforces NetworkPolicy. Hostname allowlists need a DNS-aware policy from your CNI or an egress proxy. |
-| **Least-privilege host IAM** | The runner pod's identity is `podTemplate.serviceAccountName` (default: the namespace's `default` ServiceAccount, token not mounted). The orchestrator's ServiceAccount `<env>-orchestrator` holds only the namespaced Role described in [RBAC scope](#rbac-scope-and-caches). Node IAM is outside the operator. | Give the node identity only what the kubelet needs. Use IRSA or Workload Identity through `podTemplate.serviceAccountName` when sessions need cloud access. |
+| **Least-privilege host IAM** | The runner pod's identity is `podTemplate.serviceAccountName` (default: the namespace's `default` ServiceAccount, token not mounted). Pods that run the access check use `<env>-runner`, which the operator creates, unless the template names a ServiceAccount other than `default`. The orchestrator's ServiceAccount `<env>-orchestrator` holds only the namespaced Role described in [RBAC scope](#rbac-scope-and-caches). Node IAM is outside the operator. | Give the node identity only what the kubelet needs. Use IRSA or Workload Identity through `podTemplate.serviceAccountName` when sessions need cloud access. |
 | **Block the cloud metadata endpoint from sessions** | When `networkPolicy.enabled` is true, `169.254.169.254` is denied unless it falls inside an `egressCIDRs` entry, and then the operator adds `except: [169.254.169.254/32]` to that entry. | Also block it at the node: IMDSv2 with a hop limit of one, or GKE Workload Identity with metadata concealment. Whether a NetworkPolicy stops link-local traffic depends on the CNI. |
 | **Init containers under the same profile** | `podTemplate.initContainers` takes a curated container (no `securityContext`, no `ports`, no `privileged`); the operator sets no privilege escalation, all capabilities dropped and a read-only root filesystem on each, and the pod's `runAsNonRoot` and seccomp profile apply. See [customization](customization.md). | Hand results over through the `workspace`, `home` and `tmp` volumes. |
 | **Per-runner filesystem isolation** (hooks dir, wrapper and `~/.claude/` read-only to the session) | Each runner pod has its own `emptyDir` workspace. The environment secret, `lifecycleHooks` (`/etc/claude/hooks`), `wrapperScript` and `hostConfig` (`/etc/claude/host-config`) are mounted read-only, and the root filesystem is read-only. `hostConfig` keys are mounted one by one with `subPath`, as plain files: a ConfigMap directory mount exposes symlinks, and the runner's host-config snapshot captured nothing from such a mount, so nothing reached the sessions. CEL rejects `baseDir` and user `volumeMounts` on `/etc/claude`, `/home/runner` or `/tmp` ("volumeMounts must not target /etc/claude, /home/runner or /tmp", "baseDir must not be /etc/claude, /home/runner or /tmp"). | Ship host config through `runner.hostConfig`, not through a writable volume. |
-| **Dispatch has no per-environment access control** | Anthropic lets every member dispatch to every environment, and the operator cannot change who may dispatch. It can decide what the cluster runs: `spec.authorization` names a ConfigMap of allowed account IDs. It is a feature of on-demand mode only, without standby runners, and it governs only the runners that environment starts: no other runner may share its environment key. The operator degrades the environment with `EnvironmentKeyShared` when another ClaudeEnvironment in the namespace uses the same Secret. A session from any other account gets no pod, and a running session is stopped when its account is removed (see [access lists](authorization.md)). `settings.lockToAccount` renders `--lock-to-account` and pre-locks fixed-mode runners to one account. | Run environments that reach data not all members may read in on-demand mode with `spec.authorization`, each in its own namespace. On a fixed fleet, or without an access list, put on a runner only data that every member may read. See [Personal data](#personal-data) for `lockToAccount`. |
+| **Dispatch has no per-environment access control** | Anthropic lets every member dispatch to every environment, and the operator cannot change who may dispatch. It can decide what the cluster runs: `spec.authorization` names a ConfigMap of allowed account IDs, in every mode. It governs only the runners that environment starts: no other runner may share its environment key. The operator degrades the environment with `EnvironmentKeyShared` when another ClaudeEnvironment in the namespace uses the same Secret. On an on-demand environment a session from any other account gets no pod. On a fixed fleet or a warm pool the access check in the runner pod refuses it before Claude starts, after the pod has cloned the session's repository, and Anthropic's retries cannot be cut off. In every mode a running session is stopped when its account is removed (see [access lists](authorization.md#the-three-modes)). `settings.lockToAccount` renders `--lock-to-account` and pre-locks runners to one account; it cannot be combined with an access list. | Run environments that reach data not all members may read with `spec.authorization`, each in its own namespace, preferably in on-demand mode. On a protected fixed fleet, rotate the environment key after removing someone, and keep the [`runner-locks` policy](#admission-policy) on. Without an access list, put on a runner only data that every member may read. See [Personal data](#personal-data) for `lockToAccount`. |
 | **Enforce the repo-settings guard** (`--confine-repo-settings`) | `settings.confineRepoSettings` renders `--confine-repo-settings`; allowed values `warn` (default, as in the product), `enforce`, `off`. | Set `confineRepoSettings: enforce` in production. |
 
 The product also notes that your organization's IP allowlist does not cover runner traffic; the operator
@@ -38,6 +38,17 @@ does not change that.
   Anthropic's runner and the operator's own binary and no session code. They get
   no ServiceAccount token by default, cannot escalate privileges, and in on-demand mode hold only a
   single-use work order.
+- **Runner pods that hold an API token.** The pods of a fixed fleet with an access list, and the standby
+  pods of a warm pool with one, run the access check and hold a token bound to the pod, with a route to the
+  API server. Session code can read that token. It can `get` the one ConfigMap of the access list (account
+  IDs, never emails) and `create` and `get` ClaudeRunnerLocks; with the [`runner-locks`
+  policy](#admission-policy) it can create only its own pod's lock, which the check has already written.
+  With the operator's `<env>-runner` ServiceAccount it cannot change or delete a lock, list locks or pods,
+  or touch Secrets. A ServiceAccount named in `podTemplate.serviceAccountName` brings every right bound to
+  it into the pod, because the check mounts its token whatever `automountServiceAccountToken` says: give
+  such a ServiceAccount no other Kubernetes rights. A fixed fleet also keeps the
+  environment key in every pod: a session that copied it keeps a working key after its account is taken off
+  the list, so rotate the key then (see [access lists](authorization.md#removing-access)).
 - **The operator.** The manager holds cluster-wide read on Secrets and ConfigMaps (unless scoped with
   `--watch-namespaces`) and write on the objects it creates. It never logs, emits or exports a Secret value,
   an email, or a JWT; Warning messages built from pod termination messages are redacted.
@@ -81,13 +92,37 @@ For a matched identity:
   `spec.workOrderSecretRef.name` must be `metadata.name + '-work-order'`. Denial message: "an orchestrator
   may only create ClaudeRunners owned by its own ClaudeEnvironment that reference their own work order".
 
-The policies need Kubernetes 1.30 or later (`admissionregistration.k8s.io/v1`). On an older cluster:
+A third policy, `runner-locks`, confines the runner pods that run the
+[access check](authorization.md#fixed-fleets-and-warm-pools-the-access-check). Source:
+[`config/admission/runner-locks-policy.yaml`](../config/admission/runner-locks-policy.yaml). It matches the
+creation of a ClaudeRunnerLock by any ServiceAccount and allows it only when all of these hold:
+
+- the token is bound to a pod (the request carries `authentication.kubernetes.io/pod-uid` and `pod-name` in
+  the user's extra fields), and the ServiceAccount is in the lock's namespace;
+- `metadata.name` is that pod's UID;
+- `spec.podName` is that pod's name;
+- the only owner reference is that pod;
+- the lock carries no finalizers.
+
+A pod can therefore create one object, its own lock, and a token that is not bound to a pod can create none.
+Denial message: "a runner pod may only create its own lock: named after the pod's UID, with spec.podName the
+pod's name, the pod as the only owner and no finalizers".
+
+The policies require Kubernetes 1.30 (ValidatingAdmissionPolicy v1, `admissionregistration.k8s.io/v1`);
+they are tested on 1.37 (envtest and kind). On an older cluster:
 
 - Helm: `--set admissionPolicy.enabled=false`.
 - kustomize: remove `- ../admission` from `config/default/kustomization.yaml`.
 
 Without the policy, give each on-demand environment its own namespace: the orchestrator's Role can
 create, patch and delete any Secret in that namespace.
+
+Without `runner-locks`, RBAC alone lets a runner pod create a lock under any name, because RBAC cannot
+restrict a `create` by name. What still holds: a pod cannot change its own lock, which exists before its
+session code runs; it cannot list locks or pods, so it does not know another pod's UID; and the operator
+ignores a lock whose name is not the UID of a live runner pod, and removes it when it carries the
+environment's label. What is lost: the API server no
+longer proves which pod wrote a lock. Keep the policy on for fixed fleets and warm pools with an access list.
 
 ## NetworkPolicy
 
@@ -108,8 +143,18 @@ the 10-minute resync); until then an enforcing CNI blocks the hook.
   `ip:port`, IPv6 bracketed) is set, the policy allows every listed port to every listed address instead (an address x port cross-product, so
   `10.0.0.1:6443,10.0.0.2:443` also opens 10.0.0.1:443 and 10.0.0.2:6443),
   and the Endpoints are not read. The chart's `rbac.namespaced=true` cannot grant `get` on
-  `default/kubernetes`, so that mode requires the value whenever an on-demand environment enables the
-  policy; a control-plane IP change then needs a value update and a manager restart.
+  `default/kubernetes`, so that mode requires the value whenever an on-demand environment, or a fixed
+  fleet or warm pool with an access list, enables the policy; a control-plane IP change then needs a value
+  update and a manager restart.
+- `<env>-egress-apiserver-check`, for an environment with an access list whose runner pods run the
+  [access check](authorization.md#fixed-fleets-and-warm-pools-the-access-check), selecting the pods labelled
+  `claude.cloudeng.ps/access-check=true`: the same API server rule as `<env>-egress-apiserver`, so the check
+  can read the list and write its lock. A fixed fleet gets this policy without `<env>-egress-apiserver`, and
+  the Endpoints and `--apiserver-endpoints` rules above apply to it too. On a fixed fleet the default-deny
+  policy `<env>-egress` is applied first: when the API server addresses cannot be read, the fleet has
+  default-deny without this policy, the check in its pods cannot reach the API server and does not start
+  sessions (`try again`), and the environment reports the failure until a later pass applies it. The other runner pods of a warm pool
+  stay without the route.
 
 `additionalEgress` takes up to 16 standard `NetworkPolicyEgressRule` objects for what `egressCIDRs` cannot
 express: in-cluster services selected by pod or namespace labels, or ports other than 443 (for example an
@@ -192,7 +237,8 @@ operator may act. In this mode:
   namespace the chart also installs a copy of the manager Role and a RoleBinding to the manager
   ServiceAccount, so environments there need no hand-made RBAC. The namespaces must exist before the
   install or upgrade.
-- Set `networkPolicy.apiServerEndpoints` if any on-demand environment enables `spec.runner.networkPolicy`;
+- Set `networkPolicy.apiServerEndpoints` if any on-demand environment, or any fixed fleet or warm pool
+  with an access list, enables `spec.runner.networkPolicy`;
   a Role cannot grant `get` on the `default/kubernetes` Endpoints. The symptom without it is in
   [troubleshooting](../TROUBLESHOOTING.md#--watch-namespaces-mistakes).
 
@@ -226,6 +272,13 @@ The orchestrator Role (one per on-demand environment, `<env>-orchestrator`) gran
 `claudeenvironments` object, `create, get` on `clauderunners` (plus `list` when `maxConcurrentRunners` is
 above 0) and `create, patch, delete` on `secrets`. The manager needs `create, patch, delete` on Secrets
 because it can only grant what it holds.
+
+The runner Role (`<env>-runner`, only while an environment with an access list runs the
+[access check](authorization.md#fixed-fleets-and-warm-pools-the-access-check) or still has a standby runner
+that has not ended) grants exactly two rules: `get` on `configmaps` limited by `resourceNames` to the
+ConfigMap of the access list, and `create, get` on `clauderunnerlocks`. It is bound to the runner pods'
+ServiceAccount: `podTemplate.serviceAccountName`, or `<env>-runner`, which the operator creates, when the
+template names none or names `default`. The namespace's `default` ServiceAccount never gets these rights.
 
 ## Image supply chain
 

@@ -17,6 +17,7 @@ limitations under the License.
 package hook
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -63,5 +64,73 @@ func TestInstallMissingDirFails(t *testing.T) {
 	}
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Fatalf("Install must not create the directory: %v", err)
+	}
+}
+
+// syncCounter records how many bytes were written between two syncs at most.
+type syncCounter struct {
+	bytes.Buffer
+	unsynced, maxUnsynced, syncs int
+}
+
+func (s *syncCounter) Write(p []byte) (int, error) {
+	s.unsynced += len(p)
+	s.maxUnsynced = max(s.maxUnsynced, s.unsynced)
+	return s.Buffer.Write(p)
+}
+
+func (s *syncCounter) Sync() error {
+	s.unsynced = 0
+	s.syncs++
+	return nil
+}
+
+func TestCopySyncedNeverLeavesMoreThanOneChunkUnsynced(t *testing.T) {
+	const chunk = 16
+	src := make([]byte, 10*chunk+3)
+	for i := range src {
+		src[i] = byte(i)
+	}
+	var dst syncCounter
+	if err := copySynced(&dst, bytes.NewReader(src), chunk); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(dst.Bytes(), src) {
+		t.Fatal("the copy differs from the source")
+	}
+	if dst.maxUnsynced > chunk {
+		t.Fatalf("%d bytes were unsynced at once, want at most %d", dst.maxUnsynced, chunk)
+	}
+	if dst.unsynced != 0 {
+		t.Fatalf("%d bytes were left unsynced at the end", dst.unsynced)
+	}
+}
+
+func TestInstallCopiesTheBinaryByteForByte(t *testing.T) {
+	dir := t.TempDir()
+	if err := Install(dir); err != nil {
+		t.Fatal(err)
+	}
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "spawn-runner"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatal("the installed binary differs from the running one")
+	}
+	st, err := os.Stat(filepath.Join(dir, "spawn-runner"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Mode().Perm() != 0o555 {
+		t.Fatalf("mode %o, want 0555", st.Mode().Perm())
 	}
 }

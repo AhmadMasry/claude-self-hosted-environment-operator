@@ -94,11 +94,17 @@ var clock = &testClock{}
 type endpointsReader struct {
 	client.Reader
 	fail atomic.Bool
+	// failConfigMaps makes the reader's ConfigMap reads, which are the
+	// access list reads, fail.
+	failConfigMaps atomic.Bool
 }
 
 func (r *endpointsReader) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 	if _, ok := obj.(*corev1.Endpoints); ok && r.fail.Load() { //nolint:staticcheck // mirrors the controller read
 		return apierrors.NewServiceUnavailable("injected endpoints failure")
+	}
+	if _, ok := obj.(*corev1.ConfigMap); ok && r.failConfigMaps.Load() {
+		return apierrors.NewServiceUnavailable("injected access list read failure")
 	}
 	return r.Reader.Get(ctx, key, obj, opts...)
 }
@@ -129,6 +135,14 @@ type faultClient struct {
 	beforeStatusUpdate      atomic.Pointer[func(client.Object)]
 	failNetworkPolicyDelete atomic.Bool
 	hiddenEnvironment       atomic.Pointer[client.ObjectKey]
+	beforePodDelete         atomic.Pointer[func(client.Object)]
+}
+
+// onPodDelete installs hook, run before each pod delete the reconciler
+// sends, until the spec ends.
+func (c *faultClient) onPodDelete(hook func(client.Object)) {
+	c.beforePodDelete.Store(&hook)
+	DeferCleanup(func() { c.beforePodDelete.Store(nil) })
 }
 
 // hideEnvironment makes Get report the ClaudeEnvironment at key as NotFound
@@ -156,6 +170,11 @@ func (c *faultClient) onStatusUpdate(hook func(client.Object)) {
 func (c *faultClient) Delete(ctx context.Context, obj client.Object, opts ...client.DeleteOption) error {
 	if _, ok := obj.(*networkingv1.NetworkPolicy); ok && c.failNetworkPolicyDelete.Load() {
 		return apierrors.NewServiceUnavailable("injected NetworkPolicy delete failure")
+	}
+	if hook := c.beforePodDelete.Load(); hook != nil {
+		if _, ok := obj.(*corev1.Pod); ok {
+			(*hook)(obj)
+		}
 	}
 	return c.Client.Delete(ctx, obj, opts...)
 }

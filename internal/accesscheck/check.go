@@ -1,0 +1,183 @@
+/*
+Copyright 2026 Ahmad Masry.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package accesscheck
+
+import (
+	"context"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	selfhostedv1alpha1 "github.com/AhmadMasry/claude-self-hosted-environment-operator/api/v1alpha1"
+	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/authz"
+	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/builders"
+)
+
+// The lines a person sees when the check does not reach a verdict. A verdict
+// is "Access denied: " followed by the message of authz.Decide.
+const (
+	lineIdentityFailed = "Access check failed: this session's identity could not be verified on this self-hosted environment"
+	lineCheckFailed    = "Access check failed: this self-hosted environment could not check its access list just now; try again"
+	LineReplaced       = "Access check failed: this runner is being replaced; the session is retried on another runner"
+
+	deniedPrefix = "Access denied: "
+)
+
+// The values of Outcome.Result.
+const (
+	resultAllowed        = "allowed"
+	resultAudit          = "audit"
+	resultRefused        = "refused"
+	resultIdentityFailed = "identity_failed"
+	resultCheckFailed    = "check_failed"
+	resultBeingReplaced  = "being_replaced"
+)
+
+// PodIdentity names the runner pod the check runs in.
+type PodIdentity struct{ Namespace, Name, UID string }
+
+// Action is what the check does with the session.
+type Action int
+
+const (
+	// Start hands over to Claude.
+	Start Action = iota
+	// Refuse turns the session away with a verdict.
+	Refuse
+	// Fail does not start the session, for want of a verdict.
+	Fail
+	// Hold waits, without starting Claude, for the pod to be replaced.
+	Hold
+)
+
+// Outcome is the check's decision on one session.
+type Outcome struct {
+	Action Action
+	// Line is what the person sees. It is empty for Start and Hold.
+	Line string
+	// Result is one of allowed, audit, refused, identity_failed,
+	// check_failed or being_replaced.
+	Result string
+	// Identity is the verified identity; zero when it could not be verified.
+	Identity Identity
+	// Unrecorded is true when Audit mode started the session without a lock.
+	Unrecorded bool
+}
+
+// Deps are the check's effects, so that Check itself is a pure decision.
+type Deps struct {
+	// Decode returns the claims of the verified session token.
+	Decode func(ctx context.Context) ([]byte, error)
+	// ReadList reads the environment's access list.
+	ReadList func(ctx context.Context) (*authz.AccessList, error)
+	// EnsureLock creates the pod's lock as want, or returns the one stored.
+	EnsureLock func(ctx context.Context, want selfhostedv1alpha1.ClaudeRunnerLockSpec) (stored selfhostedv1alpha1.ClaudeRunnerLockSpec, err error)
+	Now        func() time.Time
+	// RunnerStart returns when the container's first process, the runner
+	// that started this check, was started.
+	RunnerStart func() (time.Time, error)
+}
+
+// Check decides on one session: it verifies the identity, decides with the
+// access list, records the verdict in the pod's lock, and compares the lock
+// stored with the one wanted. A pod runs Claude only for the account in its
+// lock, never after it has refused a session, and only in the runner life
+// that wrote the lock (judgeRunnerLife).
+func Check(ctx context.Context, s builders.AccessCheckSettings, pod PodIdentity, d Deps) Outcome {
+	data, err := d.Decode(ctx)
+	if err != nil {
+		return Outcome{Action: Fail, Line: lineIdentityFailed, Result: resultIdentityFailed}
+	}
+	id, err := ParseClaims(data)
+	if err != nil {
+		return Outcome{Action: Fail, Line: lineIdentityFailed, Result: resultIdentityFailed}
+	}
+
+	list, err := d.ReadList(ctx)
+	if err != nil {
+		return notChecked(s, id)
+	}
+	decision := list.Decide(id.AccountID)
+	refused := !s.Audit && !decision.Allowed
+
+	checkedAt := d.Now()
+	stored, err := d.EnsureLock(ctx, selfhostedv1alpha1.ClaudeRunnerLockSpec{
+		PodName:   pod.Name,
+		AccountID: id.AccountID,
+		SessionID: id.SessionID,
+		Refused:   refused,
+		CheckedAt: metav1.NewTime(checkedAt),
+	})
+	if err != nil {
+		return notChecked(s, id)
+	}
+
+	// A refused session is told why at once, whatever the pod's lock says;
+	// the hold is only for a session that would otherwise start.
+	if refused {
+		return Outcome{Action: Refuse, Line: deniedPrefix + decision.Message, Result: resultRefused, Identity: id}
+	}
+	if stored.Refused || stored.AccountID != id.AccountID {
+		return Outcome{Action: Hold, Result: resultBeingReplaced, Identity: id}
+	}
+	if out, judged := judgeRunnerLife(s, id, stored, checkedAt, d); judged {
+		return out
+	}
+	result := resultAllowed
+	if !decision.Allowed {
+		result = resultAudit
+	}
+	return Outcome{Action: Start, Result: result, Identity: id}
+}
+
+// judgeRunnerLife keeps a pod to one runner life per lock. A lock written by
+// an earlier check, before the runner that started this one, belongs to a
+// runner that has exited since: on a fixed fleet the kubelet restarted it in
+// the same pod, which the operator is about to replace, so the session is held
+// rather than started and then interrupted. Both times are compared in whole
+// seconds, as the lock stores them; the same second is the same life. A lock
+// this check created carries its own time, which no runner start can be
+// after, so the runner's start is read only for a lock from an earlier
+// second. When that start cannot be read, Enforce mode does not start the
+// session and Audit mode does. judged is false when the session may start.
+func judgeRunnerLife(s builders.AccessCheckSettings, id Identity, stored selfhostedv1alpha1.ClaudeRunnerLockSpec,
+	checkedAt time.Time, d Deps) (out Outcome, judged bool) {
+	lockedAt := stored.CheckedAt.Truncate(time.Second)
+	if !lockedAt.Before(checkedAt.Truncate(time.Second)) {
+		return Outcome{}, false
+	}
+	started, err := d.RunnerStart()
+	switch {
+	case err != nil && s.Audit:
+		return Outcome{}, false
+	case err != nil:
+		return Outcome{Action: Fail, Line: lineCheckFailed, Result: resultCheckFailed, Identity: id}, true
+	case started.Truncate(time.Second).After(lockedAt):
+		return Outcome{Action: Hold, Result: resultBeingReplaced, Identity: id}, true
+	}
+	return Outcome{}, false
+}
+
+// notChecked is the outcome when the list or the lock could not be read or
+// written: Enforce mode does not start the session, Audit mode starts it
+// without a record.
+func notChecked(s builders.AccessCheckSettings, id Identity) Outcome {
+	if s.Audit {
+		return Outcome{Action: Start, Result: resultAudit, Identity: id, Unrecorded: true}
+	}
+	return Outcome{Action: Fail, Line: lineCheckFailed, Result: resultCheckFailed, Identity: id}
+}

@@ -1,0 +1,41 @@
+# Lets a runner pod create exactly one ClaudeRunnerLock: its own, named after
+# the UID of the pod its token is bound to. A token not bound to a pod creates none.
+# Requires Kubernetes 1.30 (ValidatingAdmissionPolicy v1); tested on 1.37 (envtest and kind).
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: runner-locks
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["claude.cloudeng.ps"]
+        apiVersions: ["v1alpha1"]
+        operations: ["CREATE"]
+        resources: ["clauderunnerlocks"]
+  matchConditions:
+    - name: service-account
+      expression: "request.userInfo.username.startsWith('system:serviceaccount:')"
+  validations:
+    - expression: >-
+        request.userInfo.username.startsWith('system:serviceaccount:' + request.namespace + ':') &&
+        has(request.userInfo.extra) &&
+        'authentication.kubernetes.io/pod-uid' in request.userInfo.extra &&
+        'authentication.kubernetes.io/pod-name' in request.userInfo.extra &&
+        object.metadata.name == request.userInfo.extra['authentication.kubernetes.io/pod-uid'][0] &&
+        object.spec.podName == request.userInfo.extra['authentication.kubernetes.io/pod-name'][0] &&
+        has(object.metadata.ownerReferences) && object.metadata.ownerReferences.size() == 1 &&
+        object.metadata.ownerReferences[0].apiVersion == 'v1' && object.metadata.ownerReferences[0].kind == 'Pod' &&
+        object.metadata.ownerReferences[0].name == object.spec.podName &&
+        object.metadata.ownerReferences[0].uid == object.metadata.name &&
+        (!has(object.metadata.finalizers) || object.metadata.finalizers.size() == 0)
+      reason: Forbidden
+      message: "a runner pod may only create its own lock: named after the pod's UID, with spec.podName the pod's name, the pod as the only owner and no finalizers"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: runner-locks
+spec:
+  policyName: runner-locks
+  validationActions: [Deny]

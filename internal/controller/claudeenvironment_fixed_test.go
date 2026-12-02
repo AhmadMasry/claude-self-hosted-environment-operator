@@ -29,6 +29,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -600,3 +601,410 @@ var _ = Describe("ClaudeEnvironment fixed mode", func() {
 })
 
 func mustQuantity(s string) resource.Quantity { return resource.MustParse(s) }
+
+// protectedFleet is a fixed fleet of two runners with an access list in
+// Enforce mode.
+func protectedFleet(ns string) *selfhostedv1alpha1.ClaudeEnvironment {
+	env := fixedEnv(ns)
+	env.Spec.Authorization = accessListSpec(selfhostedv1alpha1.AuthorizationEnforce)
+	return env
+}
+
+// fleetTemplate reads the pod template of the fleet's Deployment in ns.
+func fleetTemplate(ctx context.Context, ns string) func() (corev1.PodTemplateSpec, error) {
+	return func() (corev1.PodTemplateSpec, error) {
+		dep := &appsv1.Deployment{}
+		err := k8sClient.Get(ctx, types.NamespacedName{Name: runnerName, Namespace: ns}, dep)
+		return dep.Spec.Template, err
+	}
+}
+
+// fleetGeneration reads the metadata.generation of the fleet's Deployment in ns.
+func fleetGeneration(ctx context.Context, ns string) func() (int64, error) {
+	return func() (int64, error) {
+		dep := &appsv1.Deployment{}
+		err := k8sClient.Get(ctx, types.NamespacedName{Name: runnerName, Namespace: ns}, dep)
+		return dep.Generation, err
+	}
+}
+
+// fleetPod creates a runner pod of env by hand, as the Deployment would;
+// checked pods carry the access-check label and the installer of the fleet's
+// current pod template (without its volume mounts).
+func fleetPod(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, name string, checked bool) *corev1.Pod {
+	labels := builders.RunnerSelectorLabels(env)
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: env.Namespace, Labels: labels},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: builders.RunnerContainerName, Image: runnerImage}}}}
+	if checked {
+		labels[selfhostedv1alpha1.LabelAccessCheck] = "true"
+		tpl, err := fleetTemplate(ctx, env.Namespace)()
+		ExpectWithOffset(1, err).NotTo(HaveOccurred())
+		for _, c := range tpl.Spec.InitContainers {
+			if c.Name == builders.AccessCheckInitContainerName {
+				c.VolumeMounts = nil
+				pod.Spec.InitContainers = append(pod.Spec.InitContainers, c)
+			}
+		}
+	}
+	ExpectWithOffset(1, k8sClient.Create(ctx, pod)).To(Succeed())
+	return pod
+}
+
+func hasInitContainer(name string) OmegaMatcher {
+	return HaveField("Spec.InitContainers", ContainElement(HaveField("Name", name)))
+}
+
+var _ = Describe("ClaudeEnvironment protected fixed fleet", func() {
+	ctx := context.Background()
+	const bypassed = "AccessCheckBypassed"
+
+	// start creates the Secret, the access list and env, and waits for the
+	// fleet's Deployment.
+	start := func(env *selfhostedv1alpha1.ClaudeEnvironment) types.NamespacedName {
+		ExpectWithOffset(1, k8sClient.Create(ctx, envSecret(env.Namespace, "environment-secret"))).To(Succeed())
+		ExpectWithOffset(1, k8sClient.Create(ctx, accessList(env.Namespace, alice))).To(Succeed())
+		ExpectWithOffset(1, k8sClient.Create(ctx, env)).To(Succeed())
+		EventuallyWithOffset(1, fleetTemplate(ctx, env.Namespace), timeout, interval).Should(
+			HaveField("Labels", HaveKeyWithValue(selfhostedv1alpha1.LabelAccessCheck, "true")))
+		return client.ObjectKeyFromObject(env)
+	}
+
+	It("builds a protected fleet whose pods run the check", func() {
+		env := protectedFleet(newNamespace(ctx))
+		key := start(env)
+
+		tpl, err := fleetTemplate(ctx, env.Namespace)()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(tpl.Spec.ServiceAccountName).To(Equal(envName + "-runner"))
+		Expect(tpl.Spec.InitContainers[0].Name).To(Equal(builders.AccessCheckInitContainerName))
+		Expect(tpl.Spec.InitContainers[0].Image).To(Equal(testHookImage))
+		args := tpl.Spec.Containers[0].Args
+		Expect(args[len(args)-2:]).To(Equal([]string{"--exec-path", builders.AccessCheckMountPath + "/" + builders.AccessCheckName}))
+
+		By("leaving the Deployment alone across reconciles of an unchanged environment")
+		generation, err := fleetGeneration(ctx, env.Namespace)()
+		Expect(err).NotTo(HaveOccurred())
+		poke(ctx, key, "1")
+		poke(ctx, key, "2")
+		Consistently(fleetGeneration(ctx, env.Namespace), 3*time.Second, interval).Should(Equal(generation))
+	})
+
+	It("creates the runner ServiceAccount, Role and RoleBinding", func() {
+		env := protectedFleet(newNamespace(ctx))
+		start(env)
+		om := types.NamespacedName{Name: builders.RunnerRBACName(env), Namespace: env.Namespace}
+		Expect(k8sClient.Get(ctx, om, &corev1.ServiceAccount{})).To(Succeed())
+		role := &rbacv1.Role{}
+		Expect(k8sClient.Get(ctx, om, role)).To(Succeed())
+		Expect(role.Rules[0].ResourceNames).To(Equal([]string{accessListName}))
+		binding := &rbacv1.RoleBinding{}
+		Expect(k8sClient.Get(ctx, om, binding)).To(Succeed())
+		Expect(binding.Subjects).To(Equal([]rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: om.Name, Namespace: env.Namespace}}))
+	})
+
+	It("does not start a protected fleet without a hook image", func() {
+		envReconciler.SetHookImage("")
+		DeferCleanup(func() { envReconciler.SetHookImage(testHookImage) })
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, envSecret(ns, "environment-secret"))).To(Succeed())
+		Expect(k8sClient.Create(ctx, accessList(ns, alice))).To(Succeed())
+		env := protectedFleet(ns)
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		key := client.ObjectKeyFromObject(env)
+
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionFleetAvailable), timeout, interval).Should(
+			haveReason(metav1.ConditionFalse, selfhostedv1alpha1.ReasonHookImageUnset))
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionDegraded), timeout, interval).Should(
+			haveReason(metav1.ConditionTrue, selfhostedv1alpha1.ReasonHookImageUnset))
+		Consistently(func() bool {
+			return apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: runnerName, Namespace: ns}, &appsv1.Deployment{}))
+		}, 2*time.Second, interval).Should(BeTrue())
+	})
+
+	It("removes a running fleet when a list is added and there is no hook image", func() {
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, envSecret(ns, "environment-secret"))).To(Succeed())
+		Expect(k8sClient.Create(ctx, accessList(ns, alice))).To(Succeed())
+		env := fixedEnv(ns)
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		key := client.ObjectKeyFromObject(env)
+		Eventually(fleetTemplate(ctx, ns), timeout, interval).Should(HaveField("Labels", Not(HaveKey(selfhostedv1alpha1.LabelAccessCheck))))
+
+		envReconciler.SetHookImage("")
+		DeferCleanup(func() { envReconciler.SetHookImage(testHookImage) })
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Authorization = accessListSpec(selfhostedv1alpha1.AuthorizationEnforce)
+		})
+		Eventually(func() bool {
+			return apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: runnerName, Namespace: ns}, &appsv1.Deployment{}))
+		}, timeout, interval).Should(BeTrue())
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionFleetAvailable), timeout, interval).Should(
+			haveReason(metav1.ConditionFalse, selfhostedv1alpha1.ReasonHookImageUnset))
+	})
+
+	It("rolls the fleet when the mode changes", func() {
+		env := protectedFleet(newNamespace(ctx))
+		key := start(env)
+		before, err := fleetTemplate(ctx, env.Namespace)()
+		Expect(err).NotTo(HaveOccurred())
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Authorization.Mode = selfhostedv1alpha1.AuthorizationAudit
+		})
+		Eventually(fleetTemplate(ctx, env.Namespace), timeout, interval).ShouldNot(Equal(before))
+		after, err := fleetTemplate(ctx, env.Namespace)()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(after.Spec.InitContainers[0].Args).NotTo(Equal(before.Spec.InitContainers[0].Args))
+	})
+
+	It("rolls the fleet when the list's ConfigMap name or key changes", func() {
+		env := protectedFleet(newNamespace(ctx))
+		key := start(env)
+		before, err := fleetTemplate(ctx, env.Namespace)()
+		Expect(err).NotTo(HaveOccurred())
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Authorization.AllowedAccountsFrom.ConfigMapKeyRef.Key = "other-accounts"
+		})
+		Eventually(fleetTemplate(ctx, env.Namespace), timeout, interval).ShouldNot(Equal(before))
+
+		byKey, err := fleetTemplate(ctx, env.Namespace)()
+		Expect(err).NotTo(HaveOccurred())
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Authorization.AllowedAccountsFrom.ConfigMapKeyRef.Name = "other-access"
+		})
+		Eventually(fleetTemplate(ctx, env.Namespace), timeout, interval).ShouldNot(Equal(byKey))
+	})
+
+	It("does not roll the fleet when the list's content changes", func() {
+		env := protectedFleet(newNamespace(ctx))
+		key := start(env)
+		before, err := fleetTemplate(ctx, env.Namespace)()
+		Expect(err).NotTo(HaveOccurred())
+		generation, err := fleetGeneration(ctx, env.Namespace)()
+		Expect(err).NotTo(HaveOccurred())
+
+		Expect(k8sClient.Update(ctx, accessList(env.Namespace, alice, bob))).To(Succeed())
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), timeout, interval).Should(
+			HaveField("Message", ContainSubstring("2 accounts allowed")))
+		Consistently(fleetTemplate(ctx, env.Namespace), 2*time.Second, interval).Should(Equal(before))
+		Expect(fleetGeneration(ctx, env.Namespace)()).To(Equal(generation))
+	})
+
+	It("returns to pods without the check when the access list is removed", func() {
+		env := protectedFleet(newNamespace(ctx))
+		env.Spec.Runner.NetworkPolicy = &selfhostedv1alpha1.NetworkPolicySpec{Enabled: true, EgressCIDRs: []string{testEgressCIDR}}
+		key := start(env)
+		rbacKey := types.NamespacedName{Name: builders.RunnerRBACName(env), Namespace: env.Namespace}
+		checkKey := types.NamespacedName{Name: builders.AccessCheckNetworkPolicyName(env), Namespace: env.Namespace}
+		Eventually(func() error { return k8sClient.Get(ctx, checkKey, &networkingv1.NetworkPolicy{}) }, timeout, interval).Should(Succeed())
+
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) { e.Spec.Authorization = nil })
+		Eventually(fleetTemplate(ctx, env.Namespace), timeout, interval).Should(And(
+			HaveField("Labels", Not(HaveKey(selfhostedv1alpha1.LabelAccessCheck))),
+			Not(hasInitContainer(builders.AccessCheckInitContainerName)),
+			HaveField("Spec.ServiceAccountName", BeEmpty()),
+			HaveField("Spec.DeprecatedServiceAccount", BeEmpty()),
+		))
+		tpl, err := fleetTemplate(ctx, env.Namespace)()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(tpl.Spec.Containers[0].Args).NotTo(ContainElement("--exec-path"))
+		for _, obj := range []client.Object{&rbacv1.RoleBinding{}, &rbacv1.Role{}, &corev1.ServiceAccount{}, &networkingv1.NetworkPolicy{}} {
+			k := rbacKey
+			if _, ok := obj.(*networkingv1.NetworkPolicy); ok {
+				k = checkKey
+			}
+			Eventually(func() bool { return apierrors.IsNotFound(k8sClient.Get(ctx, k, obj)) }, timeout, interval).Should(BeTrue(), fmt.Sprintf("%T", obj))
+		}
+	})
+
+	It("reports AccessRestricted False/AccessCheckPending while a pod does not run the check", func() {
+		env := protectedFleet(newNamespace(ctx))
+		key := start(env)
+		fleetPod(ctx, env, "platform-runner-checked", true)
+		fleetPod(ctx, env, "platform-runner-old", false)
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), timeout, interval).Should(And(
+			haveReason(metav1.ConditionFalse, selfhostedv1alpha1.ReasonAccessCheckPending),
+			HaveField("Message", Equal("1 of 2 runner pods do not run the access check yet"))))
+	})
+
+	It("reports AccessRestricted True once all pods run it", func() {
+		env := protectedFleet(newNamespace(ctx))
+		key := start(env)
+		fleetPod(ctx, env, "platform-runner-checked", true)
+		old := fleetPod(ctx, env, "platform-runner-old", false)
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), timeout, interval).Should(
+			haveReason(metav1.ConditionFalse, selfhostedv1alpha1.ReasonAccessCheckPending))
+
+		Expect(k8sClient.Delete(ctx, old)).To(Succeed())
+		fleetPod(ctx, env, "platform-runner-new", true)
+		poke(ctx, key, "1")
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), timeout, interval).Should(And(
+			haveReason(metav1.ConditionTrue, selfhostedv1alpha1.ReasonAccessListEnforced),
+			HaveField("Message", HaveSuffix("; the check runs in the runner pods"))))
+	})
+
+	It("does not say refusals are shown in the session on a fixed fleet", func() {
+		env := protectedFleet(newNamespace(ctx))
+		env.Spec.Authorization.Refusal = selfhostedv1alpha1.RefusalInSession
+		key := start(env)
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), timeout, interval).Should(
+			HaveField("Message", ContainSubstring("the check runs in the runner pods")))
+		c, err := condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted)()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(c.Message).NotTo(ContainSubstring("refusals are shown in the session"))
+	})
+
+	It("reports AccessCheckPending while pods still run the check with the previous mode", func() {
+		env := protectedFleet(newNamespace(ctx))
+		env.Spec.Authorization.Mode = selfhostedv1alpha1.AuthorizationAudit
+		key := start(env)
+		fleetPod(ctx, env, "platform-runner-audit", true)
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Authorization.Mode = selfhostedv1alpha1.AuthorizationEnforce
+		})
+		pending := And(haveReason(metav1.ConditionFalse, selfhostedv1alpha1.ReasonAccessCheckPending),
+			HaveField("Message", Equal("1 of 1 runner pods do not run the access check yet")))
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), timeout, interval).Should(pending)
+		Consistently(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), 2*time.Second, interval).Should(pending)
+
+		By("reporting True once the pods run the check with the current mode")
+		Eventually(fleetTemplate(ctx, env.Namespace), timeout, interval).Should(
+			HaveField("Spec.InitContainers", ContainElement(HaveField("Args", ContainElement(Not(ContainSubstring(`"audit":true`)))))))
+		Expect(k8sClient.Delete(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "platform-runner-audit", Namespace: env.Namespace}})).To(Succeed())
+		fleetPod(ctx, env, "platform-runner-enforce", true)
+		poke(ctx, key, "1")
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), timeout, interval).Should(
+			haveReason(metav1.ConditionTrue, selfhostedv1alpha1.ReasonAccessListEnforced))
+	})
+
+	It("reports AccessCheckPending while pods still run the check with the previous list ConfigMap", func() {
+		env := protectedFleet(newNamespace(ctx))
+		key := start(env)
+		fleetPod(ctx, env, "platform-runner-old-list", true)
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), timeout, interval).Should(
+			haveReason(metav1.ConditionTrue, selfhostedv1alpha1.ReasonAccessListEnforced))
+
+		const renamed = "renamed-access"
+		Expect(k8sClient.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: renamed, Namespace: env.Namespace},
+			Data: map[string]string{accessListKey: alice + "\n"}})).To(Succeed())
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Authorization.AllowedAccountsFrom.ConfigMapKeyRef.Name = renamed
+		})
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), timeout, interval).Should(And(
+			haveReason(metav1.ConditionFalse, selfhostedv1alpha1.ReasonAccessCheckPending),
+			HaveField("Message", Equal("1 of 1 runner pods do not run the access check yet"))))
+	})
+
+	It("does not report AccessRestricted True for a list added to a running fleet while the Secret is missing", func() {
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, envSecret(ns, "environment-secret"))).To(Succeed())
+		Expect(k8sClient.Create(ctx, accessList(ns, alice))).To(Succeed())
+		env := fixedEnv(ns)
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		key := client.ObjectKeyFromObject(env)
+		Eventually(fleetTemplate(ctx, ns), timeout, interval).Should(HaveField("Labels", Not(HaveKey(selfhostedv1alpha1.LabelAccessCheck))))
+		fleetPod(ctx, env, "platform-runner-old", false)
+
+		Expect(k8sClient.Delete(ctx, &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: envSecretName, Namespace: ns}})).To(Succeed())
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionSecretFound), timeout, interval).Should(
+			haveReason(metav1.ConditionFalse, selfhostedv1alpha1.ReasonSecretMissing))
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Authorization = accessListSpec(selfhostedv1alpha1.AuthorizationEnforce)
+		})
+		pending := And(haveReason(metav1.ConditionFalse, selfhostedv1alpha1.ReasonAccessCheckPending),
+			HaveField("Message", Equal("1 of 1 runner pods do not run the access check yet")))
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), timeout, interval).Should(pending)
+		Consistently(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), 2*time.Second, interval).Should(pending)
+	})
+
+	It("degrades with AccessCheckBypassed for a command lifecycle hook", func() {
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: hooksName, Namespace: ns},
+			Data: map[string]string{"command": "#!/bin/sh\nexec claude \"$@\"\n"}})).To(Succeed())
+		env := protectedFleet(ns)
+		env.Spec.Runner.LifecycleHooks = &selfhostedv1alpha1.ConfigMapRef{Name: hooksName}
+		key := start(env)
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionDegraded), timeout, interval).Should(And(
+			haveReason(metav1.ConditionTrue, bypassed),
+			HaveField("Message", And(ContainSubstring("ignored"), ContainSubstring("runner.wrapperScript")))))
+		Expect(fleetTemplate(ctx, ns)()).To(hasInitContainer(builders.AccessCheckInitContainerName))
+	})
+
+	It("degrades with AccessCheckBypassed for SELF_HOSTED_RUNNER_EXEC_PATH in runner.env", func() {
+		env := protectedFleet(newNamespace(ctx))
+		env.Spec.Runner.Env = []corev1.EnvVar{{Name: "SELF_HOSTED_RUNNER_EXEC_PATH", Value: "/usr/local/bin/claude"}}
+		key := start(env)
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionDegraded), timeout, interval).Should(And(
+			haveReason(metav1.ConditionTrue, bypassed),
+			HaveField("Message", And(ContainSubstring("SELF_HOSTED_RUNNER_EXEC_PATH"), ContainSubstring("ignored"),
+				ContainSubstring("runner.wrapperScript")))))
+	})
+
+	It("reports neither on an on-demand environment without a pool", func() {
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, envSecret(ns, "environment-secret"))).To(Succeed())
+		Expect(k8sClient.Create(ctx, accessList(ns, alice))).To(Succeed())
+		Expect(k8sClient.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: hooksName, Namespace: ns},
+			Data: map[string]string{"command": "#!/bin/sh\nexec claude \"$@\"\n"}})).To(Succeed())
+		env := restrictedEnv(ns, selfhostedv1alpha1.AuthorizationEnforce)
+		env.Spec.Runner.LifecycleHooks = &selfhostedv1alpha1.ConfigMapRef{Name: hooksName}
+		env.Spec.Runner.Env = []corev1.EnvVar{{Name: "SELF_HOSTED_RUNNER_EXEC_PATH", Value: "/usr/local/bin/claude"}}
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		key := client.ObjectKeyFromObject(env)
+		fleetPod(ctx, env, "platform-unchecked", false)
+
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), timeout, interval).Should(
+			haveReason(metav1.ConditionTrue, selfhostedv1alpha1.ReasonAccessListEnforced))
+		Consistently(func(g Gomega) {
+			restricted, err := condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted)()
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(restricted.Status).To(Equal(metav1.ConditionTrue))
+			g.Expect(restricted.Message).NotTo(ContainSubstring("the check runs"))
+			degraded, err := condition(ctx, key, selfhostedv1alpha1.ConditionDegraded)()
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(degraded.Message).NotTo(ContainSubstring(bypassed))
+		}, 2*time.Second, interval).Should(Succeed())
+	})
+
+	It("creates the check's NetworkPolicy for a protected fleet with runner.networkPolicy.enabled", func() {
+		env := protectedFleet(newNamespace(ctx))
+		env.Spec.Runner.NetworkPolicy = &selfhostedv1alpha1.NetworkPolicySpec{Enabled: true, EgressCIDRs: []string{testEgressCIDR}}
+		start(env)
+		np := &networkingv1.NetworkPolicy{}
+		Eventually(func() error {
+			return k8sClient.Get(ctx, types.NamespacedName{Name: builders.AccessCheckNetworkPolicyName(env), Namespace: env.Namespace}, np)
+		}, timeout, interval).Should(Succeed())
+		Expect(np.Name).To(Equal(envName + "-egress-apiserver-check"))
+		Expect(np.Spec.PodSelector.MatchLabels).To(HaveKeyWithValue(selfhostedv1alpha1.LabelAccessCheck, "true"))
+		Expect(np.Spec.Egress).To(HaveLen(1))
+		Expect(np.Spec.Egress[0].To).NotTo(BeEmpty())
+		Eventually(func() error {
+			return k8sClient.Get(ctx, types.NamespacedName{Name: builders.NetworkPolicyName(env), Namespace: env.Namespace}, &networkingv1.NetworkPolicy{})
+		}, timeout, interval).Should(Succeed())
+		By("creating no API server policy of its own: a fleet has no orchestrator")
+		Consistently(func() bool {
+			return apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: builders.APIServerNetworkPolicyName(env), Namespace: env.Namespace}, &networkingv1.NetworkPolicy{}))
+		}, time.Second, interval).Should(BeTrue())
+	})
+
+	It("applies default-deny egress to a protected fleet even when the API server addresses cannot be read", func() {
+		envReader.fail.Store(true)
+		DeferCleanup(func() { envReader.fail.Store(false) })
+		env := protectedFleet(newNamespace(ctx))
+		env.Spec.Runner.NetworkPolicy = &selfhostedv1alpha1.NetworkPolicySpec{Enabled: true, EgressCIDRs: []string{testEgressCIDR}}
+		key := start(env)
+
+		Eventually(func(g Gomega) {
+			c, err := condition(ctx, key, selfhostedv1alpha1.ConditionFleetAvailable)()
+			g.Expect(err).NotTo(HaveOccurred())
+			g.Expect(c.Status).To(Equal(metav1.ConditionFalse))
+			g.Expect(c.Reason).To(Equal(selfhostedv1alpha1.ReasonWorkloadApplyFailed))
+			g.Expect(c.Message).To(ContainSubstring("injected endpoints failure"))
+		}, timeout, interval).Should(Succeed())
+		Eventually(func() error {
+			return k8sClient.Get(ctx, types.NamespacedName{Name: builders.NetworkPolicyName(env), Namespace: env.Namespace}, &networkingv1.NetworkPolicy{})
+		}, timeout, interval).Should(Succeed())
+		Consistently(func() bool {
+			return apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: builders.AccessCheckNetworkPolicyName(env), Namespace: env.Namespace}, &networkingv1.NetworkPolicy{}))
+		}, 2*time.Second, interval).Should(BeTrue())
+	})
+})

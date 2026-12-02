@@ -237,7 +237,10 @@ type OrchestratorSpec struct {
 	// +optional
 	PodTemplate PodTemplate `json:"podTemplate,omitempty"`
 	// HookInstaller configures the install-hook init container the operator
-	// adds to the orchestrator pod.
+	// adds to the orchestrator pod. Its resources also apply to the
+	// install-refusal init container of a refusal pod and to the
+	// install-access-check init container of a warm pool's standby runner
+	// pods; a fixed fleet's install-access-check uses the defaults.
 	// +optional
 	HookInstaller *HookInstallerSpec `json:"hookInstaller,omitempty"`
 }
@@ -311,10 +314,13 @@ type AccountListSource struct {
 	ConfigMapKeyRef ConfigMapKeyRef `json:"configMapKeyRef"`
 }
 
-// AuthorizationSpec restricts which session creators an on-demand environment
-// serves. Anthropic lets every member of the organization dispatch to every
-// environment; this is the operator's own check of the account ID Anthropic
-// sends with each spawn request.
+// AuthorizationSpec restricts which session creators an environment serves, in
+// every mode. Anthropic lets every member of the organization dispatch to every
+// environment; this is the operator's own check of the session creator's
+// account ID. On demand, the spawn-runner hook checks the account ID Anthropic
+// sends with each spawn request; on a fixed fleet and on the standby runners
+// of a warm pool, an access check in the runner pod checks the session's
+// identity before Claude starts.
 type AuthorizationSpec struct {
 	// Mode is Enforce or Audit. Enforce refuses a session whose creator is not
 	// on the list and stops a running session once its creator is removed from
@@ -330,7 +336,10 @@ type AuthorizationSpec struct {
 	// fails the session with the reason. It costs one such pod for each new
 	// session or message from an account that is not on the list, about five
 	// at a time for an environment (a soft bound); beyond that, and for
-	// Anthropic's automatic retries, the hook refuses as with AtSpawn.
+	// Anthropic's automatic retries, the hook refuses as with AtSpawn. Refusal
+	// has no effect on a fixed fleet, whose access check always reports the
+	// reason in the session; on a warm pool it applies to sessions that reach
+	// the hook, not to those a standby runner takes.
 	// +kubebuilder:default=AtSpawn
 	// +optional
 	Refusal AuthorizationRefusal `json:"refusal,omitempty"`
@@ -344,8 +353,8 @@ type AuthorizationSpec struct {
 // +kubebuilder:validation:XValidation:rule="!has(self.onDemand) || self.runner.capacity == 1",message="onDemand requires runner.capacity == 1"
 // +kubebuilder:validation:XValidation:rule="!has(self.runner.settings.useAnthropicGitProxy) || !self.runner.settings.useAnthropicGitProxy || self.runner.capacity == 1",message="useAnthropicGitProxy requires runner.capacity == 1"
 // +kubebuilder:validation:XValidation:rule="!has(self.fixed) || !has(self.fixed.persistentWorkspace) || (has(self.runner.settings.lockToAccount) && size(self.runner.settings.lockToAccount) > 0)",message="fixed.persistentWorkspace requires runner.settings.lockToAccount"
-// +kubebuilder:validation:XValidation:rule="!has(self.authorization) || has(self.onDemand)",message="authorization requires onDemand; restrict a fixed fleet with runner.settings.lockToAccount"
-// +kubebuilder:validation:XValidation:rule="!has(self.authorization) || !has(self.onDemand) || !has(self.onDemand.orchestrator.minIdle) || self.onDemand.orchestrator.minIdle == 0",message="authorization cannot be combined with onDemand.orchestrator.minIdle: a standby runner serves whoever dispatches next"
+// +kubebuilder:validation:XValidation:rule="!has(self.authorization) || !has(self.fixed) || !has(self.fixed.persistentWorkspace)",message="authorization cannot be combined with fixed.persistentWorkspace"
+// +kubebuilder:validation:XValidation:rule="!has(self.authorization) || ((!has(self.runner.settings.lockToAccount) || size(self.runner.settings.lockToAccount) == 0) && (!has(self.runner.extraArgs) || !self.runner.extraArgs.exists(a, a == '--lock-to-account' || a.startsWith('--lock-to-account='))) && (!has(self.runner.env) || !self.runner.env.exists(e, e.name == 'SELF_HOSTED_RUNNER_LOCK_TO_ACCOUNT')))",message="authorization cannot be combined with --lock-to-account (runner.settings.lockToAccount, runner.extraArgs or SELF_HOSTED_RUNNER_LOCK_TO_ACCOUNT in runner.env): a pre-locked runner serves one account, so the list could act on that account only"
 type ClaudeEnvironmentSpec struct {
 	EnvironmentSecretRef SecretKeyRef `json:"environmentSecretRef"`
 	Runner               RunnerSpec   `json:"runner"`
@@ -354,7 +363,9 @@ type ClaudeEnvironmentSpec struct {
 	// +optional
 	OnDemand *OnDemandSpec `json:"onDemand,omitempty"`
 	// Authorization restricts who may run sessions on this environment. Unset
-	// means every member of the Anthropic organization may. On-demand only.
+	// means every member of the Anthropic organization may. It applies in every
+	// mode; on a fixed fleet or a warm pool, an access check runs in the runner
+	// pods before Claude starts.
 	// +optional
 	Authorization *AuthorizationSpec `json:"authorization,omitempty"`
 }

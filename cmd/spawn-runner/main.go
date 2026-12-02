@@ -18,7 +18,9 @@ limitations under the License.
 // as its own installer (--install) and as the orchestrator readiness probe
 // (--probe-connected) so the user's image needs no extra tooling. In a refusal
 // pod it is installed under two more names (--install-refusal) and, started
-// under either, reports the refusal to the session and fails.
+// under either, reports the refusal to the session and fails. Installed as
+// check (--install-access-check), it is the access check that Anthropic's
+// runner starts in place of Claude.
 package main
 
 import (
@@ -31,6 +33,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/accesscheck"
 	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/hook"
 	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/telemetry"
 )
@@ -38,6 +41,9 @@ import (
 var version = "dev"
 
 func main() {
+	if hook.IsAccessCheckCommand(os.Args[0]) {
+		os.Exit(accesscheck.Run(os.Args[1:], os.Environ(), os.Stderr))
+	}
 	if hook.IsRefusalCommand(os.Args[0]) {
 		self, err := os.Executable()
 		if err != nil {
@@ -47,6 +53,12 @@ func main() {
 	}
 	args := os.Args[1:]
 	switch {
+	case len(args) == 3 && args[0] == "--install-access-check":
+		if err := hook.InstallAccessCheck(args[1], args[2], os.Getenv); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			os.Exit(1)
+		}
+		return
 	case len(args) == 3 && args[0] == "--install-refusal":
 		if err := hook.InstallRefusal(args[1], args[2]); err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)

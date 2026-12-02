@@ -117,7 +117,11 @@ the repository URL, ref, checkout path and session id, which makes it the
 product's intended place for custom git authentication. `post-session` runs
 after the Claude Code child exits, with the session id and exit reason, and
 never affects the session's outcome. `command` is `wrapperScript` by another
-route and loses when both are set.
+route and loses when both are set. On a fixed fleet or a warm pool with an
+[access list](authorization.md#fixed-fleets-and-warm-pools-the-access-check),
+the access check is the runner's `--exec-path`, so `command` is ignored and the
+environment is `Degraded` with `AccessCheckBypassed`; the check hands over to
+`wrapperScript` instead.
 
 ## Session configuration
 

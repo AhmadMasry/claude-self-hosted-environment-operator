@@ -451,16 +451,6 @@ var _ = Describe("Access list", func() {
 			haveReason(metav1.ConditionTrue, selfhostedv1alpha1.ReasonAccessListEnforced), HaveField("Message", ContainSubstring("2 accounts allowed"))))
 		Eventually(roleRules, timeout, interval).Should(ContainElement(grant))
 
-		By("rejecting standby runners added to a restricted environment later")
-		Expect(retry.RetryOnConflict(retry.DefaultRetry, func() error {
-			got := &selfhostedv1alpha1.ClaudeEnvironment{}
-			if err := k8sClient.Get(ctx, key, got); err != nil {
-				return err
-			}
-			got.Spec.OnDemand.Orchestrator.MinIdle = 1
-			return k8sClient.Update(ctx, got)
-		})).To(MatchError(ContainSubstring("authorization cannot be combined with onDemand.orchestrator.minIdle")))
-
 		By("ignoring lines that are not account IDs and reporting their numbers, never their text")
 		setAccessList(ctx, ns, alice, "bob@example.com", "user_")
 		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionDegraded), timeout, interval).Should(And(

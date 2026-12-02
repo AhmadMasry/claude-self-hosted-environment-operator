@@ -286,7 +286,7 @@ print-envtest-version: ## Print the envtest Kubernetes version (used by CI).
 
 GOLANGCI_LINT_VERSION ?= v2.15.0
 KUBEBUILDER_VERSION ?= v4.16.0
-HELM_DOCS_VERSION ?= v1.14.2
+HELM_DOCS_VERSION ?= v1.15.1
 .PHONY: kustomize
 kustomize: $(KUSTOMIZE) ## Download kustomize locally if necessary.
 $(KUSTOMIZE): $(LOCALBIN)

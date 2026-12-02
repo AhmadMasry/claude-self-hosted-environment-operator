@@ -43,6 +43,20 @@ func baseEnv(name string) *selfhostedv1alpha1.ClaudeEnvironment {
 	}
 }
 
+const (
+	exampleLockAccount        = "user_01EXAMPLE0000000000000001"
+	lockWithAccessListMessage = "authorization cannot be combined with --lock-to-account"
+)
+
+// withOnDemandAccessList makes e an on-demand environment with an access list
+// naming ConfigMap "allowed", key "accounts".
+func withOnDemandAccessList(e *selfhostedv1alpha1.ClaudeEnvironment) {
+	e.Spec.Fixed = nil
+	e.Spec.OnDemand = &selfhostedv1alpha1.OnDemandSpec{}
+	e.Spec.Authorization = &selfhostedv1alpha1.AuthorizationSpec{AllowedAccountsFrom: selfhostedv1alpha1.AccountListSource{
+		ConfigMapKeyRef: selfhostedv1alpha1.ConfigMapKeyRef{Name: "allowed", Key: "accounts"}}}
+}
+
 var _ = Describe("ClaudeEnvironment CEL validation", func() {
 	ctx := context.Background()
 
@@ -129,14 +143,19 @@ var _ = Describe("ClaudeEnvironment CEL validation", func() {
 			e.Spec.OnDemand = &selfhostedv1alpha1.OnDemandSpec{Orchestrator: selfhostedv1alpha1.OrchestratorSpec{
 				ExpectedSpawnSeconds: 60, HookTimeoutSeconds: 60}}
 		}, "hookTimeoutSeconds + 5 must be below"),
-		Entry("access list on a fixed fleet", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+		Entry("fixed fleet with an access list and a persistent workspace", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
 			e.Spec.Authorization = accessListSpec(selfhostedv1alpha1.AuthorizationEnforce)
-		}, "authorization requires onDemand"),
-		Entry("access list with standby runners", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
-			e.Spec.Fixed = nil
-			e.Spec.OnDemand = &selfhostedv1alpha1.OnDemandSpec{Orchestrator: selfhostedv1alpha1.OrchestratorSpec{MinIdle: 1}}
+			e.Spec.Fixed.PersistentWorkspace = &selfhostedv1alpha1.PersistentWorkspaceSpec{}
+		}, "authorization cannot be combined with fixed.persistentWorkspace"),
+		Entry("fixed fleet with an access list and lockToAccount", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
 			e.Spec.Authorization = accessListSpec(selfhostedv1alpha1.AuthorizationEnforce)
-		}, "authorization cannot be combined with onDemand.orchestrator.minIdle"),
+			e.Spec.Runner.Settings.LockToAccount = exampleLockAccount
+		}, lockWithAccessListMessage),
+		Entry("warm pool with an access list and lockToAccount", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			withOnDemandAccessList(e)
+			e.Spec.OnDemand.Orchestrator.MinIdle = 1
+			e.Spec.Runner.Settings.LockToAccount = exampleLockAccount
+		}, lockWithAccessListMessage),
 		Entry("access list mode outside Enforce and Audit", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
 			e.Spec.Fixed = nil
 			e.Spec.OnDemand = &selfhostedv1alpha1.OnDemandSpec{}
@@ -154,6 +173,22 @@ var _ = Describe("ClaudeEnvironment CEL validation", func() {
 			e.Spec.Authorization = accessListSpec(selfhostedv1alpha1.AuthorizationEnforce)
 			e.Spec.Authorization.AllowedAccountsFrom.ConfigMapKeyRef.Name = ""
 		}, "spec.authorization.allowedAccountsFrom.configMapKeyRef.name"),
+		Entry("access list with settings.lockToAccount", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			withOnDemandAccessList(e)
+			e.Spec.Runner.Settings.LockToAccount = exampleLockAccount
+		}, lockWithAccessListMessage),
+		Entry("access list with --lock-to-account in extraArgs", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			withOnDemandAccessList(e)
+			e.Spec.Runner.ExtraArgs = []string{"--lock-to-account", exampleLockAccount}
+		}, lockWithAccessListMessage),
+		Entry("access list with --lock-to-account=value in extraArgs", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			withOnDemandAccessList(e)
+			e.Spec.Runner.ExtraArgs = []string{"--lock-to-account=" + exampleLockAccount}
+		}, lockWithAccessListMessage),
+		Entry("access list with the lock variable in env", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			withOnDemandAccessList(e)
+			e.Spec.Runner.Env = []corev1.EnvVar{{Name: "SELF_HOSTED_RUNNER_LOCK_TO_ACCOUNT", Value: exampleLockAccount}}
+		}, lockWithAccessListMessage),
 	)
 
 	DescribeTable("rejects every operator-owned runner env name",
@@ -211,6 +246,21 @@ var _ = Describe("ClaudeEnvironment CEL validation", func() {
 		}),
 		Entry("egress CIDR with valid octets", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
 			e.Spec.Runner.NetworkPolicy = &selfhostedv1alpha1.NetworkPolicySpec{Enabled: true, EgressCIDRs: []string{"10.0.0.0/8", "255.255.255.255/32"}}
+		}),
+		Entry("access list without --lock-to-account", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			withOnDemandAccessList(e)
+		}),
+		Entry("an access list on a warm pool", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			withOnDemandAccessList(e)
+			e.Spec.OnDemand.Orchestrator.MinIdle = 1
+		}),
+		Entry("accepts an access list on a fixed fleet", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Authorization = accessListSpec(selfhostedv1alpha1.AuthorizationEnforce)
+		}),
+		Entry("lockToAccount without an access list", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Fixed = nil
+			e.Spec.OnDemand = &selfhostedv1alpha1.OnDemandSpec{}
+			e.Spec.Runner.Settings.LockToAccount = exampleLockAccount
 		}),
 	)
 })

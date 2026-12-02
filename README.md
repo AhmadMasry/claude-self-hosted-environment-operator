@@ -176,7 +176,7 @@ The list shows Mode, Ready, Replicas and Age. Conditions on `.status.conditions`
 | `Progressing` | A rollout or scale change is under way |
 | `Degraded` | Something needs attention, for example `ConfigMapMissing`, `GracePeriodTooShort`, `RunnerFailedStart`, `HookImageUnset` |
 | `SecretOnRunners` | The Secret is mounted on runner pods; `False/OnDemandSecretOnOrchestrator` in on-demand mode |
-| `AccessRestricted` | Present with `spec.authorization`: `True/AccessListEnforced` when only listed accounts run, `False/AccessListAudited` in Audit mode |
+| `AccessRestricted` | Present with `spec.authorization`: `True/AccessListEnforced` when only listed accounts run, `False/AccessListAudited` in Audit mode, `False/AccessCheckPending` in Enforce mode while a fixed fleet still has runner pods without the access check |
 
 ## Configuration notes
 
@@ -185,14 +185,16 @@ The list shows Mode, Ready, Replicas and Age. Conditions on `.status.conditions`
   `169.254.169.254` always excluded, plus the standard egress rules in `additionalEgress` (at most 16) for
   in-cluster services or other ports. On-demand environments also get `<env>-egress-apiserver` so the
   orchestrator reaches the API server. Off by default; see [hardening](docs/hardening.md#networkpolicy).
-- **Access.** Anthropic lets every member of the organization use every environment. Access lists are a
-  feature of on-demand mode: `spec.authorization` names a ConfigMap of allowed account IDs, a session from
-  any other account gets no pod, and a running session is stopped when its account is removed from the
-  list. `mode: Audit` reports without refusing. A refused person's client keeps waiting by default;
+- **Access.** Anthropic lets every member of the organization use every environment. `spec.authorization`
+  names a ConfigMap of allowed account IDs, in all three modes, and a running session is stopped when its
+  account is removed from the list. `mode: Audit` reports without refusing. On an on-demand environment a
+  session from any other account gets no pod; the refused person's client keeps waiting by default, and
   `refusal: InSession` makes it stop and show the reason, at the cost of a short-lived pod that never runs
-  Claude. Not available on fixed fleets or with standby runners
-  (`onDemand.orchestrator.minIdle`); a fixed fleet can be locked to one account with
-  `runner.settings.lockToAccount`. Off by default; see [access lists](docs/authorization.md).
+  Claude. On a warm pool (`onDemand.orchestrator.minIdle` above 0) and on a fixed fleet, an access check in
+  the runner pod refuses the session before Claude starts and the client shows the reason, but the pod
+  has taken the session and Anthropic's retries cannot be cut off. An access list cannot be combined with
+  `runner.settings.lockToAccount`, which locks a fleet to one account. Off by default; see
+  [access lists](docs/authorization.md).
 - **Validation.** `runner.image` needs a tag or digest and may not be `:latest`. `baseDir` and
   `podTemplate.volumeMounts` may not use `/etc/claude`, `/home/runner` or `/tmp`. `runner.env` may not set
   `SELF_HOSTED_RUNNER_HOST_CONFIG_DIR`, `SELF_HOSTED_RUNNER_CLIENT_LABEL` or
@@ -229,7 +231,8 @@ the environments while the operator still runs, and the operator last:
    or `kubectl delete -f install.yaml` for the kustomize installer. The chart keeps the CRDs (`crd.keep`);
    delete them yourself to remove every remaining object of the API:
 
-       kubectl delete crd claudeenvironments.claude.cloudeng.ps clauderunners.claude.cloudeng.ps
+       kubectl delete crd claudeenvironments.claude.cloudeng.ps clauderunners.claude.cloudeng.ps \
+         clauderunnerlocks.claude.cloudeng.ps
 
 A namespace deleted in the wrong order, after the operator is gone or outside the namespaces it watches,
 stays `Terminating` on the runner finalizers. Confirm the runner pods are gone, then clear the finalizers:

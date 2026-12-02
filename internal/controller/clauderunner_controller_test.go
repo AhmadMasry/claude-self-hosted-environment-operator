@@ -620,3 +620,101 @@ var _ = Describe("ClaudeRunner controller", func() {
 		Expect(spans(true)).To(Equal(tracedBefore))
 	})
 })
+
+// protectedPool is a warm pool (minIdle 1) with an enforced access list.
+func protectedPool(ns string) *selfhostedv1alpha1.ClaudeEnvironment {
+	env := restrictedEnv(ns, selfhostedv1alpha1.AuthorizationEnforce)
+	env.Spec.OnDemand.Orchestrator.MinIdle = 1
+	return env
+}
+
+// startStandby creates the work order and the standby runner the hook would
+// for a pre-warm request: no session and no account.
+func startStandby(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, order string) types.NamespacedName {
+	ExpectWithOffset(1, k8sClient.Create(ctx, hookWorkOrder(env, order))).To(Succeed())
+	r := ownedBy(runnerObj(env.Namespace, order), env)
+	r.Spec.SessionID, r.Spec.Standby = "", true
+	ExpectWithOffset(1, k8sClient.Create(ctx, r)).To(Succeed())
+	return client.ObjectKeyFromObject(r)
+}
+
+func initContainerNames(pod *corev1.Pod) []string {
+	names := make([]string, 0, len(pod.Spec.InitContainers))
+	for _, c := range pod.Spec.InitContainers {
+		names = append(names, c.Name)
+	}
+	return names
+}
+
+var _ = Describe("ClaudeRunner controller on a protected warm pool", func() {
+	ctx := context.Background()
+	checkPath := builders.AccessCheckMountPath + "/" + builders.AccessCheckName
+
+	It("gives a standby runner of a protected pool a pod that runs the check", func() {
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, accessList(ns, alice))).To(Succeed())
+		env := protectedPool(ns)
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		key := startStandby(ctx, env, "order-standby")
+
+		pod := &corev1.Pod{}
+		Eventually(func() error { return k8sClient.Get(ctx, key, pod) }, timeout, interval).Should(Succeed())
+		Expect(pod.Labels).To(HaveKeyWithValue(selfhostedv1alpha1.LabelAccessCheck, "true"))
+		Expect(pod.Spec.InitContainers[0].Name).To(Equal(builders.AccessCheckInitContainerName))
+		Expect(pod.Spec.InitContainers[0].Image).To(Equal(testHookImage))
+		Expect(pod.Spec.Containers[0].Args).To(ContainElements("--exec-path", checkPath))
+		Expect(pod.Spec.ServiceAccountName).To(Equal(envName + "-runner"))
+
+		By("leaving the runner alone while its pod runs: it has no account until a session reaches the check")
+		setPodPhase(ctx, key, corev1.PodRunning, nil)
+		Eventually(runnerPhase(ctx, key), timeout, interval).Should(Equal(selfhostedv1alpha1.RunnerRunning))
+		Consistently(runnerPhase(ctx, key), "2s", interval).Should(Equal(selfhostedv1alpha1.RunnerRunning))
+	})
+
+	It("gives a session-bound runner of a protected pool an ordinary pod", func() {
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, accessList(ns, alice))).To(Succeed())
+		env := protectedPool(ns)
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		key := startRunner(ctx, env, "order-session", alice)
+
+		pod := &corev1.Pod{}
+		Eventually(func() error { return k8sClient.Get(ctx, key, pod) }, timeout, interval).Should(Succeed())
+		Expect(pod.Labels).NotTo(HaveKey(selfhostedv1alpha1.LabelAccessCheck))
+		Expect(initContainerNames(pod)).NotTo(ContainElement(builders.AccessCheckInitContainerName))
+		Expect(pod.Spec.Containers[0].Args).NotTo(ContainElement(checkPath))
+
+		By("checking its account against the list as on any on-demand environment")
+		Expect(expectStopped(ctx, startRunner(ctx, env, "order-session-denied", bob))).To(ContainSubstring("account " + bob + " is not on"))
+	})
+
+	It("fails a standby runner when the operator has no image of its own", func() {
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, accessList(ns, alice))).To(Succeed())
+		runnerReconciler.SetHookImage("")
+		DeferCleanup(func() { runnerReconciler.SetHookImage(testHookImage) })
+		env := protectedPool(ns)
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		key := startStandby(ctx, env, "order-no-image")
+
+		Eventually(runnerPhase(ctx, key), timeout, interval).Should(Equal(selfhostedv1alpha1.RunnerFailed))
+		got := &selfhostedv1alpha1.ClaudeRunner{}
+		Expect(k8sClient.Get(ctx, key, got)).To(Succeed())
+		Expect(got.Status.Reason).To(Equal(selfhostedv1alpha1.ReasonUnauthorized))
+		Expect(got.Status.Message).To(ContainSubstring("--hook-image"))
+		Consistently(func() bool { return apierrors.IsNotFound(k8sClient.Get(ctx, key, &corev1.Pod{})) }, "2s", interval).Should(BeTrue())
+	})
+
+	It("does not check a standby runner against the list before its pod exists", func() {
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, accessList(ns, "# nobody"))).To(Succeed())
+		env := protectedPool(ns)
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		key := startStandby(ctx, env, "order-empty-list")
+
+		pod := &corev1.Pod{}
+		Eventually(func() error { return k8sClient.Get(ctx, key, pod) }, timeout, interval).Should(Succeed())
+		Expect(pod.Labels).To(HaveKeyWithValue(selfhostedv1alpha1.LabelAccessCheck, "true"))
+		Expect(runnerPhase(ctx, key)()).NotTo(Equal(selfhostedv1alpha1.RunnerFailed))
+	})
+})

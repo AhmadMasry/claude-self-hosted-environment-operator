@@ -1,0 +1,41 @@
+# A fixed fleet that serves only the accounts listed in examples/access-list-configmap.yaml
+# (docs/authorization.md). Every runner pod runs the operator's access check before Claude starts and
+# refuses a session from any other account with the reason. Requires the namespace from
+# examples/namespace.yaml, the Secret from the README quickstart (step 3) and the operator's own image
+# (--hook-image, set by the installer and the chart). Start with mode: Audit to see who would be refused.
+# Every pod holds the environment key: rotate it after taking someone off the list. An access list cannot
+# be combined with runner.settings.lockToAccount or fixed.persistentWorkspace.
+apiVersion: claude.cloudeng.ps/v1alpha1
+kind: ClaudeEnvironment
+metadata:
+  name: platform
+  namespace: claude-runners
+spec:
+  environmentSecretRef:
+    name: claude-env-secret
+  runner:
+    image: registry.example.com/claude-runner:2.1.280
+    capacity: 1
+    settings:
+      configureGit: true
+      confineRepoSettings: enforce
+      drainWaitSeconds: 300
+      killSessionAfterMinutes: 240
+      releaseIdleSessionMinutes: 30
+      removeSessionState: true
+    env:
+      # Keeps the Artifact tool off in sessions and drops the *.frame.claudeusercontent.com egress requirement.
+      - name: CLAUDE_CODE_DISABLE_ARTIFACT
+        value: "1"
+    podTemplate:
+      # The pods run as the ServiceAccount platform-runner, which the operator creates, not as the
+      # namespace's default one: set image pull secrets here, not on the default ServiceAccount.
+      resources:
+        requests: {cpu: "1", memory: 4Gi}
+        limits: {memory: 8Gi}
+  fixed:
+    replicas: 3
+  authorization:
+    mode: Enforce
+    allowedAccountsFrom:
+      configMapKeyRef: {name: platform-access, key: accounts}

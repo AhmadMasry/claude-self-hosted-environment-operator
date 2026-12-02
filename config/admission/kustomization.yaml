@@ -1,2 +1,3 @@
 resources:
   - orchestrator-policy.yaml
+  - runner-locks-policy.yaml

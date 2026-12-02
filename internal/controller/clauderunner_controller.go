@@ -19,6 +19,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"sync"
 	"time"
 
 	"go.opentelemetry.io/otel/attribute"
@@ -66,9 +67,24 @@ type ClaudeRunnerReconciler struct {
 	HookImage string
 	// Clock is the time source; nil means time.Now.
 	Clock Clock
+
+	mu sync.RWMutex // guards HookImage after construction
 }
 
 func (r *ClaudeRunnerReconciler) now() time.Time { return tick(r.Clock) }
+
+// SetHookImage replaces the hook image at runtime; tests use it.
+func (r *ClaudeRunnerReconciler) SetHookImage(image string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.HookImage = image
+}
+
+func (r *ClaudeRunnerReconciler) hookImage() string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.HookImage
+}
 
 // refusalFallback is the reason a refusal pod reports when the access list no
 // longer refuses the account the hook refused. The hook's decision stands for
@@ -79,6 +95,7 @@ const refusalFallback = "this session's account was not on this self-hosted envi
 // +kubebuilder:rbac:groups=claude.cloudeng.ps,resources=clauderunners/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=claude.cloudeng.ps,resources=clauderunners/finalizers,verbs=update
 // +kubebuilder:rbac:groups=claude.cloudeng.ps,resources=claudeenvironments,verbs=get;list;watch
+// +kubebuilder:rbac:groups=claude.cloudeng.ps,resources=clauderunnerlocks,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;create;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch
 // +kubebuilder:rbac:groups="",resources=configmaps,verbs=get;list;watch
@@ -128,10 +145,7 @@ func (r *ClaudeRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 func (r *ClaudeRunnerReconciler) reconcile(ctx context.Context, runner *selfhostedv1alpha1.ClaudeRunner) (ctrl.Result, error) {
 	if runner.Status.Phase.IsTerminal() {
-		stopped := runner.Status.Reason == selfhostedv1alpha1.ReasonSpawnTimeout ||
-			// A refused runner's pod ended by itself and is kept until the TTL.
-			(runner.Status.Reason == selfhostedv1alpha1.ReasonUnauthorized && !runner.Spec.Refused)
-		if stopped {
+		if r.stopped(ctx, runner) {
 			// The pass that stopped the runner may have failed to delete the pod.
 			if _, err := r.deleteOwnPod(ctx, runner); err != nil {
 				return ctrl.Result{}, err
@@ -155,16 +169,22 @@ func (r *ClaudeRunnerReconciler) reconcile(ctx context.Context, runner *selfhost
 		return res, err
 	}
 	ph := derivePhase(pod, r.now())
-	if hadPod && !ph.Phase.IsTerminal() && !runner.Spec.Refused {
+	if hadPod && !ph.Phase.IsTerminal() && !runner.Spec.Refused && !runner.Spec.Standby {
 		// A session that is still running ends when its account leaves the
-		// list. A pod that has already finished keeps its own outcome.
-		if res, stopped, aerr := r.checkAccess(ctx, env, runner); stopped || aerr != nil {
+		// list. A pod that has already finished keeps its own outcome. A
+		// standby runner has no account of its own: its pod checks the session.
+		if res, stopped, aerr := r.checkAccess(ctx, env, runner, runner.Spec.AccountID); stopped || aerr != nil {
 			return res, aerr
 		}
 	}
 	runner.Status.PodName = runner.Name
 	if ph.StartedAt != nil {
 		runner.Status.StartedAt = ph.StartedAt
+	}
+	if runner.Spec.Standby && env.Spec.Authorization != nil {
+		if res, stopped, aerr := r.checkStandby(ctx, env, runner, pod, ph); stopped || aerr != nil {
+			return res, aerr
+		}
 	}
 	if runner.Spec.Refused && ph.Phase.IsTerminal() {
 		// The pod's whole job was to report the refusal. However it ended,
@@ -216,6 +236,23 @@ func (r *ClaudeRunnerReconciler) reconcile(ctx context.Context, runner *selfhost
 	}
 }
 
+// stopped reports whether the controller stopped the terminal runner, so its
+// pod is deleted rather than kept until the TTL.
+func (r *ClaudeRunnerReconciler) stopped(ctx context.Context, runner *selfhostedv1alpha1.ClaudeRunner) bool {
+	switch {
+	case runner.Status.Reason == selfhostedv1alpha1.ReasonSpawnTimeout:
+		return true
+	case runner.Status.Reason != selfhostedv1alpha1.ReasonUnauthorized || runner.Spec.Refused:
+		// A refused runner's pod ended by itself and is kept until the TTL.
+		return false
+	case runner.Spec.Standby:
+		// A standby runner whose pod refused a session and then finished
+		// keeps its pod, as a refused runner does.
+		return !r.podFinished(ctx, runner)
+	}
+	return true
+}
+
 // podFor returns the runner's pod: the one recorded in its status, or a new
 // one once the runner has passed the checks that come before a pod exists. A
 // nil pod means the caller returns res and err: the runner is waiting, was
@@ -235,23 +272,32 @@ func (r *ClaudeRunnerReconciler) podFor(ctx context.Context, env *selfhostedv1al
 		return nil, ctrl.Result{}, nil
 	}
 	// A refused runner is past the check: the hook refused its account, and
-	// all its pod does is report that to the session.
-	if !runner.Spec.Refused {
-		if res, stopped, err := r.checkAccess(ctx, env, runner); stopped || err != nil {
+	// all its pod does is report that to the session. A standby runner has
+	// no session or account yet: its pod runs the access check instead.
+	checked := !runner.Spec.Refused && !runner.Spec.Standby
+	if checked {
+		if res, stopped, err := r.checkAccess(ctx, env, runner, runner.Spec.AccountID); stopped || err != nil {
 			return nil, res, err
 		}
 	}
-	if runner.Spec.Refused && r.HookImage == "" {
+	if runner.Spec.Refused && r.hookImage() == "" {
 		// Nothing to report the refusal with: the runner is refused all the same.
 		res, err := r.conclude(ctx, runner, selfhostedv1alpha1.ReasonUnauthorized,
 			"the access list refused this session's account; the refusal could not be shown in the session, because the operator has no image of its own configured (--hook-image)",
 			metrics.OutcomeUnauthorized, false)
 		return nil, res, err
 	}
+	if runner.Spec.Standby && env.Spec.Authorization != nil && r.hookImage() == "" {
+		// Without the check a standby pod would serve whoever dispatches next.
+		res, err := r.conclude(ctx, runner, selfhostedv1alpha1.ReasonUnauthorized,
+			"this standby runner cannot check its session against the access list, because the operator has no image of its own configured (--hook-image)",
+			metrics.OutcomeUnauthorized, false)
+		return nil, res, err
+	}
 	if res, wait, err := r.awaitWorkOrder(ctx, env, runner); wait || err != nil {
 		return nil, res, err
 	}
-	if !runner.Spec.Refused {
+	if checked {
 		r.auditAccess(ctx, env, runner)
 	}
 	pod, err := r.createPod(ctx, env, runner)
@@ -281,44 +327,26 @@ func (r *ClaudeRunnerReconciler) conclude(ctx context.Context, runner *selfhoste
 	return r.expire(ctx, runner)
 }
 
-// checkAccess enforces the environment's access list on the runner's account.
-// It runs before the pod is created and on every later pass of a runner whose
-// pod is still alive, so an account taken off the list loses its running
-// session. A refused runner is failed and its pod deleted; stopped is then
-// true and the caller returns res. Audit mode refuses nobody (see auditAccess).
+// checkAccess enforces the environment's access list on account: the runner's
+// own, or for a standby runner the one its pod's lock names. It runs before
+// the pod is created and on every later pass of a runner whose pod is still
+// alive, so an account taken off the list loses its running session. A refused
+// runner is failed and its pod deleted; stopped is then true and the caller
+// returns res. Audit mode refuses nobody (see auditAccess).
 //
-// Nothing here comes from the cache. The list is read from the API server, and
-// before a runner is refused the environment is read from it too, because the
-// cached copy can lag behind a change of spec.authorization: a runner must not
-// be stopped over a list the environment no longer names. A list or an
+// Nothing here comes from the cache (see confirmRefusal). A list or an
 // environment that cannot be read is an error and a retry, never a verdict.
 func (r *ClaudeRunnerReconciler) checkAccess(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment,
-	runner *selfhostedv1alpha1.ClaudeRunner) (res ctrl.Result, stopped bool, err error) {
-	if !authz.Enforced(env) {
-		return ctrl.Result{}, false, nil
-	}
-	d, err := authz.Check(ctx, r.Reader, env, runner.Spec.AccountID)
+	runner *selfhostedv1alpha1.ClaudeRunner, account string) (res ctrl.Result, stopped bool, err error) {
+	d, refused, err := confirmRefusal(ctx, r.Reader, env, account)
 	if err != nil {
-		return ctrl.Result{}, true, fmt.Errorf("read the access list: %w", err)
+		return ctrl.Result{}, true, err
 	}
-	if d.Allowed {
-		return ctrl.Result{}, false, nil
-	}
-	fresh := &selfhostedv1alpha1.ClaudeEnvironment{}
-	if err := r.Reader.Get(ctx, client.ObjectKeyFromObject(env), fresh); err != nil {
-		return ctrl.Result{}, true, fmt.Errorf("confirm the environment before refusing: %w", err)
-	}
-	if !authz.Enforced(fresh) {
-		return ctrl.Result{}, false, nil
-	}
-	if d, err = authz.Check(ctx, r.Reader, fresh, runner.Spec.AccountID); err != nil {
-		return ctrl.Result{}, true, fmt.Errorf("read the access list: %w", err)
-	}
-	if d.Allowed {
+	if !refused {
 		return ctrl.Result{}, false, nil
 	}
 	logf.FromContext(ctx).Info("Access list refuses the runner",
-		"accountID", redact.String(runner.Spec.AccountID), "podExists", runner.Status.PodName != "")
+		"accountID", redact.String(account), "podExists", runner.Status.PodName != "")
 	res, err = r.conclude(ctx, runner, selfhostedv1alpha1.ReasonUnauthorized, d.Message, metrics.OutcomeUnauthorized, true)
 	return res, true, err
 }
@@ -484,6 +512,11 @@ func (r *ClaudeRunnerReconciler) createPod(ctx context.Context, env *selfhostedv
 			return nil, err
 		}
 		pod = builders.OnDemandRunnerPod(env, runner, builders.ConfigHash(env, nil, nil), hostConfigKeys)
+		// Keyed on the runner and the list, not on minIdle: a standby runner
+		// the hook let through unchecked never gets a pod without the check.
+		if runner.Spec.Standby && env.Spec.Authorization != nil {
+			builders.WithAccessCheck(&pod.ObjectMeta, &pod.Spec, env, r.hookImage())
+		}
 	}
 	if err := controllerutil.SetControllerReference(runner, pod, r.Scheme); err != nil {
 		return nil, err
@@ -527,7 +560,7 @@ func (r *ClaudeRunnerReconciler) refusalPod(ctx context.Context, env *selfhosted
 			msg = d.Message
 		}
 	}
-	return builders.RefusalRunnerPod(env, runner, builders.ConfigHash(env, nil, nil), r.HookImage, msg)
+	return builders.RefusalRunnerPod(env, runner, builders.ConfigHash(env, nil, nil), r.hookImage(), msg)
 }
 
 // adopt returns pod when runner controls it, and otherwise fails the runner
@@ -687,7 +720,8 @@ func (r *ClaudeRunnerReconciler) liveRunners(ctx context.Context, env client.Obj
 
 // SetupWithManager sets up the controller with the Manager. Besides its own
 // pods, a runner is reconciled when the access list of its environment
-// changes: the ConfigMap that holds it, or spec.authorization itself.
+// changes: the ConfigMap that holds it, or spec.authorization itself; and when
+// its pod's access check writes a lock.
 func (r *ClaudeRunnerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&selfhostedv1alpha1.ClaudeRunner{}).
@@ -695,6 +729,7 @@ func (r *ClaudeRunnerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 		Watches(&corev1.ConfigMap{}, handler.EnqueueRequestsFromMapFunc(r.runnersUnderAccessList)).
 		Watches(&selfhostedv1alpha1.ClaudeEnvironment{}, handler.EnqueueRequestsFromMapFunc(r.liveRunners),
 			builder.WithPredicates(authorizationChanged())).
+		Watches(&selfhostedv1alpha1.ClaudeRunnerLock{}, handler.EnqueueRequestsFromMapFunc(runnerOfLock)).
 		Named("clauderunner").
 		Complete(r)
 }

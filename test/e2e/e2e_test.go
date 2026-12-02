@@ -293,6 +293,7 @@ var _ = Describe("Manager", Ordered, func() {
 	fixedFleetSpecs()
 	onDemandSpecs()
 	accessListSpecs()
+	accessCheckSpecs()
 })
 
 // serviceAccountToken returns a token for the specified service account in the given namespace.

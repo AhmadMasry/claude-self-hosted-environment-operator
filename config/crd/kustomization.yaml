@@ -4,6 +4,7 @@
 resources:
 - bases/claude.cloudeng.ps_claudeenvironments.yaml
 - bases/claude.cloudeng.ps_clauderunners.yaml
+- bases/claude.cloudeng.ps_clauderunnerlocks.yaml
 # +kubebuilder:scaffold:crdkustomizeresource
 
 patches:

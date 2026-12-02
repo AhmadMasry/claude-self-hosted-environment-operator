@@ -31,4 +31,12 @@ resources:
   kind: ClaudeRunner
   path: github.com/AhmadMasry/claude-self-hosted-environment-operator/api/v1alpha1
   version: v1alpha1
+- api:
+    crdVersion: v1
+    namespaced: true
+  domain: cloudeng.ps
+  group: claude
+  kind: ClaudeRunnerLock
+  path: github.com/AhmadMasry/claude-self-hosted-environment-operator/api/v1alpha1
+  version: v1alpha1
 version: "3"

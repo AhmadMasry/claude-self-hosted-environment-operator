@@ -46,6 +46,14 @@ const (
 	// ReasonEnvironmentKeyShared degrades an environment with an access list
 	// whose environment key another environment in the namespace also uses.
 	ReasonEnvironmentKeyShared = "EnvironmentKeyShared"
+	// ReasonAccessCheckBypassed degrades an environment whose runner pods run
+	// the access check while a command lifecycle hook or
+	// SELF_HOSTED_RUNNER_EXEC_PATH asks the runner to start something else;
+	// the runner ignores both once the check is its --exec-path.
+	ReasonAccessCheckBypassed = "AccessCheckBypassed"
+	// ReasonAccessCheckPending sets AccessRestricted False in Enforce mode
+	// while some runner pods of a protected fleet do not run the check yet.
+	ReasonAccessCheckPending = "AccessCheckPending"
 
 	LabelEnvironment     = "claude.cloudeng.ps/environment"
 	LabelRole            = "claude.cloudeng.ps/role"
@@ -87,6 +95,9 @@ const (
 	// LabelRefusal marks the pod of a refused ClaudeRunner: it reports the
 	// refusal to the session and never runs Claude.
 	LabelRefusal = "claude.cloudeng.ps/refusal"
+	// LabelAccessCheck marks a fixed-fleet or warm-pool runner pod that checks
+	// each session against the access list before Claude starts.
+	LabelAccessCheck = "claude.cloudeng.ps/access-check"
 	// AnnotationRefusalMessage carries the reason a refusal pod reports.
 	AnnotationRefusalMessage = "claude.cloudeng.ps/refusal-message"
 	LabelSessionID           = "claude.cloudeng.ps/session-id"
