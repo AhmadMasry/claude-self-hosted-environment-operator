@@ -103,9 +103,12 @@ func Run(args, environ []string, stderr io.Writer) int {
 }
 
 func (r runner) run(args, environ []string, stderr io.Writer) int {
-	// Whatever cannot be set up fails the list and the lock, not the check:
-	// the token is still verified first, and Check decides by the mode.
-	// Settings that cannot be read are Enforce mode.
+	// A setup step that fails makes the list read and the lock write fail, not
+	// the check: the token is still verified first, and Check then decides by
+	// the mode. Settings that cannot be read leave the zero settings, which
+	// are Enforce mode, so that check never starts a session and never needs
+	// the NextProgram they would have named. A pod identity or API client
+	// that cannot be set up starts the session only in Audit mode, unrecorded.
 	s, setupErr := readSettings(r.settingsPath)
 	var pod PodIdentity
 	var c client.Client
