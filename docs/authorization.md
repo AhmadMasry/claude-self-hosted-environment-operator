@@ -499,6 +499,14 @@ Run in Audit mode until the events stop naming people who should have access, th
   runner ignores a `command` hook and `SELF_HOSTED_RUNNER_EXEC_PATH` once that flag is set. The check still
   runs, and the environment is `Degraded` with reason `AccessCheckBypassed`. Use `runner.wrapperScript` to
   run a program around Claude: the check hands over to it.
+- **Keep `shareProcessNamespace` off on pods that run the check.** A pod's lock serves one runner life. When
+  the runner of a fixed-fleet pod exits and the kubelet restarts it in the same pod, the check of the next
+  session finds the pod's lock from an earlier second, reads the start time of the container's first
+  process (PID 1 in `/proc`) and holds the session (`this runner is being replaced`) when that process
+  started after the lock's `checkedAt`. With `shareProcessNamespace: true` on the pod, PID 1 is the pod's
+  pause process, which started before the lock and never restarts, so a session of the lock's own account
+  would start on the restarted runner instead of being held. The operator's API cannot set the field, but a
+  mutating webhook of the cluster could. The operator still replaces the pod once its runner has exited.
 - **A failed read is a retry, never a verdict.** When the request for the list or the environment fails (a
   timeout, a server error, throttling), an Enforce-mode fleet deletes no pod on that pass, and the check in
   the pods starts no session (`could not check its access list just now; try again`). Running sessions

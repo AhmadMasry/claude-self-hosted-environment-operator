@@ -8,7 +8,7 @@ contact Anthropic. The fifth, the real-environment test, is manual and uses a re
 | Unit | Builders, hook, reply sink, helpers | `make test` | `test.yml` |
 | envtest | Controllers against a real API server and etcd (CEL rules, conditions, garbage collection) | `make test` | `test.yml` |
 | Chart contract | `dist/chart` matches the kustomize installer | `make helm-lint test-chart` | `test.yml` |
-| kind e2e | Installer on a kind cluster with the stub runner image (fixed fleet, on-demand, PSS Restricted) | `make test-e2e` | `test-e2e.yml` |
+| kind e2e | Installer on a kind cluster with the stub runner image (fixed fleet, on-demand, PSS Restricted, and the access check on a protected fixed fleet and a protected warm pool) | `make test-e2e` | `test-e2e.yml` |
 | Upgrade e2e | Install the previous revision, upgrade to the candidate, environments stay valid and Ready | `make test-e2e-upgrade` | `test-e2e.yml` |
 | Real environment, level 1 | The orchestrator registers with Anthropic using the environment key | `make real-session-test` | `real-e2e.yml` (manual) |
 | Real environment, level 2 | A real session runs on an operator-spawned runner and its reply is read back | `make real-session-test` | `real-e2e.yml` (manual) |
@@ -23,6 +23,17 @@ kubelet). It downloads the envtest binaries into `bin/` on first use.
 Both need Docker and kind, and use the Makefile-owned cluster `claude-selfhosted-operator-test-e2e`
 (`KIND_CLUSTER`), which they create if missing and delete at the end. They use the stub runner image
 (`test/stubrunner`), never Anthropic's binary, and make no outbound calls.
+
+Since 0.6.0 the kind e2e suite also runs the access check in the pods of protected environments
+(`test/e2e/access_check_test.go`), with the stub runner standing in for Anthropic's runner: the stub takes
+a session and starts the check the operator installed, which verifies the session with the stub's
+`decode-token`, reads the list and writes its lock under the `runner-locks` admission policy. On a fixed
+fleet it covers a listed account (the session starts, the pod is replaced after it), an account that is not
+listed (the session is refused, the lock records the refusal, the pod is replaced and an `Unauthorized`
+event is reported) and an account removed during a session (the pod is deleted and the next pod refuses
+the account). On a warm pool it covers a standby runner refused for an account that is not listed (the
+runner ends `Failed` with reason `Unauthorized`), and a session started on a standby runner that is stopped
+when its account is removed from the list.
 
 ```bash
 make test-e2e

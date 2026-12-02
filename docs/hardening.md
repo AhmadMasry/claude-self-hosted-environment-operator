@@ -109,7 +109,9 @@ Denial message: "a runner pod may only create its own lock: named after the pod'
 pod's name, the pod as the only owner and no finalizers".
 
 The policies require Kubernetes 1.30 (ValidatingAdmissionPolicy v1, `admissionregistration.k8s.io/v1`);
-they are tested on 1.37 (envtest and kind). On an older cluster:
+they are tested on 1.37 (envtest and kind). The `runner-locks` policy and the installation of the CRDs
+were also run once against the API servers of Kubernetes 1.30 to 1.36 (envtest, at release 0.6.0); that
+run is not part of CI. On an older cluster:
 
 - Helm: `--set admissionPolicy.enabled=false`.
 - kustomize: remove `- ../admission` from `config/default/kustomization.yaml`.
