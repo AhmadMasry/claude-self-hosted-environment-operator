@@ -27,8 +27,9 @@ spec:
       && has(object.metadata.ownerReferences) && object.metadata.ownerReferences.size()
       == 1 && object.metadata.ownerReferences[0].apiVersion == 'v1' && object.metadata.ownerReferences[0].kind
       == 'Pod' && object.metadata.ownerReferences[0].name == object.spec.podName &&
-      object.metadata.ownerReferences[0].uid == object.metadata.name
+      object.metadata.ownerReferences[0].uid == object.metadata.name && (!has(object.metadata.finalizers)
+      || object.metadata.finalizers.size() == 0)
     message: 'a runner pod may only create its own lock: named after the pod''s UID,
-      with spec.podName the pod''s name and the pod as the only owner'
+      with spec.podName the pod''s name, the pod as the only owner and no finalizers'
     reason: Forbidden
 {{- end }}

@@ -190,6 +190,21 @@ var _ = Describe("Admission policy runner-locks", Ordered, func() {
 		expectDenied(podClient.Create(ctx, lock(string(pod.UID), pod.Name)))
 	})
 
+	It("rejects a lock that carries a finalizer", func() {
+		kept := lock(string(pod.UID), pod.Name, ownerOf(pod.Name, pod.UID))
+		kept.Finalizers = []string{"example.com/keep"}
+		err := podClient.Create(ctx, kept)
+		if err == nil {
+			// Should the policy let it through, remove it, so later specs see the API server as before.
+			DeferCleanup(func(ctx context.Context) {
+				Expect(k8sClient.Patch(ctx, kept, client.RawPatch(types.MergePatchType,
+					[]byte(`{"metadata":{"finalizers":null}}`)))).To(Succeed())
+				Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, kept))).To(Succeed())
+			})
+		}
+		expectDenied(err)
+	})
+
 	It("rejects a token that is not bound to a pod", func() {
 		unbound := clientFor(requestToken(nil))
 		expectDenied(unbound.Create(ctx, lock(string(pod.UID), pod.Name, ownerOf(pod.Name, pod.UID))))

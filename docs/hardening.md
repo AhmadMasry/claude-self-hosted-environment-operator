@@ -101,11 +101,12 @@ creation of a ClaudeRunnerLock by any ServiceAccount and allows it only when all
   the user's extra fields), and the ServiceAccount is in the lock's namespace;
 - `metadata.name` is that pod's UID;
 - `spec.podName` is that pod's name;
-- the only owner reference is that pod.
+- the only owner reference is that pod;
+- the lock carries no finalizers.
 
 A pod can therefore create one object, its own lock, and a token that is not bound to a pod can create none.
 Denial message: "a runner pod may only create its own lock: named after the pod's UID, with spec.podName the
-pod's name and the pod as the only owner".
+pod's name, the pod as the only owner and no finalizers".
 
 The policies require Kubernetes 1.30 (ValidatingAdmissionPolicy v1, `admissionregistration.k8s.io/v1`);
 they are tested on 1.37 (envtest and kind). On an older cluster:

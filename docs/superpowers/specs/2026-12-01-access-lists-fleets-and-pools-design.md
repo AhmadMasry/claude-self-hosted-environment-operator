@@ -265,7 +265,12 @@ allows it only when all of these hold:
 - the token is bound to a pod (the request carries `authentication.kubernetes.io/pod-uid`),
 - `metadata.name` equals that pod UID,
 - `spec.podName` equals the token's pod name,
-- the only owner reference is that pod.
+- the only owner reference is that pod,
+- the lock carries no finalizers.
+
+A lock created with a finalizer would never be removed: the pod's token can only create and read
+locks, garbage collection after the pod is gone waits for the finalizer, and a delete by the
+operator only marks the lock.
 
 So a pod can create one object: its own lock. A token that is not bound to a pod can create none.
 
@@ -671,4 +676,5 @@ text; this list says what changed and why, for review.
 | 4.1 | The diagnostic line ends with `unrecorded=true` when Audit mode started a session without a lock | Section 9 asks for the missing record to show |
 | 4.7 | The `--lock-to-account` rule cannot see a variable set through `podTemplate` `envFrom` | CRD validation does not read ConfigMaps or Secrets; the docs say so |
 | 4.3, 7 | A ServiceAccount the pod template names keeps its other bindings, and the check mounts its token into the pod: it should hold no other Kubernetes rights | The first design counted only the Role's rights, which are the token's whole rights only for the `<env>-runner` ServiceAccount the operator creates |
+| 4.3 | The policy `runner-locks` also rejects a lock that carries finalizers; decided by the project owner on 2026-12-02 after the whole-branch review | Such a lock is never removed: the pod's token can only create and read locks, garbage collection waits for the finalizer, and a delete by the operator only marks it; session code that reaches the token before the check has written the pod's lock could so leave a lock that outlives its pod |
 | 4.1, 4.2, 4.6, 7 | One runner life per lock: the check holds a session whose runner was started after the stored lock's `checkedAt` (from `/proc/1/stat` and `btime`, in whole seconds), in both modes; when that start cannot be read, Enforce does not start the session and Audit does | A session of the same account that reached a fleet runner the kubelet had restarted started, and the operator's delete then interrupted it; it also ran in a pod an earlier session had used |
