@@ -16,15 +16,22 @@ limitations under the License.
 package controller
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/record"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	selfhostedv1alpha1 "github.com/AhmadMasry/claude-self-hosted-environment-operator/api/v1alpha1"
 	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/builders"
+	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/metrics"
+	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/metrics/metricstest"
 )
 
 func podIn(phase corev1.PodPhase, cs corev1.ContainerStatus) *corev1.Pod {
@@ -81,6 +88,132 @@ func TestDerivePhase(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestDeletedBeforeFinished(t *testing.T) {
+	due := time.Date(2026, 12, 2, 10, 0, 30, 0, time.UTC)
+	grace := int64(30) // the deletion was requested at 10:00:00
+	deleting := func(grace *int64, statuses ...corev1.ContainerStatus) *corev1.Pod {
+		ts := metav1.NewTime(due)
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{DeletionTimestamp: &ts, DeletionGracePeriodSeconds: grace},
+			Status: corev1.PodStatus{ContainerStatuses: statuses}}
+	}
+	running := corev1.ContainerStatus{Name: builders.RunnerContainerName,
+		State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(due.Add(-time.Hour))}}}
+	terminated := func(at time.Time) corev1.ContainerStatus {
+		return corev1.ContainerStatus{Name: builders.RunnerContainerName,
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, FinishedAt: metav1.NewTime(at)}}}
+	}
+	requested := due.Add(-time.Duration(grace) * time.Second)
+	cases := []struct {
+		name string
+		pod  *corev1.Pod
+		want bool
+	}{
+		{"not being deleted", &corev1.Pod{Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{running}}}, false},
+		{"runner still running", deleting(&grace, running), true},
+		{"runner terminated after the request: SIGTERM ended it", deleting(&grace, terminated(requested.Add(4*time.Second))), true},
+		{"runner terminated before the request: it finished by itself", deleting(&grace, terminated(requested.Add(-5*time.Second))), false},
+		{"runner terminated in the second of the request", deleting(&grace, terminated(requested)), false},
+		{"no grace period recorded: the request is the deletion timestamp", deleting(nil, terminated(due.Add(-time.Second))), false},
+		{"no grace period recorded, runner still running", deleting(nil, running), true},
+		{"no container status", deleting(&grace), true},
+		{"only another container's status", deleting(&grace, corev1.ContainerStatus{Name: "log-shipper",
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{FinishedAt: metav1.NewTime(requested.Add(-time.Minute))}}}), true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := deletedBeforeFinished(tc.pod); got != tc.want {
+				t.Errorf("deletedBeforeFinished = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// A pass that reads a runner the controller has just stopped from a cache that
+// still shows it running sees its pod being deleted. It must count and report
+// nothing: the outcome is stored first, and that update is refused.
+func TestDeletedPodCountsOnlyOnceStored(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := selfhostedv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	const env, order = "platform", "order-a"
+	setup := func(t *testing.T, ns string) (*ClaudeRunnerReconciler, *record.FakeRecorder, *selfhostedv1alpha1.ClaudeRunner) {
+		t.Helper()
+		requested := metav1.NewTime(time.Now().Truncate(time.Second).Add(30 * time.Second))
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: order, Namespace: ns, Finalizers: []string{"example.com/keep"},
+			DeletionTimestamp: &requested, DeletionGracePeriodSeconds: new(int64(30))},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning, ContainerStatuses: []corev1.ContainerStatus{{Name: builders.RunnerContainerName,
+				State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}}}
+		runner := &selfhostedv1alpha1.ClaudeRunner{ObjectMeta: metav1.ObjectMeta{Name: order, Namespace: ns},
+			Spec:   selfhostedv1alpha1.ClaudeRunnerSpec{EnvironmentRef: selfhostedv1alpha1.LocalObjectRef{Name: env}},
+			Status: selfhostedv1alpha1.ClaudeRunnerStatus{Phase: selfhostedv1alpha1.RunnerRunning, PodName: order}}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&selfhostedv1alpha1.ClaudeRunner{}).WithObjects(
+			&selfhostedv1alpha1.ClaudeEnvironment{ObjectMeta: metav1.ObjectMeta{Name: env, Namespace: ns},
+				Spec: selfhostedv1alpha1.ClaudeEnvironmentSpec{OnDemand: &selfhostedv1alpha1.OnDemandSpec{}}},
+			pod, runner).Build()
+		cached := &selfhostedv1alpha1.ClaudeRunner{}
+		if err := c.Get(context.Background(), client.ObjectKeyFromObject(runner), cached); err != nil {
+			t.Fatal(err)
+		}
+		rec := record.NewFakeRecorder(10)
+		return &ClaudeRunnerReconciler{Client: c, Reader: c, Scheme: scheme, Recorder: rec}, rec, cached
+	}
+	events := func(rec *record.FakeRecorder) []string {
+		var out []string
+		for {
+			select {
+			case e := <-rec.Events:
+				out = append(out, e)
+			default:
+				return out
+			}
+		}
+	}
+
+	t.Run("the controller stopped the runner already", func(t *testing.T) {
+		const ns = "deleted-pod-stale"
+		r, rec, cached := setup(t, ns)
+		stored := cached.DeepCopy()
+		stored.Status.Phase, stored.Status.Reason = selfhostedv1alpha1.RunnerFailed, selfhostedv1alpha1.ReasonUnauthorized
+		if err := r.Status().Update(context.Background(), stored); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.reconcile(context.Background(), cached); err != nil {
+			t.Fatal(err)
+		}
+		if got := metricstest.RunnersTotal(ns, env, metrics.OutcomeFailed); got != 0 {
+			t.Errorf("failed counted %v times for a runner already stored as Failed", got)
+		}
+		if got := events(rec); len(got) != 0 {
+			t.Errorf("events for a runner already stored as Failed: %q", got)
+		}
+		now := &selfhostedv1alpha1.ClaudeRunner{}
+		if err := r.Get(context.Background(), client.ObjectKeyFromObject(cached), now); err != nil {
+			t.Fatal(err)
+		}
+		if now.Status.Reason != selfhostedv1alpha1.ReasonUnauthorized {
+			t.Errorf("stored reason %q, want Unauthorized", now.Status.Reason)
+		}
+	})
+
+	t.Run("someone else deleted the pod", func(t *testing.T) {
+		const ns = "deleted-pod-fresh"
+		r, rec, cached := setup(t, ns)
+		if _, err := r.reconcile(context.Background(), cached); err != nil {
+			t.Fatal(err)
+		}
+		if got := metricstest.RunnersTotal(ns, env, metrics.OutcomeFailed); got != 1 {
+			t.Errorf("failed counted %v times, want 1", got)
+		}
+		if got := events(rec); len(got) != 1 || !strings.Contains(got[0], "PodLost runner pod order-a was deleted before it finished") {
+			t.Errorf("events: %q", got)
+		}
+	})
 }
 
 func TestLostReason(t *testing.T) {

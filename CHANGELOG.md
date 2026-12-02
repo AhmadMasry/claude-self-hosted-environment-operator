@@ -21,6 +21,11 @@ All notable changes to this project are recorded here. The format follows
   delete a finished standby pod before the ClaudeRunner controller had recorded the runner's outcome,
   reported a refusal on the environment that the ClaudeRunner controller also reported, and counted the
   pods in `AccessCheckPending`. A pod a ClaudeRunner controls is now left to the ClaudeRunner controller.
+- A ClaudeRunner whose pod is deleted while its runner is still running (`kubectl delete pod`, an
+  eviction, a node drain) now ends `Failed` with reason `PodLost` and the message `runner pod <pod> was
+  deleted before it finished`, as soon as the pod is marked for deletion. It ended `Succeeded`, because
+  the runner hands the session back on SIGTERM and exits 0. A runner that had finished before the
+  deletion was requested keeps its own outcome.
 
 ### Docs
 

@@ -169,6 +169,16 @@ func (r *ClaudeRunnerReconciler) reconcile(ctx context.Context, runner *selfhost
 		return res, err
 	}
 	ph := derivePhase(pod, r.now())
+	if deletedBeforeFinished(pod) {
+		// Someone else cut the session: the controller stores a runner as
+		// terminal before it deletes its pod. A pass that reads such a runner
+		// from a cache that does not show that yet fails to store this outcome
+		// in conclude, and so counts and reports nothing. A pod being deleted
+		// needs no access stop.
+		runner.Status.PodName = runner.Name
+		return r.conclude(ctx, runner, selfhostedv1alpha1.ReasonPodLost,
+			fmt.Sprintf("runner pod %s was deleted before it finished", pod.Name), metrics.OutcomeFailed, false)
+	}
 	if hadPod && !ph.Phase.IsTerminal() && !runner.Spec.Refused && !runner.Spec.Standby {
 		// A session that is still running ends when its account leaves the
 		// list. A pod that has already finished keeps its own outcome. A
@@ -307,7 +317,8 @@ func (r *ClaudeRunnerReconciler) podFor(ctx context.Context, env *selfhostedv1al
 // conclude fails the runner with reason, counting outcome next to the
 // failure, and deletes its pod when deletePod is set. Failed is stored before
 // anything else and counted only once stored, so a lost update never counts
-// it twice: every later pass sees a terminal runner.
+// it twice: every later pass sees a terminal runner. An outcome of
+// metrics.OutcomeFailed counts the failure alone.
 func (r *ClaudeRunnerReconciler) conclude(ctx context.Context, runner *selfhostedv1alpha1.ClaudeRunner, reason, msg, outcome string, deletePod bool) (ctrl.Result, error) {
 	r.markFailed(runner, reason, msg)
 	if err := r.Status().Update(ctx, runner); err != nil {
@@ -317,7 +328,9 @@ func (r *ClaudeRunnerReconciler) conclude(ctx context.Context, runner *selfhoste
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	metrics.CountRunner(runner.Namespace, runner.Spec.EnvironmentRef.Name, metrics.OutcomeFailed)
-	metrics.CountRunner(runner.Namespace, runner.Spec.EnvironmentRef.Name, outcome)
+	if outcome != metrics.OutcomeFailed {
+		metrics.CountRunner(runner.Namespace, runner.Spec.EnvironmentRef.Name, outcome)
+	}
 	r.Recorder.Event(runner, corev1.EventTypeWarning, reason, msg)
 	if deletePod {
 		if _, err := r.deleteOwnPod(ctx, runner); err != nil {
