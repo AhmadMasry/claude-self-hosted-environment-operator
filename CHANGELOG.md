@@ -46,6 +46,8 @@ All notable changes to this project are recorded here. The format follows
   (`workspace-<name>-runner-<n>`): the StatefulSet leaves them in place, and their data does not follow to
   the new environment's claims by itself. See [upgrade](docs/upgrade.md#when-the-crd-schema-gets-stricter)
   for a command that lists such environments before upgrading.
+- The API server rejects a ClaudeEnvironment without `spec` with `spec: Required value`; it was accepted
+  before, and the operator then reported a missing Secret.
 - `make lint` also lints the kind suite (`test/e2e`) and the chart contract test (`test/chart`), which build
   only with the `e2e` and `chart` tags and were skipped before.
 - A session that reached a runner busy with another account's session (a pod that runs the access check,

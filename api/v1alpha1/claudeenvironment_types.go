@@ -433,8 +433,9 @@ type ClaudeEnvironmentStatus struct {
 type ClaudeEnvironment struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
-	Spec              ClaudeEnvironmentSpec   `json:"spec,omitempty"`
-	Status            ClaudeEnvironmentStatus `json:"status,omitempty"`
+	// +required
+	Spec   ClaudeEnvironmentSpec   `json:"spec"`
+	Status ClaudeEnvironmentStatus `json:"status,omitempty"`
 }
 
 // +kubebuilder:object:root=true

@@ -7220,6 +7220,8 @@ spec:
                 - runningRunners
                 type: object
             type: object
+        required:
+        - spec
         type: object
         x-kubernetes-validations:
         - message: 'metadata.name must be at most 63 characters: the operator labels

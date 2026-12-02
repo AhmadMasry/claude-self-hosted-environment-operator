@@ -225,17 +225,19 @@ var _ = Describe("ClaudeEnvironment CEL validation", func() {
 		}
 	})
 
-	It("evaluates the name rules on an object without a spec", func() {
+	It("refuses an object without a spec with the API server's own message", func() {
 		obj := &unstructured.Unstructured{}
 		obj.SetGroupVersionKind(selfhostedv1alpha1.GroupVersion.WithKind("ClaudeEnvironment"))
-		// Longer than 45, so the persistentWorkspace rule cannot be decided by its name alone.
-		obj.SetName(nameOfLength(maxStatefulEnvName + 1))
+		// Longer than 45 and with a dot: were the name rules evaluated, the guards of the
+		// persistentWorkspace rules would keep them from failing on the missing spec.
+		obj.SetName("team." + nameOfLength(maxStatefulEnvName+1))
 		obj.SetNamespace("default")
 		err := k8sClient.Create(ctx, obj)
 		if err == nil {
 			DeferCleanup(func() { _ = k8sClient.Delete(ctx, obj) })
-			return
 		}
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("spec: Required value"))
 		Expect(err.Error()).NotTo(ContainSubstring("no such key"))
 	})
 
