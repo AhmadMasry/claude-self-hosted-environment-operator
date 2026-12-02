@@ -18,7 +18,7 @@ package builders
 
 import (
 	"encoding/json"
-	"fmt"
+	"errors"
 	"path"
 	"slices"
 
@@ -197,7 +197,11 @@ func identityVolume() corev1.Volume {
 // program the check hands over to. The pod runs as the runner ServiceAccount
 // and gets a projected identity; automountServiceAccountToken is left as the
 // environment sets it. The environment must have spec.authorization.
-func WithAccessCheck(meta *metav1.ObjectMeta, spec *corev1.PodSpec, env *selfhostedv1alpha1.ClaudeEnvironment, hookImage string) {
+//
+// It returns an error when the runner's arguments do not end the way
+// RunnerArgs builds them; meta and spec are then partly changed and must not
+// be used. The error does not include the arguments, which may hold a secret.
+func WithAccessCheck(meta *metav1.ObjectMeta, spec *corev1.PodSpec, env *selfhostedv1alpha1.ClaudeEnvironment, hookImage string) error {
 	meta.Labels[selfhostedv1alpha1.LabelAccessCheck] = labelTrue
 	spec.ServiceAccountName = RunnerServiceAccountName(env)
 	spec.DeprecatedServiceAccount = spec.ServiceAccountName // see RunnerPodTemplate
@@ -242,12 +246,13 @@ func WithAccessCheck(meta *metav1.ObjectMeta, spec *corev1.PodSpec, env *selfhos
 		if len(c.Args) < len(tail) || !slices.Equal(c.Args[len(c.Args)-len(tail):], tail) {
 			// A runner whose wrapper's --exec-path survived next to the
 			// check's might start the wrapper instead of the check.
-			panic(fmt.Sprintf("builders: the runner's arguments do not end with the wrapper's --exec-path and the extraArgs: %q", c.Args))
+			return errors.New("builders: the runner's arguments do not end with the wrapper's --exec-path and the extraArgs")
 		}
 		args := slices.Clone(c.Args[:len(c.Args)-len(tail)])
 		args = append(args, "--exec-path", path.Join(AccessCheckMountPath, AccessCheckName))
 		c.Args = append(args, env.Spec.Runner.ExtraArgs...)
 	}
+	return nil
 }
 
 // RunnerRBACName names the Role and RoleBinding of the pods that run the

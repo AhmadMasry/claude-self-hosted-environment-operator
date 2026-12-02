@@ -700,7 +700,10 @@ func (r *ClaudeEnvironmentReconciler) reconcileFixed(ctx context.Context, env *s
 		dep := builders.FixedDeployment(env, hash, builders.HostConfigKeys(env, configMaps))
 		if protected {
 			tpl := &dep.Spec.Template
-			builders.WithAccessCheck(&tpl.ObjectMeta, &tpl.Spec, env, r.hookImage())
+			if err := builders.WithAccessCheck(&tpl.ObjectMeta, &tpl.Spec, env, r.hookImage()); err != nil {
+				env.Status.Fixed = nil
+				return ctrl.Result{}, r.applyFailed(env, pass, "Deployment", err)
+			}
 		}
 		want := dep.Spec.Template.Spec.ServiceAccountName
 		err := r.apply(ctx, env, dep)

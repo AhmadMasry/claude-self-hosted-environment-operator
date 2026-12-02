@@ -552,7 +552,9 @@ func (r *ClaudeRunnerReconciler) createPod(ctx context.Context, env *selfhostedv
 		// Keyed on the runner and the list, not on minIdle: a standby runner
 		// the hook let through unchecked never gets a pod without the check.
 		if runner.Spec.Standby && env.Spec.Authorization != nil {
-			builders.WithAccessCheck(&pod.ObjectMeta, &pod.Spec, env, r.hookImage())
+			if err := builders.WithAccessCheck(&pod.ObjectMeta, &pod.Spec, env, r.hookImage()); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if err := controllerutil.SetControllerReference(runner, pod, r.Scheme); err != nil {
