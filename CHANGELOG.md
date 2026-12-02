@@ -27,17 +27,22 @@ All notable changes to this project are recorded here. The format follows
   characters every object, because each carries the name in the label `claude.cloudeng.ps/environment`; past
   45 with a persistent workspace the StatefulSet's pods, whenever their revision label
   `<name>-runner-<hash>`, whose hash has up to 10 characters, came out longer than the 63 characters
-  Kubernetes allows.
+  Kubernetes allows. With `fixed.persistentWorkspace` it also rejects a name that contains a dot, with
+  `metadata.name must not contain a dot with fixed.persistentWorkspace: ...`: Kubernetes refuses a dot in
+  the name of the StatefulSet `<name>-runner`, so such an environment was accepted and then never got its
+  StatefulSet, with `FleetAvailable` `False`, reason `WorkloadApplyFailed`.
 
-  The rules also apply to an environment that already exists with a longer name, from the moment the CRD is
-  upgraded: a name longer than 63 characters in any mode, or longer than 45 with a persistent workspace. An
+  The rules also apply to an environment that already exists with such a name, from the moment the CRD is
+  upgraded: a name longer than 63 characters in any mode, or, with a persistent workspace, longer than 45 or
+  with a dot. An environment with a dot in its name and a persistent workspace never had its StatefulSet. An
   environment named over 63 characters could not create its objects; one with a persistent workspace and a
   name of 46 characters or more could create its pods only while its StatefulSet's revision hash happened
   to be short, which gets rarer with every extra character. The operator keeps applying its objects, but its
   status and conditions stop updating, and with them the events the operator sends when a status changes;
   events it sends directly, such as a failed apply, still appear. The manager logs the rule's message on
   every retry, and no edit to it is accepted. The remedy is to delete it and create it
-  again under a shorter name. With a persistent workspace the volume claims are named after the old name
+  again under a shorter name, or one without a dot. With a persistent workspace the volume claims are named
+  after the old name
   (`workspace-<name>-runner-<n>`): the StatefulSet leaves them in place, and their data does not follow to
   the new environment's claims by itself. See [upgrade](docs/upgrade.md#when-the-crd-schema-gets-stricter)
   for a command that lists such environments before upgrading.

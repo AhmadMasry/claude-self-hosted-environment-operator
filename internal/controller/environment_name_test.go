@@ -116,7 +116,7 @@ func withStatefulWorkspace(env *selfhostedv1alpha1.ClaudeEnvironment) *selfhoste
 	return env
 }
 
-var _ = Describe("ClaudeEnvironment name length", func() {
+var _ = Describe("ClaudeEnvironment name", func() {
 	ctx := context.Background()
 
 	// renamed returns env renamed to a name of n characters.
@@ -235,6 +235,55 @@ var _ = Describe("ClaudeEnvironment name length", func() {
 		err := k8sClient.Create(ctx, renamed(onDemandEnvObj(ns), maxEnvName+1))
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("metadata.name must be at most 63 characters"))
+	})
+
+	It("refuses a dotted name with a persistent workspace, and builds a Deployment fleet and an on-demand environment under one", func() {
+		const dotted = "team.dev"
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, envSecret(ns, "environment-secret"))).To(Succeed())
+
+		By("refusing it with a persistent workspace")
+		stateful := withStatefulWorkspace(fixedEnv(ns))
+		stateful.Name = dotted
+		err := k8sClient.Create(ctx, stateful)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("metadata.name must not contain a dot with fixed.persistentWorkspace"))
+		sts := builders.FixedStatefulSet(stateful, "hash", nil)
+		sts.Namespace = ns
+		err = k8sClient.Create(ctx, sts, client.DryRunAll)
+		Expect(err).To(HaveOccurred(), "Kubernetes refuses the StatefulSet the operator would build")
+		Expect(err.Error()).To(ContainSubstring(`"` + dotted + `-runner": must not contain dots`))
+
+		By("building a protected Deployment fleet")
+		fleet := protectedFleet(ns)
+		fleet.Name = dotted
+		createAll(ctx, accessList(ns, alice), fleet)
+		dep := named[appsv1.Deployment](dotted + "-runner")
+		expectObjects(ctx, ns, dep,
+			named[corev1.ServiceAccount](dotted+"-runner"), named[rbacv1.Role](dotted+"-runner"), named[rbacv1.RoleBinding](dotted+"-runner"))
+		Eventually(condition(ctx, client.ObjectKeyFromObject(fleet), selfhostedv1alpha1.ConditionFleetAvailable), timeout, interval).
+			Should(haveReason(metav1.ConditionFalse, selfhostedv1alpha1.ReasonWorkloadUnavailable))
+		noApplyFailure(ns)
+		Expect(k8sClient.Create(ctx, replicaSetPod(dep))).To(Succeed())
+
+		By("building an on-demand environment and a runner pod")
+		ns = newNamespace(ctx)
+		env := onDemandEnvObj(ns)
+		env.Name = dotted
+		createAll(ctx, envSecret(ns, "environment-secret"), env)
+		orch := named[appsv1.Deployment](dotted + "-orchestrator")
+		expectObjects(ctx, ns, orch,
+			named[corev1.ServiceAccount](dotted+"-orchestrator"), named[rbacv1.Role](dotted+"-orchestrator"), named[rbacv1.RoleBinding](dotted+"-orchestrator"))
+		Expect(k8sClient.Create(ctx, replicaSetPod(orch))).To(Succeed())
+		const order = "order-1"
+		createAll(ctx, hookWorkOrder(env, order))
+		runner := ownedBy(runnerObj(ns, order), env)
+		runner.Name = builders.RunnerName(env, order)
+		runner.Labels[selfhostedv1alpha1.LabelEnvironment] = dotted
+		runner.Spec.EnvironmentRef.Name = dotted
+		createAll(ctx, runner)
+		expectObjects(ctx, ns, named[corev1.Pod](dotted+"-"+order))
+		noApplyFailure(ns)
 	})
 
 	It("refuses every write to an environment stored before the rule with a longer name, and lets it be deleted", func() {
