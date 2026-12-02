@@ -168,6 +168,9 @@ All notable changes to this project are recorded here. The format follows
   the node two runners never share the value. The operator also counts a running runner as gone when its
   previous run ended at or after the lock was written. So a session that reaches such a runner is held, and
   the operator replaces the pod once the restarted runner is ready.
+- `claude_operator_runner_spawn_duration_seconds` could count one on-demand runner twice, when the operator's
+  write of its `Running` status failed and was retried; a runner now gives at most one sample, taken once
+  the operator has stored the status of the pass that first saw its pod running.
 
 ### Security
 

@@ -37,10 +37,20 @@ func RunnersTotal(namespace, environment, outcome string) float64 {
 // SpawnCount reads how many spawn durations claude_operator_runner_spawn_duration_seconds
 // holds for one environment; an absent series reads 0.
 func SpawnCount(namespace, environment string) uint64 {
-	if m := series("claude_operator_runner_spawn_duration_seconds", map[string]string{"namespace": namespace, "environment": environment}); m != nil {
-		return m.GetHistogram().GetSampleCount()
-	}
-	return 0
+	return spawnSeries(namespace, environment).GetSampleCount()
+}
+
+// SpawnSum reads the sum, in seconds, of the spawn durations
+// claude_operator_runner_spawn_duration_seconds holds for one environment; an
+// absent series reads 0.
+func SpawnSum(namespace, environment string) float64 {
+	return spawnSeries(namespace, environment).GetSampleSum()
+}
+
+// spawnSeries returns the spawn histogram of one environment, or nil, whose
+// getters read 0.
+func spawnSeries(namespace, environment string) *dto.Histogram {
+	return series("claude_operator_runner_spawn_duration_seconds", map[string]string{"namespace": namespace, "environment": environment}).GetHistogram()
 }
 
 // series returns the metric of family name whose labels are labels, or nil.

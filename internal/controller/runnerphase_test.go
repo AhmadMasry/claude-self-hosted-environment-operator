@@ -17,16 +17,21 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/tools/record"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 
 	selfhostedv1alpha1 "github.com/AhmadMasry/claude-self-hosted-environment-operator/api/v1alpha1"
 	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/builders"
@@ -379,5 +384,95 @@ func TestSpawnDuration(t *testing.T) {
 	}
 	if got := spawnDuration(runner, &corev1.Pod{}, now); got != time.Minute {
 		t.Fatalf("without a pod start time: got %s, want 1m", got)
+	}
+}
+
+// The spawn of a runner seen running for the first time is observed only once
+// the status that records Running is stored: a pass whose update is refused,
+// with a conflict or another error, observes nothing, and the pass after it
+// observes the spawn once, from the pod's start time.
+func TestSpawnObservedOnlyOnceRunningIsStored(t *testing.T) {
+	const env, order = deletedPodEnv, deletedPodOrder
+	ctx := context.Background()
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := selfhostedv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	started := metav1.NewTime(time.Now().Truncate(time.Second))
+	const spawn = 7 * time.Second
+	for _, tc := range []struct {
+		name, ns string
+		refusal  func(name string) error
+		returned bool // whether Reconcile returns the refusal
+	}{
+		{"a conflict", "spawn-stored-conflict", func(name string) error {
+			return apierrors.NewConflict(schema.GroupResource{Resource: "clauderunners"}, name, errors.New("injected"))
+		}, false},
+		{"another error", "spawn-stored-unavailable", func(string) error {
+			return apierrors.NewServiceUnavailable("injected")
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns := tc.ns
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: order, Namespace: ns},
+				Status: corev1.PodStatus{Phase: corev1.PodRunning, StartTime: &started, ContainerStatuses: []corev1.ContainerStatus{{
+					Name: builders.RunnerContainerName, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}}}
+			runner := &selfhostedv1alpha1.ClaudeRunner{ObjectMeta: metav1.ObjectMeta{Name: order, Namespace: ns,
+				CreationTimestamp: metav1.NewTime(started.Add(-spawn)), Finalizers: []string{selfhostedv1alpha1.RunnerFinalizer}},
+				Spec:   selfhostedv1alpha1.ClaudeRunnerSpec{EnvironmentRef: selfhostedv1alpha1.LocalObjectRef{Name: env}},
+				Status: selfhostedv1alpha1.ClaudeRunnerStatus{Phase: selfhostedv1alpha1.RunnerPending, PodName: order}}
+			refusals := 1
+			c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&selfhostedv1alpha1.ClaudeRunner{}).WithObjects(
+				&selfhostedv1alpha1.ClaudeEnvironment{ObjectMeta: metav1.ObjectMeta{Name: env, Namespace: ns},
+					Spec: selfhostedv1alpha1.ClaudeEnvironmentSpec{OnDemand: &selfhostedv1alpha1.OnDemandSpec{}}},
+				pod, runner).WithInterceptorFuncs(interceptor.Funcs{
+				SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+					if _, ok := obj.(*selfhostedv1alpha1.ClaudeRunner); ok && refusals > 0 {
+						refusals--
+						return tc.refusal(obj.GetName())
+					}
+					return c.SubResource(sub).Update(ctx, obj, opts...)
+				},
+			}).Build()
+			r := &ClaudeRunnerReconciler{Client: c, Reader: c, Scheme: scheme, Recorder: record.NewFakeRecorder(10)}
+			req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(runner)}
+			phase := func() selfhostedv1alpha1.RunnerPhase {
+				got := &selfhostedv1alpha1.ClaudeRunner{}
+				if err := c.Get(ctx, req.NamespacedName, got); err != nil {
+					t.Fatal(err)
+				}
+				return got.Status.Phase
+			}
+
+			for i, want := range []struct {
+				phase selfhostedv1alpha1.RunnerPhase
+				spawn uint64
+			}{
+				{selfhostedv1alpha1.RunnerPending, 0}, // the update that records Running is refused
+				{selfhostedv1alpha1.RunnerRunning, 1},
+				{selfhostedv1alpha1.RunnerRunning, 1},
+			} {
+				_, err := r.Reconcile(ctx, req)
+				if i == 0 && tc.returned {
+					if !apierrors.IsServiceUnavailable(err) {
+						t.Fatalf("pass 1: Reconcile = %v, want the refused update", err)
+					}
+				} else if err != nil {
+					t.Fatalf("pass %d: %v", i+1, err)
+				}
+				if got := phase(); got != want.phase {
+					t.Errorf("pass %d: stored phase %s, want %s", i+1, got, want.phase)
+				}
+				if got := metricstest.SpawnCount(ns, env); got != want.spawn {
+					t.Errorf("pass %d: spawn observed %d times, want %d", i+1, got, want.spawn)
+				}
+			}
+			if got := metricstest.SpawnSum(ns, env); got != spawn.Seconds() {
+				t.Errorf("spawn observed as %vs, want %vs from creation to the pod's start", got, spawn.Seconds())
+			}
+		})
 	}
 }

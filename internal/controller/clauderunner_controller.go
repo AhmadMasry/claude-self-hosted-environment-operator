@@ -150,6 +150,14 @@ func (r *ClaudeRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			}
 			return ctrl.Result{}, client.IgnoreNotFound(uerr)
 		}
+		if before.Phase != selfhostedv1alpha1.RunnerRunning && runner.Status.Phase == selfhostedv1alpha1.RunnerRunning {
+			// Only the RunnerRunning case of reconcile records Running. The spawn
+			// is observed once that is stored, so a pass whose update is refused
+			// observes nothing and the next pass observes it once. The pass
+			// recorded the pod's start time in status.startedAt.
+			started := &corev1.Pod{Status: corev1.PodStatus{StartTime: runner.Status.StartedAt}}
+			metrics.ObserveSpawn(runner.Namespace, runner.Spec.EnvironmentRef.Name, spawnDuration(runner, started, r.now()))
+		}
 	}
 	return res, err
 }
@@ -233,9 +241,7 @@ func (r *ClaudeRunnerReconciler) reconcile(ctx context.Context, runner *selfhost
 		logf.FromContext(ctx).Info("Runner spawn timed out", "pod", pod.Name)
 		return r.conclude(ctx, runner, selfhostedv1alpha1.ReasonSpawnTimeout, msg, metrics.OutcomeSpawnTimeout, true)
 	case selfhostedv1alpha1.RunnerRunning:
-		if !wasRunning {
-			metrics.ObserveSpawn(runner.Namespace, runner.Spec.EnvironmentRef.Name, spawnDuration(runner, pod, r.now()))
-		}
+		// Reconcile observes the spawn once the status that records Running is stored.
 		r.setReady(runner, metav1.ConditionTrue, ph.Reason, "")
 		return ctrl.Result{}, nil
 	default: // Succeeded; a failed pod went through fail above
@@ -338,9 +344,10 @@ func (r *ClaudeRunnerReconciler) podFor(ctx context.Context, env *selfhostedv1al
 // deletes its pod, so a pass that reads such a runner from a cache that does
 // not show that yet fails to store this outcome in conclude, and so counts
 // and reports nothing. A pod that started keeps its start time. Its spawn is
-// observed once the outcome is stored, by the test of the RunnerRunning case
-// in reconcile: only while the pod still runs in this pass, and only when no
-// earlier pass saw it running (wasRunning) and observed it then.
+// observed once the outcome is stored, by the test the normal path uses
+// (Reconcile, once Running is stored): only while the pod still runs in this
+// pass, and only when no earlier pass saw it running (wasRunning) and
+// observed it then.
 func (r *ClaudeRunnerReconciler) concludePodLost(ctx context.Context, runner *selfhostedv1alpha1.ClaudeRunner, pod *corev1.Pod,
 	ph phaseResult, wasRunning bool) (ctrl.Result, error) {
 	runner.Status.PodName = runner.Name
