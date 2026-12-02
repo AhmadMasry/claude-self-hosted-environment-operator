@@ -37,6 +37,9 @@ All notable changes to this project are recorded here. The format follows
 - The `runner-locks` admission policy and the installation of the CRDs were run once against the API servers
   of Kubernetes 1.30 to 1.36 (envtest).
 - New limit in `docs/authorization.md`: keep `shareProcessNamespace` off on pods that run the access check.
+- `docs/authorization.md` says how long stopping a session can take: the deleted pod has its whole
+  termination grace period, and `runner.settings.drainWaitSeconds` and `deferShutdownMaxMinutes` lengthen
+  it, so a removed person's session can go on for up to that long.
 
 ## [0.6.0] - 2026-12-02
 

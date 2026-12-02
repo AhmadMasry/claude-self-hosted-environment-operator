@@ -216,7 +216,8 @@ Two rules hold on every pod that runs the check:
 
 When a lock's account is taken off the list, the operator stops the session: on a fixed fleet it deletes the
 pod; on a warm pool it ends the standby runner as `Failed` with reason `Unauthorized` and deletes its pod.
-Anthropic hands the session to another runner, whose check refuses it with the reason.
+Anthropic hands the session to another runner, whose check refuses it with the reason. How long the deleted
+pod can keep running is under [Removing access](#removing-access).
 
 ### What the check prints
 
@@ -437,6 +438,17 @@ Edit the ConfigMap in place and remove the line. The change applies at once:
 On a fixed fleet or a warm pool the operator finds the session from the pod's lock: it deletes the fleet pod,
 or ends the standby runner as `Failed` with reason `Unauthorized` and deletes its pod. The runner that
 Anthropic hands the session to next refuses it with the `Access denied: ...` line.
+
+**How long stopping a session can take.** The operator stops a session by deleting its pod, and the pod
+then has its whole termination grace period: the runner's drain budget, which the environment shows in
+`status.computedDrainBudgetSeconds`, or `runner.terminationGracePeriodSeconds` when that is set. With the
+default settings the budget is 80 seconds, but the runner stops Claude at once: in the run against a real
+environment on 2026-12-02 the pod was gone four seconds after the account was removed.
+`runner.settings.drainWaitSeconds` and `runner.settings.deferShutdownMaxMinutes` set the runner's
+`--drain-wait-sec` and `--defer-shutdown-max-min` flags, and the operator adds them to the budget:
+`drainWaitSeconds` as it is, `deferShutdownMaxMinutes` as minutes plus at least 75 seconds. With either of
+them set, a removed person's session can go on for up to the budget after the removal. On-demand runners
+are stopped the same way, and have been since access lists were added in 0.4.0.
 
 **Rotate a fixed fleet's environment key after removing someone.** Every runner pod of a fixed fleet holds the
 environment key (`SecretOnRunners=True`), so any session that ran there could have copied it and could run a
