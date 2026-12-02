@@ -33,8 +33,10 @@ import (
 // this from the operator's distroless image, which has no shell.
 //
 // The check treats settings it cannot read as Enforce mode, so bad settings
-// are rejected here, before anything is written. Errors never name the
-// settings' ConfigMap.
+// are rejected here, before anything is written. The settings are written
+// before the check, so that the directory never holds a check without its
+// settings: a failed second write leaves at most settings, which nothing
+// runs. Errors never name the settings' ConfigMap.
 func InstallAccessCheck(dir, settingsJSON string, getenv func(string) string) error {
 	var s builders.AccessCheckSettings
 	if err := json.Unmarshal([]byte(settingsJSON), &s); err != nil {
@@ -52,10 +54,10 @@ func InstallAccessCheck(dir, settingsJSON string, getenv func(string) string) er
 	if err != nil {
 		return err
 	}
-	if err := installSelf(dir, builders.AccessCheckName); err != nil {
+	if err := writeFile(dir, builders.AccessCheckSettingsName, string(b)+"\n"); err != nil {
 		return err
 	}
-	return writeFile(dir, builders.AccessCheckSettingsName, string(b)+"\n")
+	return installSelf(dir, builders.AccessCheckName)
 }
 
 // IsAccessCheckCommand reports whether the binary was started under the name
