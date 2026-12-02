@@ -17,8 +17,10 @@ limitations under the License.
 package accesscheck
 
 import (
+	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -39,6 +41,7 @@ const (
 
 	lineIdentity = "Access check failed: this session's identity could not be verified on this self-hosted environment"
 	lineNoCheck  = "Access check failed: this self-hosted environment could not check its access list just now; try again"
+	lineBusy     = "Access check failed: this runner is busy with another person's session; your session is retried on another runner"
 	lineBobNotOn = "Access denied: account " + bob + " is not on this self-hosted environment's access list; ask the environment's administrators to add this account ID"
 )
 
@@ -212,17 +215,39 @@ func TestCheck(t *testing.T) {
 		{name: "13 stored lock of an agent session, Audit", audit: true,
 			f:      fakes{claims: agentClaims, list: onList, stored: storedLock("", false), runnerStart: sameLife},
 			action: Start, result: resultAudit, identity: agentID, lock: &lockWant{"", false}, judged: true},
-		{name: "14 stored lock of another account, Enforce",
-			f:      fakes{claims: userClaims(alice), list: onList, stored: storedLock(bob, false)},
-			action: Hold, result: resultBeingReplaced, identity: aliceID, lock: &lockWant{alice, false}},
-		{name: "14 stored lock of another account, Audit", audit: true,
-			f:      fakes{claims: userClaims(alice), list: onList, stored: storedLock(bob, false)},
-			action: Hold, result: resultBeingReplaced, identity: aliceID, lock: &lockWant{alice, false}},
-		{name: "14 stored lock of an agent session, user session, Enforce",
-			f:      fakes{claims: userClaims(alice), list: onList, stored: storedLock("", false)},
-			action: Hold, result: resultBeingReplaced, identity: aliceID, lock: &lockWant{alice, false}},
+		{name: "14 stored lock of another account, same runner life, Enforce",
+			f:      fakes{claims: userClaims(alice), list: onList, stored: storedLock(bob, false), runnerStart: sameLife},
+			action: Fail, result: resultRunnerBusy, line: lineBusy, identity: aliceID, lock: &lockWant{alice, false}, judged: true},
+		{name: "14 stored lock of another account, same runner life, Audit", audit: true,
+			f:      fakes{claims: userClaims(alice), list: onList, stored: storedLock(bob, false), runnerStart: sameLife},
+			action: Fail, result: resultRunnerBusy, line: lineBusy, identity: aliceID, lock: &lockWant{alice, false}, judged: true},
+		{name: "14 stored lock of an agent session, user session, same runner life, Enforce",
+			f:      fakes{claims: userClaims(alice), list: onList, stored: storedLock("", false), runnerStart: sameLife},
+			action: Fail, result: resultRunnerBusy, line: lineBusy, identity: aliceID, lock: &lockWant{alice, false}, judged: true},
+		{name: "14 stored lock of another account written in this check's second",
+			f: fakes{claims: userClaims(alice), list: onList, runnerStartErr: errFake,
+				stored: &selfhostedv1alpha1.ClaudeRunnerLockSpec{PodName: pod.Name, AccountID: bob, CheckedAt: metav1.NewTime(now)}},
+			action: Fail, result: resultRunnerBusy, line: lineBusy, identity: aliceID, lock: &lockWant{alice, false}},
+		{name: "14 stored lock of another account, runner restarted since, Enforce",
+			f:      fakes{claims: userClaims(alice), list: onList, stored: storedLock(bob, false), runnerStart: restarted},
+			action: Hold, result: resultBeingReplaced, identity: aliceID, lock: &lockWant{alice, false}, judged: true},
+		{name: "14 stored lock of another account, runner restarted since, Audit", audit: true,
+			f:      fakes{claims: userClaims(alice), list: onList, stored: storedLock(bob, false), runnerStart: restarted},
+			action: Hold, result: resultBeingReplaced, identity: aliceID, lock: &lockWant{alice, false}, judged: true},
+		{name: "14 stored lock of another account, runner start unknown, Enforce",
+			f:      fakes{claims: userClaims(alice), list: onList, stored: storedLock(bob, false), runnerStartErr: errFake},
+			action: Hold, result: resultBeingReplaced, identity: aliceID, lock: &lockWant{alice, false}, judged: true},
+		{name: "14 stored lock of another account, runner start unknown, Audit", audit: true,
+			f:      fakes{claims: userClaims(alice), list: onList, stored: storedLock(bob, false), runnerStartErr: errFake},
+			action: Hold, result: resultBeingReplaced, identity: aliceID, lock: &lockWant{alice, false}, judged: true},
 		{name: "15 stored refusal of the same account, Enforce",
 			f:      fakes{claims: userClaims(alice), list: onList, stored: storedLock(alice, true)},
+			action: Hold, result: resultBeingReplaced, identity: aliceID, lock: &lockWant{alice, false}},
+		{name: "15 stored refusal of another account, same runner life, Enforce",
+			f:      fakes{claims: userClaims(alice), list: onList, stored: storedLock(bob, true), runnerStart: sameLife},
+			action: Hold, result: resultBeingReplaced, identity: aliceID, lock: &lockWant{alice, false}},
+		{name: "15 stored refusal of another account, same runner life, Audit", audit: true,
+			f:      fakes{claims: userClaims(alice), list: onList, stored: storedLock(bob, true), runnerStart: sameLife},
 			action: Hold, result: resultBeingReplaced, identity: aliceID, lock: &lockWant{alice, false}},
 		{name: "16 refused, stored lock of the same refused account",
 			f:      fakes{claims: userClaims(bob), list: onList, stored: storedLock(bob, true)},
@@ -319,6 +344,23 @@ func TestCheck(t *testing.T) {
 				t.Fatalf("lock:\n got %+v\nwant %+v", f.wanted, want)
 			}
 		})
+	}
+}
+
+// TestRunnerBusyLineInDocs compares the busy line byte for byte with the one
+// the docs show, so that neither can change without the other.
+func TestRunnerBusyLineInDocs(t *testing.T) {
+	if lineRunnerBusy != lineBusy {
+		t.Fatalf("lineRunnerBusy is %q, want %q", lineRunnerBusy, lineBusy)
+	}
+	for _, doc := range []string{"../../docs/authorization.md", "../../TROUBLESHOOTING.md"} {
+		b, err := os.ReadFile(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Contains(b, []byte("`"+lineRunnerBusy+"`")) {
+			t.Errorf("%s does not show the line %q", doc, lineRunnerBusy)
+		}
 	}
 }
 

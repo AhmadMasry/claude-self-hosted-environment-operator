@@ -33,6 +33,7 @@ const (
 	lineIdentityFailed = "Access check failed: this session's identity could not be verified on this self-hosted environment"
 	lineCheckFailed    = "Access check failed: this self-hosted environment could not check its access list just now; try again"
 	LineReplaced       = "Access check failed: this runner is being replaced; the session is retried on another runner"
+	lineRunnerBusy     = "Access check failed: this runner is busy with another person's session; your session is retried on another runner"
 
 	deniedPrefix = "Access denied: "
 )
@@ -45,6 +46,7 @@ const (
 	resultIdentityFailed = "identity_failed"
 	resultCheckFailed    = "check_failed"
 	resultBeingReplaced  = "being_replaced"
+	resultRunnerBusy     = "runner_busy"
 )
 
 // PodIdentity names the runner pod the check runs in.
@@ -58,7 +60,8 @@ const (
 	Start Action = iota
 	// Refuse turns the session away with a verdict.
 	Refuse
-	// Fail does not start the session, for want of a verdict.
+	// Fail does not start the session, for want of a verdict, or because the
+	// runner is busy with another account's session.
 	Fail
 	// Hold waits, without starting Claude, for the pod to be replaced.
 	Hold
@@ -70,7 +73,7 @@ type Outcome struct {
 	// Line is what the person sees. It is empty for Start and Hold.
 	Line string
 	// Result is one of allowed, audit, refused, identity_failed,
-	// check_failed or being_replaced.
+	// check_failed, being_replaced or runner_busy.
 	Result string
 	// Identity is the verified identity; zero when it could not be verified.
 	Identity Identity
@@ -96,7 +99,8 @@ type Deps struct {
 // access list, records the verdict in the pod's lock, and compares the lock
 // stored with the one wanted. A pod runs Claude only for the account in its
 // lock, never after it has refused a session, and only in the runner life
-// that wrote the lock (judgeRunnerLife).
+// that wrote the lock (judgeRunnerLife). A session of another account fails at
+// once while the runner that wrote the lock still runs (judgeOtherAccount).
 func Check(ctx context.Context, s builders.AccessCheckSettings, pod PodIdentity, d Deps) Outcome {
 	data, err := d.Decode(ctx)
 	if err != nil {
@@ -131,8 +135,13 @@ func Check(ctx context.Context, s builders.AccessCheckSettings, pod PodIdentity,
 	if refused {
 		return Outcome{Action: Refuse, Line: deniedPrefix + decision.Message, Result: resultRefused, Identity: id}
 	}
-	if stored.Refused || stored.AccountID != id.AccountID {
+	// A pod that has refused a session is replaced, whatever account the lock
+	// names, so that comes before the account.
+	if stored.Refused {
 		return Outcome{Action: Hold, Result: resultBeingReplaced, Identity: id}
+	}
+	if stored.AccountID != id.AccountID {
+		return judgeOtherAccount(id, stored, checkedAt, d)
 	}
 	if out, judged := judgeRunnerLife(s, id, stored, checkedAt, d); judged {
 		return out
@@ -156,20 +165,46 @@ func Check(ctx context.Context, s builders.AccessCheckSettings, pod PodIdentity,
 // session and Audit mode does. judged is false when the session may start.
 func judgeRunnerLife(s builders.AccessCheckSettings, id Identity, stored selfhostedv1alpha1.ClaudeRunnerLockSpec,
 	checkedAt time.Time, d Deps) (out Outcome, judged bool) {
-	lockedAt := stored.CheckedAt.Truncate(time.Second)
-	if !lockedAt.Before(checkedAt.Truncate(time.Second)) {
-		return Outcome{}, false
-	}
-	started, err := d.RunnerStart()
+	wrote, err := runnerWroteLock(stored, checkedAt, d)
 	switch {
 	case err != nil && s.Audit:
 		return Outcome{}, false
 	case err != nil:
 		return Outcome{Action: Fail, Line: lineCheckFailed, Result: resultCheckFailed, Identity: id}, true
-	case started.Truncate(time.Second).After(lockedAt):
+	case !wrote:
 		return Outcome{Action: Hold, Result: resultBeingReplaced, Identity: id}, true
 	}
 	return Outcome{}, false
+}
+
+// judgeOtherAccount decides on a session of another account than the one in
+// the pod's lock, which records no refusal. While the runner that wrote the
+// lock still runs, it serves that account, and the operator does not replace
+// the pod, so the session fails at once, in either mode. A runner restarted
+// since is in a pod about to be replaced, so the session is held. When the
+// runner's start cannot be read, the two cannot be told apart and the session
+// is held, which never starts Claude.
+func judgeOtherAccount(id Identity, stored selfhostedv1alpha1.ClaudeRunnerLockSpec, checkedAt time.Time, d Deps) Outcome {
+	if wrote, err := runnerWroteLock(stored, checkedAt, d); err == nil && wrote {
+		return Outcome{Action: Fail, Line: lineRunnerBusy, Result: resultRunnerBusy, Identity: id}
+	}
+	return Outcome{Action: Hold, Result: resultBeingReplaced, Identity: id}
+}
+
+// runnerWroteLock reports whether the runner that started this check is the
+// one that wrote the stored lock: it started in or before the lock's second.
+// A lock from this check's own second needs no runner start; err is set when
+// the start was needed and could not be read.
+func runnerWroteLock(stored selfhostedv1alpha1.ClaudeRunnerLockSpec, checkedAt time.Time, d Deps) (bool, error) {
+	lockedAt := stored.CheckedAt.Truncate(time.Second)
+	if !lockedAt.Before(checkedAt.Truncate(time.Second)) {
+		return true, nil
+	}
+	started, err := d.RunnerStart()
+	if err != nil {
+		return false, err
+	}
+	return !started.Truncate(time.Second).After(lockedAt), nil
 }
 
 // notChecked is the outcome when the list or the lock could not be read or

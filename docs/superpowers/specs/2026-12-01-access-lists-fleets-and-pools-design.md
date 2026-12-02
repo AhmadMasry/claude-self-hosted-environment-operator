@@ -166,17 +166,22 @@ What the check prints. "Access denied" is used only for a verdict:
 | List missing (no ConfigMap or key) | refused | starts | `Access denied: this self-hosted environment's access list is unavailable, ...` |
 | Token not verified, or claims wrong | not started | not started | `Access check failed: this session's identity could not be verified on this self-hosted environment` |
 | List or lock could not be read or written | not started | starts | `Access check failed: this self-hosted environment could not check its access list just now; try again` |
-| Pod's lock names another account, or is a refusal, or was written before this runner started | held, then not started | same | `Access check failed: this runner is being replaced; the session is retried on another runner` |
-| Pod's lock was written by an earlier check and this runner's start time cannot be read | not started | starts | `Access check failed: this self-hosted environment could not check its access list just now; try again` |
+| Pod's lock is a refusal, or was written before this runner started, or names another account and this runner's start time cannot be read | held, then not started | same | `Access check failed: this runner is being replaced; the session is retried on another runner` |
+| Pod's lock names another account, and the runner that wrote it is still running | not started | not started | `Access check failed: this runner is busy with another person's session; your session is retried on another runner` |
+| Pod's lock of the same account was written by an earlier check and this runner's start time cannot be read | not started | starts | `Access check failed: this self-hosted environment could not check its access list just now; try again` |
 
 The first three lines are the existing messages of `internal/authz`, unchanged.
 
 The `held` row is the first rule of section 3. When the check finds that its pod already has a lock
-for another account, or a lock that records a refusal, or a lock written before the runner that
-started this check was itself started, the pod is one the operator is about to replace. The check
-then waits, without starting Claude, for the pod to be deleted: the runner hands the session back and
-Anthropic gives it to another runner, with no failure shown. If the pod is still there after 60
-seconds, the check fails with the line above.
+that records a refusal, or a lock written before the runner that started this check was itself
+started, the pod is one the operator is about to replace. The check then waits, without starting
+Claude, for the pod to be deleted: the runner hands the session back and Anthropic gives it to
+another runner, with no failure shown. If the pod is still there after 60 seconds, the check fails
+with the line above. A lock for another account that the runner of this check wrote itself means
+that runner still serves that account (with `runner.capacity` above 1), and the operator does not
+replace the pod while it does: the check fails the session at once with the `busy` line, in both
+modes, and leaves the lock as it is (diagnostic result `runner_busy`). When the runner's start cannot be
+read, the two cases cannot be told apart and the session is held.
 
 "Started before" is one runner life per lock. The runner's start is that of the container's first
 process (PID 1, the runner or the init that started it): field 22 of `/proc/1/stat`, in clock ticks
@@ -684,3 +689,4 @@ text; this list says what changed and why, for review.
 | 4.1, 4.2, 4.6, 7 | One runner life per lock: the check holds a session whose runner was started after the stored lock's `checkedAt` (from `/proc/1/stat` and `btime`, in whole seconds), in both modes; when that start cannot be read, Enforce does not start the session and Audit does | A session of the same account that reached a fleet runner the kubelet had restarted started, and the operator's delete then interrupted it; it also ran in a pod an earlier session had used |
 | 4.6 | A fleet pod whose runner has exited is deleted only once the restarted runner container is running and ready, or waiting; while it is terminated, or running and not ready, nothing is done and the readiness change reconciles the environment again | Measured on 2026-12-02: the runner installs its SIGTERM handler when it registers, 0.55 to 0.69 seconds after the container starts, and the kernel drops a signal sent to a first process without a handler. The delete that followed the exit at once reached the restarted runner before that, so the runner stayed registered for the pod's termination grace period, took a queued session, and the session failed and waited five minutes or more for Anthropic's retry. The readiness probe on `/healthz` answers from the same moment as the handler |
 | 4.6 | The readiness wait was run against a real environment on 2026-12-02, with Anthropic's runner on kind, a one-pod protected fleet in Enforce mode and three sessions queued | All three sessions were served; none failed and none showed `this runner is being replaced`. Each time the restarted runner took the next waiting session about half a second after it registered, the check held it, the operator deleted the pod 10 to 11 seconds after the runner had restarted, and the runner handed the session back within half a second of the stop signal. The fresh pod's runner took the session 3 to 4 seconds after the hand-back, and the session started about 21 seconds after the previous runner had exited. In one of the starts the runner needed 1.7 seconds before it could act on a stop signal, against about 0.5 seconds in the others |
+| 4.1 | A session of another account than the lock's, in the runner life that wrote the lock, fails at once with `Access check failed: this runner is busy with another person's session; your session is retried on another runner` (diagnostic result `runner_busy`), in both modes; it is held only when the runner was restarted since the lock or its start cannot be read | With `runner.capacity` above 1 the operator deletes nothing while the lock's account is served, so the held session waited the full 60 seconds and then failed with a line that said the runner was being replaced, which it was not |

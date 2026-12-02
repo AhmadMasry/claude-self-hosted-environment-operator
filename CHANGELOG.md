@@ -9,6 +9,11 @@ All notable changes to this project are recorded here. The format follows
 
 - `make lint` also lints the kind suite (`test/e2e`) and the chart contract test (`test/chart`), which build
   only with the `e2e` and `chart` tags and were skipped before.
+- A session that reached a runner busy with another account's session (a pod that runs the access check,
+  with `runner.capacity` above 1) waited 60 seconds and then failed with `this runner is being replaced`,
+  which it was not. It now fails at once with `Access check failed: this runner is busy with another
+  person's session; your session is retried on another runner`, in Enforce and Audit mode alike, and the
+  runner container's log says `result=runner_busy`. Anthropic retries the session on another runner.
 
 ### Fixed
 

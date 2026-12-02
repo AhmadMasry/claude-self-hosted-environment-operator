@@ -188,6 +188,9 @@ func environ(dir string) []string {
 	return []string{"PATH=" + os.Getenv("PATH"), "CLAUDE_RUNNER_CLAUDE_BIN=" + filepath.Join(dir, "claude")}
 }
 
+// sessionArgs are the arguments the runner passes in the tests: --print hello.
+func sessionArgs() []string { return []string{"--print", "hello"} }
+
 // runIn runs the check inside the test. Only for scenes that do not hand
 // over: a hand-over would replace the test binary.
 func runIn(t *testing.T, dir string, adjust func(*runner)) (int, string) {
@@ -200,7 +203,7 @@ func runIn(t *testing.T, dir string, adjust func(*runner)) (int, string) {
 		adjust(&r)
 	}
 	var stderr bytes.Buffer
-	code := r.run([]string{"--print", "hello"}, environ(dir), &stderr)
+	code := r.run(sessionArgs(), environ(dir), &stderr)
 	return code, stderr.String()
 }
 
@@ -208,7 +211,7 @@ func runIn(t *testing.T, dir string, adjust func(*runner)) (int, string) {
 // with the arguments --print hello.
 func runOut(t *testing.T, dir string, setup func(*exec.Cmd)) (code int, stdout, stderr string) {
 	t.Helper()
-	cmd := exec.Command(os.Args[0], "--print", "hello")
+	cmd := exec.Command(os.Args[0], sessionArgs()...)
 	cmd.Env = append(environ(dir), helperEnv+"="+dir)
 	var out, errOut bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errOut
@@ -360,7 +363,7 @@ func TestRunResolvesClaude(t *testing.T) {
 					t.Fatal(err)
 				}
 				var errOut bytes.Buffer
-				code = r.run([]string{"--print", "hello"}, env, &errOut)
+				code = r.run(sessionArgs(), env, &errOut)
 				stderr = errOut.String()
 			}
 			if code != tc.wantCode || stdout != tc.wantStdout || stderr != tc.wantStderr {
@@ -430,7 +433,7 @@ func TestRunDoesNotStart(t *testing.T) {
 
 func TestRunHold(t *testing.T) {
 	t.Run("holds, then fails with the replaced line", func(t *testing.T) {
-		dir := scene{claims: userClaims(alice), list: bothOn, stored: bob}.build(t)
+		dir := scene{claims: userClaims(alice), list: bothOn, stored: bob, restarted: true}.build(t)
 		code, stderr := runIn(t, dir, nil)
 		if code != 1 || stderr != LineReplaced+"\n" {
 			t.Fatalf("exit %d, stderr %q", code, stderr)
@@ -454,7 +457,7 @@ func TestRunHold(t *testing.T) {
 	})
 
 	t.Run("ends the hold quietly on SIGTERM", func(t *testing.T) {
-		dir := scene{claims: userClaims(alice), list: bothOn, stored: bob}.build(t)
+		dir := scene{claims: userClaims(alice), list: bothOn, stored: bob, restarted: true}.build(t)
 		code, stderr := runIn(t, dir, func(r *runner) {
 			r.hold = time.Hour
 			r.notify = func(c chan<- os.Signal, sig ...os.Signal) {
@@ -470,6 +473,42 @@ func TestRunHold(t *testing.T) {
 			t.Fatalf("exit %d, stderr %q", code, stderr)
 		}
 	})
+}
+
+// TestRunBusy runs a session of another account in the runner life that wrote
+// the pod's lock: the check answers at once, without the hold, and starts
+// nothing.
+func TestRunBusy(t *testing.T) {
+	dir := scene{claims: userClaims(alice), list: bothOn, stored: bob}.build(t)
+	type result struct {
+		code   int
+		stderr string
+	}
+	r, err := sceneRunner(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A hold would last the hour; a start would replace the test binary.
+	r.hold = time.Hour
+	done := make(chan result, 1)
+	go func() {
+		var stderr bytes.Buffer
+		code := r.run(sessionArgs(), environ(dir), &stderr)
+		done <- result{code, stderr.String()}
+	}()
+	select {
+	case got := <-done:
+		if got.code != 1 || got.stderr != lineBusy+"\n" {
+			t.Fatalf("exit %d, stderr %q", got.code, got.stderr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the check held a session of another account in the runner that wrote the lock")
+	}
+	sum := sha256.Sum256([]byte(alice))
+	want := "access-check session=" + session + " account=" + hex.EncodeToString(sum[:])[:8] + " result=runner_busy\n"
+	if log := readContainerLog(t, dir); log != want {
+		t.Fatalf("diagnostic line %q, want %q", log, want)
+	}
 }
 
 func TestRunDiagnostic(t *testing.T) {
