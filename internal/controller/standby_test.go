@@ -68,6 +68,16 @@ func pokeRunner(ctx context.Context, key types.NamespacedName, value string) {
 	})).To(Succeed())
 }
 
+// startPrewarmed creates the runner the hook writes for a pre-warm request of
+// an environment without an access list: no session, no account, not standby.
+func startPrewarmed(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, order string) types.NamespacedName {
+	ExpectWithOffset(1, k8sClient.Create(ctx, hookWorkOrder(env, order))).To(Succeed())
+	r := ownedBy(runnerObj(env.Namespace, order), env)
+	r.Spec.SessionID = ""
+	ExpectWithOffset(1, k8sClient.Create(ctx, r)).To(Succeed())
+	return client.ObjectKeyFromObject(r)
+}
+
 func auditPool(ns string) *selfhostedv1alpha1.ClaudeEnvironment {
 	env := protectedPool(ns)
 	env.Spec.Authorization.Mode = selfhostedv1alpha1.AuthorizationAudit
@@ -241,12 +251,51 @@ var _ = Describe("ClaudeRunner controller and the locks of standby runners", fun
 		env := protectedPool(ns)
 		env.Spec.Authorization = nil
 		Expect(k8sClient.Create(ctx, env)).To(Succeed())
-		key := runUntilRunning(ctx, env, "order-old-prewarm", "")
+		// Without a list the hook writes a pre-warm request as a plain runner:
+		// no session, no account, not marked standby.
+		key := startPrewarmed(ctx, env, "order-old-prewarm")
+		Eventually(func() error { return k8sClient.Get(ctx, key, &corev1.Pod{}) }, timeout, interval).Should(Succeed())
+		setPodPhase(ctx, key, corev1.PodRunning, nil)
+		Eventually(runnerPhase(ctx, key), timeout, interval).Should(Equal(selfhostedv1alpha1.RunnerRunning))
+
+		updateEnv(ctx, client.ObjectKeyFromObject(env), func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Authorization = accessListSpec(selfhostedv1alpha1.AuthorizationEnforce)
+		})
+		msg := expectStopped(ctx, key)
+		Expect(msg).To(ContainSubstring("requested before the access list applied"))
+		Expect(msg).NotTo(ContainSubstring("no user account ID"))
+		Eventually(eventMessages(ctx, ns, selfhostedv1alpha1.ReasonUnauthorized), timeout, interval).
+			Should(ContainElement(ContainSubstring("requested before the access list applied")))
+	})
+
+	It("stops the runner of an agent session created before the list applied, as a session without an account", func() {
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, accessList(ns, alice))).To(Succeed())
+		env := protectedPool(ns)
+		env.Spec.Authorization = nil
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		key := runUntilRunning(ctx, env, "order-old-agent", "")
 
 		updateEnv(ctx, client.ObjectKeyFromObject(env), func(e *selfhostedv1alpha1.ClaudeEnvironment) {
 			e.Spec.Authorization = accessListSpec(selfhostedv1alpha1.AuthorizationEnforce)
 		})
 		Expect(expectStopped(ctx, key)).To(ContainSubstring("no user account ID"))
+	})
+
+	It("reports a pre-warmed runner created before the list applied in Audit mode, and starts it", func() {
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, accessList(ns, alice))).To(Succeed())
+		env := auditPool(ns)
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		// The hook marks a pre-warm request standby once the list is there; a
+		// plain one was written just before.
+		key := startPrewarmed(ctx, env, "order-audit-prewarm")
+
+		Eventually(func() error { return k8sClient.Get(ctx, key, &corev1.Pod{}) }, timeout, interval).Should(Succeed())
+		Eventually(eventMessages(ctx, ns, selfhostedv1alpha1.ReasonUnauthorizedAudit), timeout, interval).
+			Should(ContainElement(HaveSuffix("so its pod does not run the access check")))
+		Expect(eventMessages(ctx, ns, selfhostedv1alpha1.ReasonUnauthorizedAudit)()).
+			NotTo(ContainElement(ContainSubstring("no user account ID")))
 	})
 
 	It("retries when the list cannot be read", func() {

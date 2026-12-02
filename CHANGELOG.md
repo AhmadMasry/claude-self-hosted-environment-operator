@@ -11,6 +11,11 @@ All notable changes to this project are recorded here. The format follows
   check in Audit mode and has no lock, as `Failed` with reason `Unauthorized`. Audit mode can start a
   session whose lock could not be written, and that session kept running under `Enforce` for an account
   nobody had checked against the list. An idle pod stopped this way is replaced by a new pre-warmed one.
+- A runner that a warm pool pre-warmed before its environment got an access list is stopped in Enforce
+  mode with a message that names the reason: `this pre-warmed runner was requested before the access list
+  applied, so its pod does not run the access check; it was stopped so that it serves no session
+  unchecked`. It was stopped before too, but with the message of a session without a user account ID.
+  The Audit-mode event for such a runner carries the same reason.
 
 ## [0.6.0] - 2026-12-02
 

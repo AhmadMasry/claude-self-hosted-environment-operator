@@ -345,9 +345,18 @@ func (r *ClaudeRunnerReconciler) checkAccess(ctx context.Context, env *selfhoste
 	if !refused {
 		return ctrl.Result{}, false, nil
 	}
-	logf.FromContext(ctx).Info("Access list refuses the runner",
-		"accountID", redact.String(account), "podExists", runner.Status.PodName != "")
-	res, err = r.conclude(ctx, runner, selfhostedv1alpha1.ReasonUnauthorized, d.Message, metrics.OutcomeUnauthorized, true)
+	msg := d.Message
+	if prewarmedBeforeList(runner) {
+		// The list judged an empty account; the runner's own reason is that
+		// nothing checks the session it would serve.
+		msg = prewarmedBeforeListReason + "; it was stopped so that it serves no session unchecked"
+		logf.FromContext(ctx).Info("Stopping a pre-warmed runner requested before the access list applied",
+			"podExists", runner.Status.PodName != "")
+	} else {
+		logf.FromContext(ctx).Info("Access list refuses the runner",
+			"accountID", redact.String(account), "podExists", runner.Status.PodName != "")
+	}
+	res, err = r.conclude(ctx, runner, selfhostedv1alpha1.ReasonUnauthorized, msg, metrics.OutcomeUnauthorized, true)
 	return res, true, err
 }
 
@@ -364,6 +373,9 @@ func (r *ClaudeRunnerReconciler) auditAccess(ctx context.Context, env *selfhoste
 	switch {
 	case err != nil:
 		log.Error(err, "Failed to read the access list, audit mode starts the runner")
+	case !d.Allowed && prewarmedBeforeList(runner):
+		log.Info("Enforce mode would stop the pre-warmed runner requested before the access list applied, audit mode starts it")
+		r.Recorder.Event(runner, corev1.EventTypeWarning, selfhostedv1alpha1.ReasonUnauthorizedAudit, prewarmedBeforeListReason)
 	case !d.Allowed:
 		log.Info("Access list would refuse the runner, audit mode starts it")
 		r.Recorder.Event(runner, corev1.EventTypeWarning, selfhostedv1alpha1.ReasonUnauthorizedAudit, d.Message)

@@ -159,6 +159,20 @@ func (r *ClaudeRunnerReconciler) stopStandby(ctx context.Context, env *selfhoste
 	return res, true, err
 }
 
+// prewarmedBeforeListReason is why the list refuses a runner that
+// prewarmedBeforeList reports.
+const prewarmedBeforeListReason = "this pre-warmed runner was requested before the access list applied, so its pod does not run the access check"
+
+// prewarmedBeforeList reports whether the hook wrote runner for a pre-warm
+// request while its environment had no access list: no session and no
+// account, like a standby runner, but not marked as one, so its pod does not
+// run the access check and would serve whoever dispatches next. An agent
+// session has no account either, but it has a session.
+func prewarmedBeforeList(runner *selfhostedv1alpha1.ClaudeRunner) bool {
+	s := runner.Spec
+	return !s.Standby && !s.Refused && s.SessionID == "" && s.SessionUUID == "" && s.AccountID == ""
+}
+
 // refusalLockMessage says which session the access check refused, and for
 // which account. Both are IDs; an agent session has no account.
 func refusalLockMessage(lock *selfhostedv1alpha1.ClaudeRunnerLock) string {

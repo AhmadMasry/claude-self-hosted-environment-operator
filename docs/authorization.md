@@ -70,7 +70,10 @@ from selecting it: that part belongs to Anthropic.
    `; the check runs in the runner pods`, on a warm pool with `; the check runs in standby runner pods`.
    In Enforce mode, while a fixed fleet rolls out the check, the condition is `False` with reason
    `AccessCheckPending` and the message `<n> of <total> runner pods do not run the access check yet`; those
-   pods still serve every account. In Audit mode it stays `AccessListAudited`.
+   pods still serve every account. In Audit mode it stays `AccessListAudited`. On a warm pool, a runner that
+   was pre-warmed before the list applied does not run the check either: in Enforce mode it is stopped, as
+   `Failed` with reason `Unauthorized` and a message that says so, and replaced by a standby runner that
+   runs the check.
 
 Without `spec.authorization` nothing changes: every member of the organization can use the environment.
 
