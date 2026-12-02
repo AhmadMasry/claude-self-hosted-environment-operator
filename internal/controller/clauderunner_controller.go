@@ -168,10 +168,21 @@ func (r *ClaudeRunnerReconciler) reconcile(ctx context.Context, runner *selfhost
 		// terminal before it deletes its pod. A pass that reads such a runner
 		// from a cache that does not show that yet fails to store this outcome
 		// in conclude, and so counts and reports nothing. A pod being deleted
-		// needs no access stop.
+		// needs no access stop. A pod that started keeps its start time,
+		// and its spawn is observed once the outcome is stored, unless an
+		// earlier pass saw it running and observed it then.
 		runner.Status.PodName = runner.Name
-		return r.conclude(ctx, runner, selfhostedv1alpha1.ReasonPodLost,
-			fmt.Sprintf("runner pod %s was deleted before it finished", pod.Name), metrics.OutcomeFailed, false)
+		var observeSpawn func()
+		if ph.StartedAt != nil {
+			runner.Status.StartedAt = ph.StartedAt
+			if !wasRunning {
+				observeSpawn = func() {
+					metrics.ObserveSpawn(runner.Namespace, runner.Spec.EnvironmentRef.Name, spawnDuration(runner, pod, r.now()))
+				}
+			}
+		}
+		return r.concludeThen(ctx, runner, selfhostedv1alpha1.ReasonPodLost,
+			fmt.Sprintf("runner pod %s was deleted before it finished", pod.Name), metrics.OutcomeFailed, false, observeSpawn)
 	}
 	if hadPod && !ph.Phase.IsTerminal() && !runner.Spec.Refused && !runner.Spec.Standby {
 		// A session that is still running ends when its account leaves the
@@ -332,12 +343,23 @@ func (r *ClaudeRunnerReconciler) podFor(ctx context.Context, env *selfhostedv1al
 // it twice: every later pass sees a terminal runner. An outcome of
 // metrics.OutcomeFailed counts the failure alone.
 func (r *ClaudeRunnerReconciler) conclude(ctx context.Context, runner *selfhostedv1alpha1.ClaudeRunner, reason, msg, outcome string, deletePod bool) (ctrl.Result, error) {
+	return r.concludeThen(ctx, runner, reason, msg, outcome, deletePod, nil)
+}
+
+// concludeThen is conclude that also calls stored, when it is not nil, once
+// the outcome is stored and before it is counted, so a pass that loses the
+// update does not call it either.
+func (r *ClaudeRunnerReconciler) concludeThen(ctx context.Context, runner *selfhostedv1alpha1.ClaudeRunner, reason, msg, outcome string,
+	deletePod bool, stored func()) (ctrl.Result, error) {
 	r.markFailed(runner, reason, msg)
 	if err := r.Status().Update(ctx, runner); err != nil {
 		if apierrors.IsConflict(err) {
 			return ctrl.Result{RequeueAfter: time.Second}, nil
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
+	}
+	if stored != nil {
+		stored()
 	}
 	metrics.CountRunner(runner.Namespace, runner.Spec.EnvironmentRef.Name, metrics.OutcomeFailed)
 	if outcome != metrics.OutcomeFailed {
