@@ -94,6 +94,9 @@ const (
 	// ReasonUnauthorizedAudit is the event on a runner the access list would
 	// refuse, started because the mode is Audit.
 	ReasonUnauthorizedAudit = "UnauthorizedAudit"
+	// ReasonPodBuildFailed is the Warning event on a runner whose pod the
+	// operator could not build: a defect in the operator, retried with backoff.
+	ReasonPodBuildFailed = "PodBuildFailed"
 
 	LabelOrderID = "claude.cloudeng.ps/order-id"
 	// LabelRefusal marks the pod of a refused ClaudeRunner: it reports the

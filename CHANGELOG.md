@@ -62,6 +62,9 @@ All notable changes to this project are recorded here. The format follows
   environment stored with one that breaks the character rules stops getting status updates until the
   reference is corrected; see
   [upgrade](docs/upgrade.md#when-the-crd-schema-gets-stricter).
+- A ClaudeRunner whose pod the operator cannot build gets a Warning event `PodBuildFailed`, `could not build
+  the runner's pod: <error>`, instead of staying `Pending` with nothing on it that says why; no setting causes
+  it, it is a defect in the operator to report.
 - A failed delete of an object an environment no longer needs (an egress NetworkPolicy) is reported with
   the new reason `WorkloadDeleteFailed` instead of `WorkloadApplyFailed`, on `FleetAvailable` and the Warning
   event, and its message says `could not delete NetworkPolicy` instead of `could not apply NetworkPolicy`;

@@ -67,11 +67,22 @@ type ClaudeRunnerReconciler struct {
 	HookImage string
 	// Clock is the time source; nil means time.Now.
 	Clock Clock
+	// AccessCheck adds the access check to a standby runner's pod; nil means
+	// builders.WithAccessCheck.
+	AccessCheck func(*metav1.ObjectMeta, *corev1.PodSpec, *selfhostedv1alpha1.ClaudeEnvironment, string) error
 
 	mu sync.RWMutex // guards HookImage after construction
 }
 
 func (r *ClaudeRunnerReconciler) now() time.Time { return tick(r.Clock) }
+
+func (r *ClaudeRunnerReconciler) withAccessCheck(objMeta *metav1.ObjectMeta, spec *corev1.PodSpec,
+	env *selfhostedv1alpha1.ClaudeEnvironment, hookImage string) error {
+	if r.AccessCheck != nil {
+		return r.AccessCheck(objMeta, spec, env, hookImage)
+	}
+	return builders.WithAccessCheck(objMeta, spec, env, hookImage)
+}
 
 // SetHookImage replaces the hook image at runtime; tests use it.
 func (r *ClaudeRunnerReconciler) SetHookImage(image string) {
@@ -582,7 +593,12 @@ func (r *ClaudeRunnerReconciler) createPod(ctx context.Context, env *selfhostedv
 		// Keyed on the runner and the list, not on minIdle: a standby runner
 		// the hook let through unchecked never gets a pod without the check.
 		if runner.Spec.Standby && env.Spec.Authorization != nil {
-			if err := builders.WithAccessCheck(&pod.ObjectMeta, &pod.Spec, env, r.hookImage()); err != nil {
+			if err := r.withAccessCheck(&pod.ObjectMeta, &pod.Spec, env, r.hookImage()); err != nil {
+				// A defect in the operator, not a setting: say so on the runner,
+				// and retry with backoff rather than end it, since a replacement
+				// would fail the same way. The builder's error holds no argument.
+				err = fmt.Errorf("could not build the runner's pod: %w", err)
+				r.Recorder.Event(runner, corev1.EventTypeWarning, selfhostedv1alpha1.ReasonPodBuildFailed, err.Error())
 				return nil, err
 			}
 		}

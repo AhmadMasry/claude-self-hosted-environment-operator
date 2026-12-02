@@ -18,12 +18,14 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -437,6 +439,61 @@ func TestStopStandbyLeavesARunnerWhenTheEnvironmentNowAudits(t *testing.T) {
 	}
 	if len(rec.Events) != 0 {
 		t.Errorf("%d events, want none", len(rec.Events))
+	}
+}
+
+// A standby runner whose pod the operator cannot build gets a Warning event
+// and an error the manager retries; it stays as it was, with no pod.
+func TestStandbyPodBuildFailure(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := selfhostedv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	const ns, order = "standby-build-failure", "order-a"
+	ctx := context.Background()
+	env := protectedPool(ns)
+	env.UID = "env-uid"
+	runner := ownedBy(runnerObj(ns, order), env)
+	runner.Spec.Standby, runner.Spec.SessionID = true, ""
+	runner.Status = selfhostedv1alpha1.ClaudeRunnerStatus{Phase: selfhostedv1alpha1.RunnerPending,
+		Reason: selfhostedv1alpha1.ReasonWorkOrderMissing, Message: "waiting"}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&selfhostedv1alpha1.ClaudeRunner{}).
+		WithObjects(env, runner, hookWorkOrder(env, order)).Build()
+	rec := record.NewFakeRecorder(10)
+	// The real builder's error, as WithAccessCheck returns it.
+	const builderErr = "builders: the runner's arguments do not end with the wrapper's --exec-path and the extraArgs"
+	r := &ClaudeRunnerReconciler{Client: c, Reader: c, Scheme: scheme, Recorder: rec, HookImage: "operator:1",
+		AccessCheck: func(*metav1.ObjectMeta, *corev1.PodSpec, *selfhostedv1alpha1.ClaudeEnvironment, string) error {
+			return errors.New(builderErr)
+		}}
+	stored := &selfhostedv1alpha1.ClaudeRunner{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(runner), stored); err != nil {
+		t.Fatal(err)
+	}
+	before := stored.Status.DeepCopy()
+
+	_, err := r.reconcile(ctx, stored)
+	const want = "could not build the runner's pod: builders: the runner's arguments do not end with the wrapper's --exec-path and the extraArgs"
+	if err == nil || err.Error() != want {
+		t.Fatalf("reconcile error %v, want %q", err, want)
+	}
+	if got := drainEvents(rec); len(got) != 1 || got[0] != corev1.EventTypeWarning+" "+selfhostedv1alpha1.ReasonPodBuildFailed+" "+want {
+		t.Errorf("events %q, want one Warning PodBuildFailed %q", got, want)
+	}
+	if err := c.Get(ctx, client.ObjectKey{Namespace: ns, Name: order}, &corev1.Pod{}); !apierrors.IsNotFound(err) {
+		t.Errorf("pod get: %v, want NotFound", err)
+	}
+	if !equality.Semantic.DeepEqual(before, &stored.Status) {
+		t.Errorf("status changed: %+v, was %+v", stored.Status, *before)
+	}
+	for _, outcome := range []string{metrics.OutcomeCreated, metrics.OutcomeSucceeded, metrics.OutcomeFailed,
+		metrics.OutcomeSpawnTimeout, metrics.OutcomeUnauthorized} {
+		if got := metricstest.RunnersTotal(ns, env.Name, outcome); got != 0 {
+			t.Errorf("%s counted %v times", outcome, got)
+		}
 	}
 }
 
