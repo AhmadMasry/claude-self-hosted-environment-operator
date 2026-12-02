@@ -38,6 +38,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
@@ -716,18 +717,18 @@ func (r *ClaudeEnvironmentReconciler) reconcileFixed(ctx context.Context, env *s
 	return ctrl.Result{RequeueAfter: resyncPeriod}, nil
 }
 
-// uncheckedRunnerPods counts the environment's runner pods that are not being
+// uncheckedRunnerPods counts the environment's fleet pods that are not being
 // deleted, and those of them that do not run the access check with the
 // environment's current settings: for instance the pods of a rollout still
 // under way, which serve every account, or run the check in Audit mode or
-// against another list.
+// against another list. The pod of a ClaudeRunner is not a fleet pod.
 func (r *ClaudeEnvironmentReconciler) uncheckedRunnerPods(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment) (unchecked, total int, err error) {
 	pods := &corev1.PodList{}
 	if err := r.List(ctx, pods, client.InNamespace(env.Namespace), client.MatchingLabels(builders.RunnerSelectorLabels(env))); err != nil {
 		return 0, 0, err
 	}
 	for i := range pods.Items {
-		if !pods.Items[i].DeletionTimestamp.IsZero() {
+		if !pods.Items[i].DeletionTimestamp.IsZero() || controlledByRunner(&pods.Items[i]) {
 			continue
 		}
 		total++
@@ -736,6 +737,16 @@ func (r *ClaudeEnvironmentReconciler) uncheckedRunnerPods(ctx context.Context, e
 		}
 	}
 	return unchecked, total, nil
+}
+
+// controlledByRunner reports whether a ClaudeRunner controls pod. Such a pod
+// carries the same runner labels as a fleet pod, for instance the standby pod
+// a warm pool leaves when its environment becomes a fixed fleet, but it is
+// that runner's pod: the ClaudeRunner controller handles it.
+func controlledByRunner(pod *corev1.Pod) bool {
+	owner := metav1.GetControllerOf(pod)
+	return owner != nil && owner.Kind == "ClaudeRunner" &&
+		schema.FromAPIVersionAndKind(owner.APIVersion, owner.Kind).Group == selfhostedv1alpha1.GroupVersion.Group
 }
 
 func (r *ClaudeEnvironmentReconciler) reconcileOnDemand(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass, secret *corev1.Secret) (ctrl.Result, error) {

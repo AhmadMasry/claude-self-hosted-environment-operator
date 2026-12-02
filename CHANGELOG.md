@@ -16,6 +16,11 @@ All notable changes to this project are recorded here. The format follows
   applied, so its pod does not run the access check; it was stopped so that it serves no session
   unchecked`. It was stopped before too, but with the message of a session without a user account ID.
   The Audit-mode event for such a runner carries the same reason.
+- An environment switched from `onDemand` to a protected fixed fleet while runner pods of its
+  ClaudeRunners were still running treated those pods as fleet pods. The environment controller could
+  delete a finished standby pod before the ClaudeRunner controller had recorded the runner's outcome,
+  reported a refusal on the environment that the ClaudeRunner controller also reported, and counted the
+  pods in `AccessCheckPending`. A pod a ClaudeRunner controls is now left to the ClaudeRunner controller.
 
 ### Docs
 

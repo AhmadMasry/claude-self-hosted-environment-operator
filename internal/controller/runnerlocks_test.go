@@ -157,6 +157,25 @@ func fleetLock(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, p
 	return lock
 }
 
+// leftoverStandbyPod creates a runner pod of env controlled by a ClaudeRunner
+// (one that does not exist, so that only the environment controller acts),
+// as a warm pool leaves one behind when the environment becomes a fixed fleet.
+// checked pods carry the access-check label.
+func leftoverStandbyPod(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, name string, checked bool) *corev1.Pod {
+	labels := builders.RunnerSelectorLabels(env)
+	if checked {
+		labels[selfhostedv1alpha1.LabelAccessCheck] = "true"
+	}
+	pod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: env.Namespace, Labels: labels,
+			OwnerReferences: []metav1.OwnerReference{{APIVersion: selfhostedv1alpha1.GroupVersion.String(), Kind: "ClaudeRunner",
+				Name: name, UID: "00000000-0000-4000-8000-0000000000aa", Controller: new(true)}}},
+		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: builders.RunnerContainerName, Image: runnerImage}}},
+	}
+	ExpectWithOffset(1, k8sClient.Create(ctx, pod)).To(Succeed())
+	return pod
+}
+
 var _ = Describe("ClaudeEnvironment controller and the locks of fleet pods", func() {
 	ctx := context.Background()
 
@@ -260,6 +279,34 @@ var _ = Describe("ClaudeEnvironment controller and the locks of fleet pods", fun
 		poke(ctx, key, "1")
 		Consistently(eventCount(ctx, env.Namespace, selfhostedv1alpha1.ReasonUnauthorized), "2s", interval).Should(Equal(int32(1)))
 		Expect(unauthorized(env.Namespace)).To(Equal(1.0))
+	})
+
+	It("leaves a ClaudeRunner's pod to its runner: no replacement over a refusal lock, no event", func() {
+		env := protectedFleet(newNamespace(ctx))
+		key := startFleet(env)
+		t := now()
+		pod := leftoverStandbyPod(ctx, env, "platform-standby-a", true)
+		setRunnerState(ctx, pod, exitedAt(t.Add(20*time.Second)), 0)
+		lock := fleetLock(ctx, env, pod, pod.Name, bob, true, t)
+		poke(ctx, key, "1")
+		kept(pod)
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lock), &selfhostedv1alpha1.ClaudeRunnerLock{})).To(Succeed())
+		Expect(eventMessages(ctx, env.Namespace, selfhostedv1alpha1.ReasonUnauthorized)()).To(BeEmpty())
+		Expect(unauthorized(env.Namespace)).To(Equal(0.0))
+	})
+
+	It("leaves a ClaudeRunner's pod to its runner: no deletion over a refused account, no event", func() {
+		env := protectedFleet(newNamespace(ctx))
+		key := startFleet(env)
+		t := now()
+		pod := leftoverStandbyPod(ctx, env, "platform-standby-a", true)
+		setRunnerState(ctx, pod, runningSince(t.Add(-10*time.Second)), 0)
+		lock := fleetLock(ctx, env, pod, pod.Name, bob, false, t)
+		poke(ctx, key, "1")
+		kept(pod)
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lock), &selfhostedv1alpha1.ClaudeRunnerLock{})).To(Succeed())
+		Expect(eventMessages(ctx, env.Namespace, selfhostedv1alpha1.ReasonUnauthorized)()).To(BeEmpty())
+		Expect(unauthorized(env.Namespace)).To(Equal(0.0))
 	})
 
 	It("replaces a pod whose runner exited after serving a listed account", func() {

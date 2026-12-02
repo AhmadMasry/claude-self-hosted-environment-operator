@@ -75,7 +75,8 @@ func runnerGone(pod *corev1.Pod, lock *selfhostedv1alpha1.ClaudeRunnerLock) bool
 // exited since its lock was written is replaced, and a pod whose lock records
 // a started session for an account the list now refuses is deleted. A pod with
 // a refusal lock is left until its runner exits: the runner reports the
-// refusal to the session first.
+// refusal to the session first. A pod a ClaudeRunner controls is left to the
+// ClaudeRunner controller, and its lock is kept while the pod lives.
 func (r *ClaudeEnvironmentReconciler) reconcileLocks(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment) error {
 	locks := &selfhostedv1alpha1.ClaudeRunnerLockList{}
 	if err := r.List(ctx, locks, client.InNamespace(env.Namespace),
@@ -106,7 +107,7 @@ func (r *ClaudeEnvironmentReconciler) reconcileLocks(ctx context.Context, env *s
 			}
 			continue
 		}
-		if fleet && pod.DeletionTimestamp.IsZero() {
+		if fleet && pod.DeletionTimestamp.IsZero() && !controlledByRunner(pod) {
 			if err := r.actOnFleetLock(ctx, env, pod, lock); err != nil {
 				return err
 			}

@@ -333,6 +333,7 @@ refused.
 | Standby runner in a protected pool whose pod lacks the `access-check` label (started before the list applied), in Enforce mode | Runner ends Failed/`Unauthorized`, pod deleted | ClaudeRunner |
 | Fleet pod; its lock records a started session for an account that is not listed (Enforce) | Pod deleted | ClaudeEnvironment |
 | Fleet pod that has a lock, of either kind, and whose runner has exited since the lock was written: the runner container was started after the lock's `checkedAt`, or its last exit is not older than `checkedAt` | Pod deleted; the Deployment starts a fresh one | ClaudeEnvironment |
+| Runner pod of a fixed fleet's environment that a ClaudeRunner controls (left by a warm pool or on-demand mode before the switch to `fixed`) | Nothing from the ClaudeEnvironment controller: it is not a fleet pod, is not counted for `AccessCheckPending`, and its lock is kept while it lives. The ClaudeRunner controller handles it as above | ClaudeRunner |
 | Lock that matches no live runner pod by name and UID | Lock deleted (for a pod that is gone, the owner reference has normally done it) | ClaudeEnvironment |
 | Lock of an environment that no longer has an access list | Lock deleted | ClaudeEnvironment |
 
@@ -674,6 +675,7 @@ text; this list says what changed and why, for review.
 | 4.6 | "The runner has exited" is decided from the runner container's times in every state; a missing time keeps the pod | The kubelet reports state with a delay; a pod that still showed an earlier back-off when its lock appeared would have been deleted in the middle of a listed person's session |
 | 4.6 | On a pass that cannot read the list, an Enforce-mode fleet deletes no pod | The report of a delete needs the verdict, and the check in the pod cannot start a session without the list either |
 | 4.6 | The locks of an environment whose access list was removed are deleted | Nothing reads them any more |
+| 4.6, 4.8 | A runner pod that a ClaudeRunner controls is never a fleet pod: the ClaudeEnvironment controller neither deletes nor reports it, and `AccessCheckPending` does not count it | Such pods carry the fleet's selector labels. After a switch from `onDemand` to `fixed`, the environment controller deleted a finished standby pod before the ClaudeRunner controller had recorded its outcome, reported its refusal a second time, and counted it as a fleet pod without the check |
 | 4.8 | `AccessRestricted` is False with reason `AccessCheckPending` until the pods have been counted on that pass | A pass that stopped early, for example on a missing Secret, reported True while pods without the check were still serving |
 | 4.1 | The diagnostic line ends with `unrecorded=true` when Audit mode started a session without a lock | Section 9 asks for the missing record to show |
 | 4.7 | The `--lock-to-account` rule cannot see a variable set through `podTemplate` `envFrom` | CRD validation does not read ConfigMaps or Secrets; the docs say so |

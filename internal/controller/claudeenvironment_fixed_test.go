@@ -842,6 +842,18 @@ var _ = Describe("ClaudeEnvironment protected fixed fleet", func() {
 			HaveField("Message", HaveSuffix("; the check runs in the runner pods"))))
 	})
 
+	It("does not count a ClaudeRunner's pod left from a warm pool as a pod without the check", func() {
+		env := protectedFleet(newNamespace(ctx))
+		key := start(env)
+		fleetPod(ctx, env, "platform-runner-checked", true)
+		leftoverStandbyPod(ctx, env, "platform-standby-a", false)
+		poke(ctx, key, "1")
+		enforced := And(haveReason(metav1.ConditionTrue, selfhostedv1alpha1.ReasonAccessListEnforced),
+			HaveField("Message", HaveSuffix("; the check runs in the runner pods")))
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), timeout, interval).Should(enforced)
+		Consistently(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), 2*time.Second, interval).Should(enforced)
+	})
+
 	It("does not say refusals are shown in the session on a fixed fleet", func() {
 		env := protectedFleet(newNamespace(ctx))
 		env.Spec.Authorization.Refusal = selfhostedv1alpha1.RefusalInSession
