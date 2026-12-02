@@ -55,14 +55,41 @@ env names, `hookTimeoutSeconds` at least 15, IPv4 `egressCIDRs`). Kubernetes doe
 objects when a CRD changes: existing ClaudeEnvironments stay in place, keep reconciling and stay `Ready`.
 The new rules apply when an object is created or updated. With CRD validation ratcheting (on by default
 since Kubernetes 1.30) an update that leaves an offending field unchanged is still accepted; an update that
-touches it must satisfy the new rule. Fix such objects at your next edit; `kubectl apply --dry-run=server`
-shows the CEL message without changing anything.
+touches it must satisfy the new rule. On Kubernetes 1.30 to 1.32 the API server does not ratchet CEL rules
+(all of the above but `hookTimeoutSeconds`) on status updates: it refuses the operator's status updates of
+such an object, so its status and conditions stop updating until the field is fixed. Fix such objects at
+your next edit; `kubectl apply --dry-run=server` shows the CEL message without changing anything.
 
 **A missing `spec`.** The release after 0.6.0 makes `spec` required on a ClaudeEnvironment. Ratcheting does
 not cover a missing required field: an environment stored without `spec` keeps getting the operator's status
 updates and can be deleted, but any edit that does not add `spec`, such as a label or an annotation, is
 refused with `spec: Required value`. Such an environment never worked (the operator reported a missing
 Secret); delete it, or give it a complete `spec`.
+
+**ConfigMap references.** The release after 0.6.0 refuses a
+`spec.authorization.allowedAccountsFrom.configMapKeyRef` or `spec.runner.wrapperScript` whose `name` cannot
+be a ConfigMap's name (lower-case letters, digits, `-` and `.`, each part between dots starting and ending
+with a letter or digit, at most 253 characters) or whose `key` cannot be a key in a ConfigMap (letters,
+digits, `-`, `_` and `.`, at most 253 characters, not `.` and not starting with `..`). Such an environment
+never worked: with the access list it showed `AccessListMissing`, with the wrapper script its runner pods
+could not start. On Kubernetes 1.30 to 1.32 the API server applies the character rules, not the length
+limit, to status updates too: from the moment the CRD is upgraded the operator's status updates of an
+environment whose reference breaks them are refused. The operator keeps applying the
+environment's objects, but its status and conditions stop updating, and with them the events the operator
+sends when a status changes; events it sends directly still appear, and the manager logs the rule's message
+on every retry. Edits that leave the reference unchanged are still accepted. From Kubernetes 1.33 the status
+keeps updating, and only an edit that changes the reference to another value the rule refuses is refused.
+The remedy is to correct the reference: that edit is accepted on every version, and from then on the status
+updates again. List the affected environments before upgrading:
+
+    kubectl get claudeenvironments -A -o json | jq -r '
+        def name_ok: length <= 253
+          and test("^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$");
+        def key_ok: length <= 253 and test("^[-._a-zA-Z0-9]+$") and . != "." and (startswith("..") | not);
+        .items[] | select(any(.spec.authorization.allowedAccountsFrom.configMapKeyRef,
+              .spec.runner.wrapperScript | select(. != null);
+            (.name | name_ok | not) or (.key | key_ok | not)))
+        | "\(.metadata.namespace)/\(.metadata.name)"'
 
 **The exception: the name rules of the release after 0.6.0.** That release limits an environment's name to
 63 characters, and with `spec.fixed.persistentWorkspace` to 45 characters without a dot. These rules look
@@ -132,7 +159,9 @@ seconds; a fleet without an access list keeps its probe and does not roll for it
   `runner.settings.lockToAccount`, `--lock-to-account` in `runner.extraArgs` and
   `SELF_HOSTED_RUNNER_LOCK_TO_ACCOUNT` in `runner.env`. Kubernetes does not re-validate a stored object, so
   such an environment keeps running. From Kubernetes 1.30, validation ratcheting lets the API server accept
-  an update that leaves the `spec` unchanged, and the object is refused at its next `spec` edit with
+  an update that leaves the `spec` unchanged, except on 1.30 to 1.32 the operator's status updates, which
+  it refuses, so the environment's status and conditions stop updating; the object is refused at its next
+  `spec` edit with
   `authorization cannot be combined with --lock-to-account (...)`. On older clusters every update to it can
   be refused. Find them with:
 

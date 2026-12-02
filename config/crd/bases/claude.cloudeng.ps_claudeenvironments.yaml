@@ -82,11 +82,24 @@ spec:
                           ConfigMap or key allows nobody.
                         properties:
                           key:
+                            maxLength: 253
                             minLength: 1
                             type: string
+                            x-kubernetes-validations:
+                            - message: 'key must be a ConfigMap key: letters, digits,
+                                ''-'', ''_'' and ''.''; it must not be ''.'' and must
+                                not start with ''..'''
+                              rule: self.matches('^[-._a-zA-Z0-9]+$') && self != '.'
+                                && !self.startsWith('..')
                           name:
+                            maxLength: 253
                             minLength: 1
                             type: string
+                            x-kubernetes-validations:
+                            - message: 'name must be a ConfigMap name: lower-case
+                                letters, digits, ''-'' and ''.'', each part between
+                                dots starting and ending with a letter or digit'
+                              rule: self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')
                         required:
                         - key
                         - name
@@ -7057,15 +7070,30 @@ spec:
                     minimum: 1
                     type: integer
                   wrapperScript:
-                    description: ConfigMapKeyRef names a ConfigMap and a key within
-                      it.
+                    description: |-
+                      ConfigMapKeyRef names a ConfigMap and a key within it. The rules are the
+                      ones Kubernetes applies to a ConfigMap's name and keys, so that a reference
+                      no ConfigMap could satisfy is refused when it is written.
                     properties:
                       key:
+                        maxLength: 253
                         minLength: 1
                         type: string
+                        x-kubernetes-validations:
+                        - message: 'key must be a ConfigMap key: letters, digits,
+                            ''-'', ''_'' and ''.''; it must not be ''.'' and must
+                            not start with ''..'''
+                          rule: self.matches('^[-._a-zA-Z0-9]+$') && self != '.' &&
+                            !self.startsWith('..')
                       name:
+                        maxLength: 253
                         minLength: 1
                         type: string
+                        x-kubernetes-validations:
+                        - message: 'name must be a ConfigMap name: lower-case letters,
+                            digits, ''-'' and ''.'', each part between dots starting
+                            and ending with a letter or digit'
+                          rule: self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')
                     required:
                     - key
                     - name

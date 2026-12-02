@@ -52,6 +52,16 @@ All notable changes to this project are recorded here. The format follows
   before, and the operator then reported a missing Secret. Such an environment never worked; one stored
   before the upgrade keeps getting its status updates and can be deleted, but any edit that does not add
   `spec`, such as a label or an annotation, is refused.
+- The API server rejects a ClaudeEnvironment whose `spec.authorization.allowedAccountsFrom.configMapKeyRef`
+  or `spec.runner.wrapperScript` has a `name` that cannot be a ConfigMap's name (lower-case letters, digits,
+  `-` and `.`, each part between dots starting and ending with a letter or digit) or a `key` that cannot be
+  a key in a ConfigMap (letters, digits, `-`, `_` and `.`, not `.` and not starting with `..`), with `name
+  must be a ConfigMap name: ...` or `key must be a ConfigMap key: ...`, and a name or key over 253
+  characters with the API server's `Too long` message. Such a reference never worked: the access list showed
+  `AccessListMissing`, the wrapper script's runner pods could not start. On Kubernetes 1.30 to 1.32 an
+  environment stored with one that breaks the character rules stops getting status updates until the
+  reference is corrected; see
+  [upgrade](docs/upgrade.md#when-the-crd-schema-gets-stricter).
 - A failed delete of an object an environment no longer needs (an egress NetworkPolicy) is reported with
   the new reason `WorkloadDeleteFailed` instead of `WorkloadApplyFailed`, on `FleetAvailable` and the Warning
   event, and its message says `could not delete NetworkPolicy` instead of `could not apply NetworkPolicy`;

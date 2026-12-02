@@ -38,11 +38,17 @@ type ConfigMapRef struct {
 	Name string `json:"name"`
 }
 
-// ConfigMapKeyRef names a ConfigMap and a key within it.
+// ConfigMapKeyRef names a ConfigMap and a key within it. The rules are the
+// ones Kubernetes applies to a ConfigMap's name and keys, so that a reference
+// no ConfigMap could satisfy is refused when it is written.
 type ConfigMapKeyRef struct {
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:XValidation:rule="self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')",message="name must be a ConfigMap name: lower-case letters, digits, '-' and '.', each part between dots starting and ending with a letter or digit"
 	Name string `json:"name"`
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:XValidation:rule="self.matches('^[-._a-zA-Z0-9]+$') && self != '.' && !self.startsWith('..')",message="key must be a ConfigMap key: letters, digits, '-', '_' and '.'; it must not be '.' and must not start with '..'"
 	Key string `json:"key"`
 }
 
