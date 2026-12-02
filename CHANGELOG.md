@@ -58,11 +58,6 @@ All notable changes to this project are recorded here. The format follows
   alerts keyed on `WorkloadApplyFailed` no longer see it. `WorkloadApplyFailed` means a failed apply.
 - `make lint` also lints the kind suite (`test/e2e`) and the chart contract test (`test/chart`), which build
   only with the `e2e` and `chart` tags and were skipped before.
-- A session that reached a runner busy with another account's session (a pod that runs the access check,
-  with `runner.capacity` above 1) waited 60 seconds and then failed with `this runner is being replaced`,
-  which it was not. It now fails at once with `Access check failed: this runner is busy with another
-  person's session; your session is retried on another runner`, in Enforce and Audit mode alike, and the
-  runner container's log says `result=runner_busy`. Anthropic retries the session on another runner.
 
 ### Fixed
 
@@ -79,6 +74,11 @@ All notable changes to this project are recorded here. The format follows
   the faster readiness probe described in the entry on it under Changed, three sessions queued behind a
   one-pod fleet were all served with no failure, each starting 10 to 12 seconds after the previous person's
   runner had exited.
+- A session that reached a runner busy with another account's session (a pod that runs the access check,
+  with `runner.capacity` above 1) waited 60 seconds and then failed with `this runner is being replaced`,
+  which it was not. It now fails at once with `Access check failed: this runner is busy with another
+  person's session; your session is retried on another runner`, in Enforce and Audit mode alike, and the
+  runner container's log says `result=runner_busy`. Anthropic retries the session on another runner.
 - A warm pool switched from `Audit` to `Enforce` now stops each standby runner whose pod runs the access
   check in Audit mode and has no lock, as `Failed` with reason `Unauthorized`. Audit mode can start a
   session whose lock could not be written, and that session kept running under `Enforce` for an account
