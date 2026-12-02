@@ -17,6 +17,17 @@ All notable changes to this project are recorded here. The format follows
   unchecked`. It was stopped before too, but with the message of a session without a user account ID.
   The Audit-mode event for such a runner carries the same reason.
 
+### Docs
+
+- The access check on fixed fleets and warm pools was run against a real Anthropic environment on
+  2026-12-02; `docs/authorization.md` records what was seen. It also showed a limit: a session queued
+  behind a busy protected fleet can be taken by the pod that is being replaced, where the check holds it
+  without starting Claude; the session then fails once or loses its runner and waits minutes for
+  Anthropic's retry.
+- The `runner-locks` admission policy and the installation of the CRDs were run once against the API servers
+  of Kubernetes 1.30 to 1.36 (envtest).
+- New limit in `docs/authorization.md`: keep `shareProcessNamespace` off on pods that run the access check.
+
 ## [0.6.0] - 2026-12-02
 
 The access check on fixed fleets and warm pools is tested on envtest and on kind with a stand-in runner. It

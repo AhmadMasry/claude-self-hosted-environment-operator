@@ -161,8 +161,20 @@ and takes whatever session is queued next. Neither tells the operator whose sess
 has taken it. So the check runs in the runner pod, in the runner pods of a protected fixed fleet and in the
 standby runner pods of a protected warm pool.
 
-As of 0.6.0 the check is tested on envtest and on kind with a stand-in runner. It has not been run against a
-real Anthropic environment yet.
+The check is tested on envtest and on kind with a stand-in runner, and it was run against a real Anthropic
+environment on 2026-12-02: a fixed fleet and a warm pool, each with an account off the list, on the list and
+removed during its session, with `runner.networkPolicy` enabled, under a cluster-wide install and under the
+chart's `rbac.namespaced=true`. What that run showed:
+
+- Anthropic's runner is the first process of its container, and it exits by itself when the sessions of its
+  account are over (`account workload drained`). That exit is what lets the operator replace a fleet pod.
+- A refused session failed with the `Access denied: ...` line as its reason, and the operator replaced the
+  fleet pod 16 seconds later. On a warm pool the standby runner ended `Failed` with reason `Unauthorized`.
+- Taking an account off the list marked the pod of its running session for deletion within the same second,
+  and the pod was gone four seconds later, on a fleet and on a pool. The next runner refused Anthropic's
+  retry of that session.
+- A session that waits in the queue while a fleet pod is being replaced can be delayed by minutes; see the
+  first entry under [Limits](#limits).
 
 How a session goes:
 
@@ -196,7 +208,8 @@ Two rules hold on every pod that runs the check:
   session it exits. The kubelet restarts the runner in the same pod about a second later, and the operator
   then deletes the pod; the Deployment starts a fresh one. A session the restarted runner takes in the
   meantime, even one of the same, listed account, is held by the check until the pod is gone, and Anthropic
-  then gives it to another runner; it is not started and then interrupted. The operator decides that the
+  then gives it to another runner; it is not started and then interrupted. That session is delayed, and it
+  can fail once first; see [Limits](#limits). The operator decides that the
   runner has exited from the runner container's start and exit times against the lock's `checkedAt`. A
   runner that fails before any lock exists has served nobody and is left to the kubelet's restart back-off,
   as without a list.
@@ -222,8 +235,9 @@ The person sees the check's last line under the failed session. "Access denied" 
 
 The `being_replaced` row is a pod the operator is about to replace. The check waits up to 60 seconds for the pod to be
 deleted, without starting Claude. If the pod goes, the runner hands the session back and Anthropic gives it
-to another runner with no failure shown; if it is still there, the session fails with that line. The check
-never prints the token, an email address or the name of the list's ConfigMap.
+to another runner with no failure shown; if it is still there, the session fails with that line. Against a
+real environment the pod was usually still there, and Anthropic retried the failed session about five
+minutes later. The check never prints the token, an email address or the name of the list's ConfigMap.
 
 It also writes one line per decision to the runner container's log, with the session ID, the first eight
 hex digits of the SHA-256 of the account ID, and the result (`allowed`, `audit`, `refused`,
@@ -461,6 +475,16 @@ Run in Audit mode until the events stop naming people who should have access, th
 
 ## Limits
 
+- **A session queued behind a busy fixed fleet can be delayed by minutes.** When a fleet pod's runner has
+  exited, the kubelet restarts it and the operator deletes the pod. Against a real environment that delete
+  reached the restarted runner in the first second of its life and the runner did not act on it: it stayed
+  registered until the end of the pod's termination grace period (80 seconds in the test) and took a waiting
+  session within a second. The check holds such a session and never starts Claude in that pod, so the access
+  rule holds. But the session then fails once with `this runner is being replaced`, or loses its runner when
+  the pod is killed, and waits for Anthropic's retry, which came after five minutes or more. With one
+  session waiting, the old pod and its replacement race for it; with two, the old pod takes one each time.
+  Until this is fixed, give a protected fleet enough `fixed.replicas` that sessions rarely queue. A warm
+  pool is not affected: a standby pod is never restarted.
 - **On a fixed fleet or a warm pool a refusal comes after a pod has taken the session.** The pod exists and
   the session's repository is cloned into it before the check runs; none of the refused person's code runs.
 - **Retries cannot be cut off on a fixed fleet or a warm pool.** On-demand mode ends them with the hook's exit
