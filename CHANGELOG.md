@@ -65,6 +65,10 @@ All notable changes to this project are recorded here. The format follows
 - A standby runner that refused a session and finished keeps its pod until its TTL; a pod read that failed
   for a moment made the operator take the runner for one it had stopped and delete that pod early. A read
   that fails for any reason other than "not found" is now retried, and nothing is deleted on that pass.
+- When the operator could not delete the runner ServiceAccount, Role or RoleBinding of an environment that
+  no longer needs them, it retried without saying why. It now sets `FleetAvailable` to `False` with reason
+  `WorkloadApplyFailed` and the message `could not delete <Kind>`, and emits a Warning event, as it does
+  for a failed apply.
 
 ### Docs
 

@@ -18,8 +18,11 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
+	"strings"
+	"testing"
 	"time"
 
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -34,10 +37,14 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	selfhostedv1alpha1 "github.com/AhmadMasry/claude-self-hosted-environment-operator/api/v1alpha1"
@@ -672,6 +679,51 @@ var _ = Describe("ClaudeEnvironment fixed mode", func() {
 })
 
 func mustQuantity(s string) resource.Quantity { return resource.MustParse(s) }
+
+func TestRunnerRBACDeleteFailureIsReported(t *testing.T) {
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, rbacv1.AddToScheme, selfhostedv1alpha1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The environment has no access list, so its runner Role is no longer
+	// needed; deleting it fails.
+	env := fixedEnv("rbac-delete-fails")
+	env.UID = "00000000-0000-4000-8000-0000000000ee"
+	role := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: builders.RunnerRBACName(env), Namespace: env.Namespace}}
+	if err := controllerutil.SetControllerReference(env, role, scheme); err != nil {
+		t.Fatal(err)
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(env, role).WithInterceptorFuncs(interceptor.Funcs{
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if _, ok := obj.(*rbacv1.Role); ok {
+				return apierrors.NewForbidden(rbacv1.Resource("roles"), obj.GetName(), errors.New("injected"))
+			}
+			return c.Delete(ctx, obj, opts...)
+		},
+	}).Build()
+	rec := record.NewFakeRecorder(10)
+	r := &ClaudeEnvironmentReconciler{Client: c, Reader: c, Scheme: scheme, Recorder: rec}
+	pass := newStatusPass(env)
+
+	if err := r.reconcileRunnerRBAC(context.Background(), env, pass); !apierrors.IsForbidden(err) {
+		t.Fatalf("reconcileRunnerRBAC = %v, want the failed delete", err)
+	}
+	want := "could not delete Role (Forbidden)"
+	if c := meta.FindStatusCondition(env.Status.Conditions, selfhostedv1alpha1.ConditionFleetAvailable); c == nil ||
+		c.Status != metav1.ConditionFalse || !strings.HasPrefix(c.Message, want) {
+		t.Errorf("FleetAvailable = %+v, want False with a message that starts %q", c, want)
+	}
+	close(rec.Events)
+	var events []string
+	for e := range rec.Events {
+		events = append(events, e)
+	}
+	if len(events) != 1 || !strings.HasPrefix(events[0], corev1.EventTypeWarning+" "+selfhostedv1alpha1.ReasonWorkloadApplyFailed+" "+want) {
+		t.Errorf("events = %q, want one Warning that names the Role", events)
+	}
+}
 
 // protectedFleet is a fixed fleet of two runners with an access list in
 // Enforce mode.

@@ -990,9 +990,12 @@ func (r *ClaudeEnvironmentReconciler) reconcileRunnerRBAC(ctx context.Context, e
 		return err
 	}
 	if !keep {
-		for _, obj := range []client.Object{&rbacv1.RoleBinding{ObjectMeta: om}, &rbacv1.Role{ObjectMeta: om}, &corev1.ServiceAccount{ObjectMeta: om}} {
-			if err := r.deleteIfOwned(ctx, env, obj); err != nil {
-				return err
+		for _, o := range []struct {
+			kind string
+			obj  client.Object
+		}{{"RoleBinding", &rbacv1.RoleBinding{ObjectMeta: om}}, {"Role", &rbacv1.Role{ObjectMeta: om}}, {"ServiceAccount", &corev1.ServiceAccount{ObjectMeta: om}}} {
+			if err := r.deleteIfOwned(ctx, env, o.obj); err != nil {
+				return r.deleteFailed(env, pass, o.kind, err)
 			}
 		}
 		return nil
@@ -1001,7 +1004,7 @@ func (r *ClaudeEnvironmentReconciler) reconcileRunnerRBAC(ctx context.Context, e
 	if sa := builders.RunnerServiceAccount(env); sa != nil {
 		objs = append([]client.Object{sa}, objs...)
 	} else if err := r.deleteIfOwned(ctx, env, &corev1.ServiceAccount{ObjectMeta: om}); err != nil {
-		return err
+		return r.deleteFailed(env, pass, "ServiceAccount", err)
 	}
 	for _, obj := range objs {
 		if err := r.apply(ctx, env, obj); err != nil {
@@ -1072,9 +1075,21 @@ func (r *ClaudeEnvironmentReconciler) deleteOrchestratorObjects(ctx context.Cont
 // API error only: the workload objects reference the Secret by name and never
 // hold its value.
 func (r *ClaudeEnvironmentReconciler) applyFailed(env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass, kind string, err error) error {
-	msg := fmt.Sprintf("could not apply %s: %s", kind, err.Error())
+	return r.workloadFailed(env, pass, "apply", kind, err)
+}
+
+// deleteFailed is applyFailed for an object of kind the environment no longer
+// needs and could not delete.
+func (r *ClaudeEnvironmentReconciler) deleteFailed(env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass, kind string, err error) error {
+	return r.workloadFailed(env, pass, "delete", kind, err)
+}
+
+// workloadFailed reports that the operator could not verb an object of kind,
+// on the FleetAvailable condition and in a Warning event, and returns err.
+func (r *ClaudeEnvironmentReconciler) workloadFailed(env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass, verb, kind string, err error) error {
+	msg := fmt.Sprintf("could not %s %s: %s", verb, kind, err.Error())
 	if reason := apierrors.ReasonForError(err); reason != metav1.StatusReasonUnknown {
-		msg = fmt.Sprintf("could not apply %s (%s): %s", kind, reason, err.Error())
+		msg = fmt.Sprintf("could not %s %s (%s): %s", verb, kind, reason, err.Error())
 	}
 	pass.set(selfhostedv1alpha1.ConditionFleetAvailable, metav1.ConditionFalse, selfhostedv1alpha1.ReasonWorkloadApplyFailed, msg)
 	r.Recorder.Event(env, corev1.EventTypeWarning, selfhostedv1alpha1.ReasonWorkloadApplyFailed, msg)
