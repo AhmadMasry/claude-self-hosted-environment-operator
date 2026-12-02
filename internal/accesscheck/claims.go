@@ -21,8 +21,10 @@ limitations under the License.
 package accesscheck
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"regexp"
 	"strings"
 )
@@ -41,14 +43,21 @@ type Identity struct {
 // tokenClaims holds the only claims the check reads. It has no field for an
 // email, so act.email is never decoded.
 type tokenClaims struct {
-	Iss       string `json:"iss"`
-	Role      string `json:"ccr:role"`
-	AccountID string `json:"ccr:account_id"`
-	SessionID string `json:"ccr:session_id"`
-	Act       *struct {
-		Sub string `json:"sub"`
-	} `json:"act"`
+	Iss       string
+	Role      string
+	AccountID string
+	SessionID string
+	Act       *actClaim
 }
+
+type actClaim struct {
+	Sub string
+}
+
+var (
+	errClaimsNotObject = errors.New("the token's claims are not a JSON object")
+	errClaimRepeated   = errors.New("the token repeats a claim the access check reads")
+)
 
 // ParseClaims checks the claims decode-token printed and returns the session's
 // identity. decode-token verifies only the signature and expiry, so the issuer,
@@ -56,8 +65,21 @@ type tokenClaims struct {
 // may hold an email.
 func ParseClaims(data []byte) (Identity, error) {
 	var c tokenClaims
-	if err := json.Unmarshal(data, &c); err != nil {
-		return Identity{}, errors.New("the token's claims are not a JSON object")
+	var act json.RawMessage
+	if err := readObject(data, map[string]any{
+		"iss":            &c.Iss,
+		"ccr:role":       &c.Role,
+		"ccr:account_id": &c.AccountID,
+		"ccr:session_id": &c.SessionID,
+		"act":            &act,
+	}); err != nil {
+		return Identity{}, err
+	}
+	if act != nil && string(act) != "null" {
+		c.Act = &actClaim{}
+		if err := readObject(act, map[string]any{"sub": &c.Act.Sub}); err != nil {
+			return Identity{}, err
+		}
 	}
 	switch {
 	case c.Iss != "ccr":
@@ -83,4 +105,49 @@ func ParseClaims(data []byte) (Identity, error) {
 		return Identity{}, errors.New("the token's account ID differs from its act.sub")
 	}
 	return Identity{AccountID: c.AccountID, SessionID: c.SessionID}, nil
+}
+
+// readObject reads one JSON object and decodes the value of each key named in
+// fields into its target. Keys match exactly, case included; any other key's
+// value is skipped without being decoded. A key of fields that appears twice
+// is an error, reported once the whole object has been read, so that input
+// that is not a JSON object is reported as such.
+func readObject(data []byte, fields map[string]any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if tok, err := dec.Token(); err != nil || tok != json.Delim('{') {
+		return errClaimsNotObject
+	}
+	seen := make(map[string]bool, len(fields))
+	repeated := false
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return errClaimsNotObject
+		}
+		key, _ := tok.(string)
+		var skip json.RawMessage
+		target, read := fields[key]
+		switch {
+		case !read:
+			target = &skip
+		case seen[key]:
+			repeated = true
+			target = &skip
+		default:
+			seen[key] = true
+		}
+		if err := dec.Decode(target); err != nil {
+			return errClaimsNotObject
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return errClaimsNotObject
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return errClaimsNotObject
+	}
+	if repeated {
+		return errClaimRepeated
+	}
+	return nil
 }

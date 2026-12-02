@@ -43,6 +43,11 @@ All notable changes to this project are recorded here. The format follows
   `serviceAccount`, which the operator's apply did not own, and read it back as the name. The operator now
   applies both fields with the same value, so removing the name clears both, and on its next pass it
   clears a ServiceAccount that earlier versions left in a fleet's pod template this way.
+- The access check read a token's claims without regard to case and kept the last of two equal keys, so
+  `ISS` counted as `iss` and a repeated `iss` was decided by its last value. It now reads `iss`,
+  `ccr:role`, `ccr:account_id`, `ccr:session_id`, `act` and `act.sub` by their exact names, ignores a key
+  in another case like any unknown key, and refuses a token that repeats one of them, as an identity that
+  could not be verified.
 
 ### Docs
 
