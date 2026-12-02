@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
@@ -105,6 +106,10 @@ func runnerStoppable(pod *corev1.Pod) bool {
 // a refusal lock is left until its runner exits: the runner reports the
 // refusal to the session first. A pod a ClaudeRunner controls is left to the
 // ClaudeRunner controller, and its lock is kept while the pod lives.
+//
+// A failure that concerns one lock or its pod does not hold back the others:
+// the pass goes on and returns every such failure, so it is retried. A failed
+// read of what all locks share (see sharedReadError) ends the pass at once.
 func (r *ClaudeEnvironmentReconciler) reconcileLocks(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment) error {
 	locks := &selfhostedv1alpha1.ClaudeRunnerLockList{}
 	if err := r.List(ctx, locks, client.InNamespace(env.Namespace),
@@ -126,22 +131,26 @@ func (r *ClaudeEnvironmentReconciler) reconcileLocks(ctx context.Context, env *s
 		byUID[pods.Items[i].UID] = &pods.Items[i]
 	}
 	fleet := env.Spec.Fixed != nil && builders.RunsAccessCheck(env)
+	var errs []error
 	for i := range locks.Items {
 		lock := &locks.Items[i]
 		pod := byUID[types.UID(lock.Name)]
-		if pod == nil || pod.Name != lock.Spec.PodName {
-			if err := r.removeOrphanLock(ctx, lock); err != nil {
-				return err
-			}
+		var err error
+		switch {
+		case pod == nil || pod.Name != lock.Spec.PodName:
+			err = r.removeOrphanLock(ctx, lock)
+		case fleet && pod.DeletionTimestamp.IsZero() && !controlledByRunner(pod):
+			err = r.actOnFleetLock(ctx, env, pod, lock)
+		}
+		if err == nil {
 			continue
 		}
-		if fleet && pod.DeletionTimestamp.IsZero() && !controlledByRunner(pod) {
-			if err := r.actOnFleetLock(ctx, env, pod, lock); err != nil {
-				return err
-			}
+		errs = append(errs, err)
+		if isSharedRead(err) {
+			break
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // removeUnlistedLocks removes the locks an environment without an access list
@@ -156,12 +165,13 @@ func (r *ClaudeEnvironmentReconciler) removeUnlistedLocks(ctx context.Context, e
 	if fresh.Spec.Authorization != nil {
 		return nil
 	}
+	var errs []error
 	for i := range locks {
 		if err := r.deleteLock(ctx, &locks[i], lockListRemoved); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // removeOrphanLock removes a lock that matches no runner pod of the

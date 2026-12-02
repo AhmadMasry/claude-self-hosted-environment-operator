@@ -57,6 +57,11 @@ All notable changes to this project are recorded here. The format follows
   started, the person saw `could not start Claude after the access check` while the runner container's log
   said only `result=allowed`. The check now writes a second line for the session, `result=start_failed`
   with the operating system's error text (for example `error="no such file or directory"`).
+- On a fixed fleet with an access list, one runner lock that could not be handled (a pod whose delete
+  failed, or whose cached copy was out of date, or a lock that could not be removed) put off every later
+  lock of the environment to the retried pass, including the pod of a person just taken off the list. The
+  operator now handles the other locks on the same pass and retries the failed ones. A list or an
+  environment that cannot be read still ends the pass at once.
 
 ### Docs
 

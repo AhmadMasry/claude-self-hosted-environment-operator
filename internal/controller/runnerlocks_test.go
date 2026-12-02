@@ -18,8 +18,11 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -32,8 +35,10 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	selfhostedv1alpha1 "github.com/AhmadMasry/claude-self-hosted-environment-operator/api/v1alpha1"
@@ -158,6 +163,97 @@ func TestDeleteLockLogsWhy(t *testing.T) {
 	if got := run(t, false, lockOrphaned); strings.Contains(got, "Removed") {
 		t.Errorf("a lock that was already gone is not reported removed: %s", got)
 	}
+}
+
+func TestReconcileLocksGoesOnPastOneLock(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := selfhostedv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	// setup makes a protected fleet with two pods whose locks name bob, whom
+	// the list refuses. The client fails the first pod delete when failDelete
+	// is set; the reader fails every access list read when failList is set and
+	// counts them.
+	setup := func(t *testing.T, ns string, failDelete, failList bool) (*ClaudeEnvironmentReconciler, client.Client, *atomic.Int32) {
+		t.Helper()
+		env := protectedFleet(ns)
+		checkedAt := metav1.NewTime(time.Now().Truncate(time.Second))
+		objs := make([]client.Object, 0, 6)
+		objs = append(objs, env, accessList(ns, alice))
+		for i, name := range []string{"platform-runner-a", "platform-runner-b"} {
+			uid := types.UID(fmt.Sprintf("00000000-0000-4000-8000-00000000000%d", i+1))
+			objs = append(objs,
+				&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, UID: uid, Labels: builders.RunnerSelectorLabels(env)}},
+				&selfhostedv1alpha1.ClaudeRunnerLock{ObjectMeta: metav1.ObjectMeta{Name: string(uid), Namespace: ns,
+					Labels: map[string]string{selfhostedv1alpha1.LabelEnvironment: env.Name}},
+					Spec: selfhostedv1alpha1.ClaudeRunnerLockSpec{PodName: name, AccountID: bob, SessionID: standbySession, CheckedAt: checkedAt}})
+		}
+		var deletes, listReads atomic.Int32
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objs...).WithInterceptorFuncs(interceptor.Funcs{
+			Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if _, ok := obj.(*corev1.Pod); ok && deletes.Add(1) == 1 && failDelete {
+					return apierrors.NewConflict(corev1.Resource("pods"), obj.GetName(), errors.New("injected stale pod"))
+				}
+				return c.Delete(ctx, obj, opts...)
+			},
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*corev1.ConfigMap); ok {
+					listReads.Add(1)
+					if failList {
+						return apierrors.NewServiceUnavailable("injected access list read failure")
+					}
+				}
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+		r := &ClaudeEnvironmentReconciler{Client: c, Reader: c, Scheme: scheme, Recorder: record.NewFakeRecorder(10)}
+		return r, c, &listReads
+	}
+	pods := func(t *testing.T, c client.Client, ns string) int {
+		t.Helper()
+		list := &corev1.PodList{}
+		if err := c.List(context.Background(), list, client.InNamespace(ns)); err != nil {
+			t.Fatal(err)
+		}
+		return len(list.Items)
+	}
+
+	t.Run("a failed pod delete does not keep the next pod", func(t *testing.T) {
+		const ns = "locks-one-fails"
+		r, c, _ := setup(t, ns, true, false)
+		env := &selfhostedv1alpha1.ClaudeEnvironment{}
+		if err := c.Get(context.Background(), types.NamespacedName{Name: envName, Namespace: ns}, env); err != nil {
+			t.Fatal(err)
+		}
+		err := r.reconcileLocks(context.Background(), env)
+		if !apierrors.IsConflict(err) {
+			t.Errorf("reconcileLocks = %v, want the conflict of the first delete", err)
+		}
+		if got := pods(t, c, ns); got != 1 {
+			t.Errorf("%d pods left, want 1: the second pod is deleted on the same pass", got)
+		}
+	})
+
+	t.Run("an unreadable list ends the pass at its first read", func(t *testing.T) {
+		const ns = "locks-list-fails"
+		r, c, listReads := setup(t, ns, false, true)
+		env := &selfhostedv1alpha1.ClaudeEnvironment{}
+		if err := c.Get(context.Background(), types.NamespacedName{Name: envName, Namespace: ns}, env); err != nil {
+			t.Fatal(err)
+		}
+		if err := r.reconcileLocks(context.Background(), env); !apierrors.IsServiceUnavailable(err) {
+			t.Errorf("reconcileLocks = %v, want the failed list read", err)
+		}
+		if got := listReads.Load(); got != 1 {
+			t.Errorf("%d access list reads, want 1", got)
+		}
+		if got := pods(t, c, ns); got != 2 {
+			t.Errorf("%d pods left, want 2", got)
+		}
+	})
 }
 
 // setRunnerState reports the runner container of pod in state, after restarts.

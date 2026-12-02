@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
@@ -41,29 +42,43 @@ import (
 // spec.authorization, so a refusal is confirmed against the environment as
 // the API server has it: nothing is stopped over a list the environment no
 // longer names. A list or an environment that cannot be read is an error,
-// never a verdict.
+// never a verdict, and a sharedReadError.
 func confirmRefusal(ctx context.Context, reader client.Reader, env *selfhostedv1alpha1.ClaudeEnvironment,
 	account string) (d authz.Decision, refused bool, err error) {
 	if !authz.Enforced(env) {
 		return authz.Decision{Allowed: true}, false, nil
 	}
 	if d, err = authz.Check(ctx, reader, env, account); err != nil {
-		return d, false, fmt.Errorf("read the access list: %w", err)
+		return d, false, sharedReadError{fmt.Errorf("read the access list: %w", err)}
 	}
 	if d.Allowed {
 		return d, false, nil
 	}
 	fresh := &selfhostedv1alpha1.ClaudeEnvironment{}
 	if err := reader.Get(ctx, client.ObjectKeyFromObject(env), fresh); err != nil {
-		return d, false, fmt.Errorf("confirm the environment before refusing: %w", err)
+		return d, false, sharedReadError{fmt.Errorf("confirm the environment before refusing: %w", err)}
 	}
 	if !authz.Enforced(fresh) {
 		return authz.Decision{Allowed: true}, false, nil
 	}
 	if d, err = authz.Check(ctx, reader, fresh, account); err != nil {
-		return d, false, fmt.Errorf("read the access list: %w", err)
+		return d, false, sharedReadError{fmt.Errorf("read the access list: %w", err)}
 	}
 	return d, !d.Allowed, nil
+}
+
+// sharedReadError is a failed read of what every lock of an environment
+// shares, the environment or its access list: every other lock would fail on
+// the same read, so the lock pass ends at once.
+type sharedReadError struct{ err error }
+
+func (e sharedReadError) Error() string { return e.err.Error() }
+func (e sharedReadError) Unwrap() error { return e.err }
+
+// isSharedRead reports whether err is, or wraps, a sharedReadError.
+func isSharedRead(err error) bool {
+	var s sharedReadError
+	return errors.As(err, &s)
 }
 
 // lockOf returns the lock of pod, or nil: the one named after its UID whose
