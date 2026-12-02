@@ -342,6 +342,9 @@ func TestWithAccessCheckUsesTheRunnerServiceAccount(t *testing.T) {
 		if spec.ServiceAccountName != testRunnerSA {
 			t.Errorf("service account: %q", spec.ServiceAccountName)
 		}
+		if spec.DeprecatedServiceAccount != testRunnerSA { //nolint:staticcheck // the alias must follow the name
+			t.Errorf("service account alias: %q", spec.DeprecatedServiceAccount) //nolint:staticcheck // as above
+		}
 	})
 	env := protectedFleet()
 	env.Spec.Runner.PodTemplate.ServiceAccountName = testRefusalSA

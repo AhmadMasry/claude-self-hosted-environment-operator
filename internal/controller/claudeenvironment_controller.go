@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -48,6 +49,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -670,7 +672,12 @@ func (r *ClaudeEnvironmentReconciler) reconcileFixed(ctx context.Context, env *s
 	var available bool
 	if env.Spec.Fixed.PersistentWorkspace != nil {
 		sts := builders.FixedStatefulSet(env, hash, builders.HostConfigKeys(env, configMaps))
-		if err := r.apply(ctx, env, sts); err != nil {
+		want := sts.Spec.Template.Spec.ServiceAccountName
+		err := r.apply(ctx, env, sts)
+		if err == nil {
+			err = r.clearLeftoverServiceAccount(ctx, sts, want, &sts.Spec.Template.Spec)
+		}
+		if err != nil {
 			env.Status.Fixed = nil
 			return ctrl.Result{}, r.applyFailed(env, pass, "StatefulSet", err)
 		}
@@ -684,13 +691,13 @@ func (r *ClaudeEnvironmentReconciler) reconcileFixed(ctx context.Context, env *s
 		if protected {
 			tpl := &dep.Spec.Template
 			builders.WithAccessCheck(&tpl.ObjectMeta, &tpl.Spec, env, r.hookImage())
-			// The API server copies serviceAccountName into its deprecated
-			// alias, which no apply then owns: left there, it would keep the
-			// runner ServiceAccount on the pods after the list is removed.
-			// Applying the alias too lets the next apply remove both.
-			tpl.Spec.DeprecatedServiceAccount = tpl.Spec.ServiceAccountName //nolint:staticcheck // see above
 		}
-		if err := r.apply(ctx, env, dep); err != nil {
+		want := dep.Spec.Template.Spec.ServiceAccountName
+		err := r.apply(ctx, env, dep)
+		if err == nil {
+			err = r.clearLeftoverServiceAccount(ctx, dep, want, &dep.Spec.Template.Spec)
+		}
+		if err != nil {
 			env.Status.Fixed = nil
 			return ctrl.Result{}, r.applyFailed(env, pass, "Deployment", err)
 		}
@@ -715,6 +722,64 @@ func (r *ClaudeEnvironmentReconciler) reconcileFixed(ctx context.Context, env *s
 		return ctrl.Result{}, err
 	}
 	return ctrl.Result{RequeueAfter: resyncPeriod}, nil
+}
+
+// leftoverServiceAccountPatch removes both the pod template's
+// serviceAccountName and its deprecated alias serviceAccount.
+var leftoverServiceAccountPatch = []byte(`{"spec":{"template":{"spec":{"serviceAccountName":null,"serviceAccount":null}}}}`)
+
+// clearLeftoverServiceAccount removes the ServiceAccount that a fleet
+// workload's pod template still names after an apply whose template, want,
+// names none. Earlier versions applied serviceAccountName without its
+// deprecated alias serviceAccount, which the API server fills in and no apply
+// owns. When the name was then removed from the environment, the alias stayed
+// and the API server read it back as the name, so the pods kept running as
+// that ServiceAccount. That state is told apart by its ownership: no field
+// manager owns either field. A name another manager set, kubectl or a GitOps
+// tool, is left alone. obj holds the apply's response and spec the spec of its
+// pod template.
+func (r *ClaudeEnvironmentReconciler) clearLeftoverServiceAccount(ctx context.Context, obj client.Object, want string, spec *corev1.PodSpec) error {
+	if want != "" || spec.ServiceAccountName == "" || templateServiceAccountOwned(obj.GetManagedFields()) {
+		return nil
+	}
+	left := spec.ServiceAccountName
+	if err := r.Patch(ctx, obj, client.RawPatch(types.MergePatchType, leftoverServiceAccountPatch),
+		client.FieldOwner(selfhostedv1alpha1.FieldOwner)); err != nil {
+		return fmt.Errorf("remove the ServiceAccount left in the pod template: %w", err)
+	}
+	logf.FromContext(ctx).Info("Removed a ServiceAccount the environment no longer names from the runner pod template",
+		"workload", obj.GetName(), "serviceAccount", left)
+	return nil
+}
+
+// templateServiceAccountOwned reports whether a field manager owns the pod
+// template's serviceAccountName or serviceAccount in a workload's managed
+// fields. An entry that cannot be read counts as owning them, so nothing is
+// removed on a guess.
+func templateServiceAccountOwned(entries []metav1.ManagedFieldsEntry) bool {
+	for _, e := range entries {
+		if e.FieldsV1 == nil {
+			continue
+		}
+		var fields struct {
+			Spec struct {
+				Template struct {
+					Spec map[string]json.RawMessage `json:"f:spec"`
+				} `json:"f:template"`
+			} `json:"f:spec"`
+		}
+		if err := json.Unmarshal(e.FieldsV1.GetRawBytes(), &fields); err != nil {
+			return true
+		}
+		spec := fields.Spec.Template.Spec
+		if _, ok := spec["f:serviceAccountName"]; ok {
+			return true
+		}
+		if _, ok := spec["f:serviceAccount"]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // uncheckedRunnerPods counts the environment's fleet pods that are not being

@@ -38,6 +38,7 @@ import (
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	selfhostedv1alpha1 "github.com/AhmadMasry/claude-self-hosted-environment-operator/api/v1alpha1"
 	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/builders"
@@ -277,6 +278,76 @@ var _ = Describe("ClaudeEnvironment fixed mode", func() {
 			corev1.VolumeMount{Name: hostConfigVolume, MountPath: builders.HostConfigMountPath + "/" + settingsKey, SubPath: settingsKey, ReadOnly: true},
 		))
 		Expect(dep.Spec.Template.Spec.Containers[0].VolumeMounts).NotTo(ContainElement(HaveField("MountPath", builders.HostConfigMountPath)))
+	})
+
+	namesNoServiceAccount := And(HaveField("Spec.ServiceAccountName", BeEmpty()), HaveField("Spec.DeprecatedServiceAccount", BeEmpty()))
+
+	It("removes the pod template's ServiceAccount from the fleet when the environment no longer names it", func() {
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, envSecret(ns, "environment-secret"))).To(Succeed())
+		env := fixedEnv(ns)
+		sa := "fleet-sa"
+		env.Spec.Runner.PodTemplate.ServiceAccountName = sa
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		key := client.ObjectKeyFromObject(env)
+		Eventually(fleetTemplate(ctx, ns), timeout, interval).Should(HaveField("Spec.ServiceAccountName", sa))
+
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) { e.Spec.Runner.PodTemplate.ServiceAccountName = "" })
+		Eventually(fleetTemplate(ctx, ns), timeout, interval).Should(namesNoServiceAccount)
+	})
+
+	It("clears the ServiceAccount an earlier version left in the fleet's pod template", func() {
+		ns := newNamespace(ctx)
+		env := fixedEnv(ns)
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		key := client.ObjectKeyFromObject(env)
+		By("holding the operator back from the workload until the leftover is in place")
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionSecretFound), timeout, interval).Should(
+			haveReason(metav1.ConditionFalse, selfhostedv1alpha1.ReasonSecretMissing))
+
+		By("applying the fleet as earlier versions did: the name with a ServiceAccount, then without, never the alias")
+		oldApply := func(sa string) *appsv1.Deployment {
+			old := env.DeepCopy()
+			old.Spec.Runner.PodTemplate.ServiceAccountName = sa
+			dep := builders.FixedDeployment(old, "old", nil)
+			dep.Spec.Template.Spec.DeprecatedServiceAccount = "" //nolint:staticcheck // the earlier versions left it unset
+			ExpectWithOffset(1, controllerutil.SetControllerReference(env, dep, k8sClient.Scheme())).To(Succeed())
+			//nolint:staticcheck // typed-object server-side apply, as the operator does
+			ExpectWithOffset(1, k8sClient.Patch(ctx, dep, client.Apply, client.ForceOwnership,
+				client.FieldOwner(selfhostedv1alpha1.FieldOwner))).To(Succeed())
+			return dep
+		}
+		sa := "fleet-sa"
+		oldApply(sa)
+		left := oldApply("")
+		Expect(left.Spec.Template.Spec).To(And(HaveField("ServiceAccountName", sa), HaveField("DeprecatedServiceAccount", sa)),
+			"the alias the API server filled in survives the apply and is read back as the name")
+
+		Expect(k8sClient.Create(ctx, envSecret(ns, "environment-secret"))).To(Succeed())
+		Eventually(fleetTemplate(ctx, ns), timeout, interval).Should(And(namesNoServiceAccount,
+			HaveField("Annotations", HaveKeyWithValue(selfhostedv1alpha1.AnnotationConfigHash, Not(Equal("old"))))))
+		Consistently(fleetTemplate(ctx, ns), "2s", interval).Should(namesNoServiceAccount)
+	})
+
+	It("keeps a ServiceAccount another field manager set on a fleet whose environment names none", func() {
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, envSecret(ns, "environment-secret"))).To(Succeed())
+		env := fixedEnv(ns)
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		key := client.ObjectKeyFromObject(env)
+		Eventually(fleetTemplate(ctx, ns), timeout, interval).Should(namesNoServiceAccount)
+
+		By("setting the name as kubectl set serviceaccount would")
+		dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: runnerName, Namespace: ns}}
+		Expect(k8sClient.Patch(ctx, dep, client.RawPatch(types.StrategicMergePatchType,
+			[]byte(`{"spec":{"template":{"spec":{"serviceAccountName":"team-sa"}}}}`)), client.FieldOwner("kubectl-set"))).To(Succeed())
+		generation := dep.Generation
+
+		for _, pass := range []string{"1", "2"} {
+			poke(ctx, key, pass)
+			Consistently(fleetTemplate(ctx, ns), "2s", interval).Should(HaveField("Spec.ServiceAccountName", "team-sa"))
+		}
+		Expect(fleetGeneration(ctx, ns)()).To(Equal(generation))
 	})
 
 	It("keeps a user grace period that is too short and flags it as Degraded", func() {

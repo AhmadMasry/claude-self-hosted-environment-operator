@@ -26,6 +26,11 @@ All notable changes to this project are recorded here. The format follows
   deleted before it finished`, as soon as the pod is marked for deletion. It ended `Succeeded`, because
   the runner hands the session back on SIGTERM and exits 0. A runner that had finished before the
   deletion was requested keeps its own outcome.
+- Removing `runner.podTemplate.serviceAccountName` from a fixed fleet without an access list left the pods
+  running as the removed ServiceAccount: the API server copies the name into the deprecated field
+  `serviceAccount`, which the operator's apply did not own, and read it back as the name. The operator now
+  applies both fields with the same value, so removing the name clears both, and on its next pass it
+  clears a ServiceAccount that earlier versions left in a fleet's pod template this way.
 
 ### Docs
 

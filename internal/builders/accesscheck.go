@@ -200,6 +200,7 @@ func identityVolume() corev1.Volume {
 func WithAccessCheck(meta *metav1.ObjectMeta, spec *corev1.PodSpec, env *selfhostedv1alpha1.ClaudeEnvironment, hookImage string) {
 	meta.Labels[selfhostedv1alpha1.LabelAccessCheck] = labelTrue
 	spec.ServiceAccountName = RunnerServiceAccountName(env)
+	spec.DeprecatedServiceAccount = spec.ServiceAccountName // see RunnerPodTemplate
 	spec.Volumes = append(spec.Volumes,
 		corev1.Volume{Name: volAccessCheck, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 		identityVolume())
