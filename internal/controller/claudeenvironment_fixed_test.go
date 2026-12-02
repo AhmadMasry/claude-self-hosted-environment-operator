@@ -359,6 +359,25 @@ var _ = Describe("ClaudeEnvironment fixed mode", func() {
 		Expect(fleetGeneration(ctx, ns)()).To(Equal(generation))
 	})
 
+	It("removes a ServiceAccount the operator's own field manager set by an update on a fleet whose environment names none", func() {
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, envSecret(ns, "environment-secret"))).To(Succeed())
+		env := fixedEnv(ns)
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		key := client.ObjectKeyFromObject(env)
+		Eventually(fleetTemplate(ctx, ns), timeout, interval).Should(namesNoServiceAccount)
+
+		By("setting the name by an update under the operator's own manager name")
+		dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: runnerName, Namespace: ns}}
+		Expect(k8sClient.Patch(ctx, dep, client.RawPatch(types.StrategicMergePatchType,
+			[]byte(`{"spec":{"template":{"spec":{"serviceAccountName":"team-sa"}}}}`)),
+			client.FieldOwner(selfhostedv1alpha1.FieldOwner))).To(Succeed())
+		Expect(dep.Spec.Template.Spec.ServiceAccountName).To(Equal("team-sa"))
+
+		poke(ctx, key, "1")
+		Eventually(fleetTemplate(ctx, ns), timeout, interval).Should(namesNoServiceAccount)
+	})
+
 	It("keeps a user grace period that is too short and flags it as Degraded", func() {
 		ns := newNamespace(ctx)
 		Expect(k8sClient.Create(ctx, envSecret(ns, "environment-secret"))).To(Succeed())
@@ -741,6 +760,43 @@ func TestDeleteFailureIsReported(t *testing.T) {
 			}
 			if len(events) != 1 || !strings.HasPrefix(events[0], corev1.EventTypeWarning+" "+selfhostedv1alpha1.ReasonWorkloadDeleteFailed+" "+want) {
 				t.Errorf("events = %q, want one Warning that names the %s", events, kind)
+			}
+		})
+	}
+}
+
+func TestTemplateServiceAccountOwned(t *testing.T) {
+	entry := func(manager string, op metav1.ManagedFieldsOperationType, fields string) metav1.ManagedFieldsEntry {
+		return metav1.ManagedFieldsEntry{Manager: manager, Operation: op, FieldsType: "FieldsV1",
+			FieldsV1: metav1.NewFieldsV1(fields)}
+	}
+	const owns = `{"f:spec":{"f:template":{"f:spec":{"f:serviceAccountName":{}}}}}`
+	const ownsAlias = `{"f:spec":{"f:template":{"f:spec":{"f:serviceAccount":{}}}}}`
+	const other = `{"f:spec":{"f:template":{"f:spec":{"f:containers":{}}}}}`
+	cases := []struct {
+		name    string
+		entries []metav1.ManagedFieldsEntry
+		want    bool
+	}{
+		{"no entries", nil, false},
+		{"another manager owns the name", []metav1.ManagedFieldsEntry{entry("kubectl-set", metav1.ManagedFieldsOperationUpdate, owns)}, true},
+		{"another manager owns the alias", []metav1.ManagedFieldsEntry{entry("kubectl-set", metav1.ManagedFieldsOperationUpdate, ownsAlias)}, true},
+		{"another manager owns other fields", []metav1.ManagedFieldsEntry{entry("kubectl-set", metav1.ManagedFieldsOperationUpdate, other)}, false},
+		{"the operator owns the name by an update", []metav1.ManagedFieldsEntry{
+			entry(selfhostedv1alpha1.FieldOwner, metav1.ManagedFieldsOperationUpdate, owns)}, false},
+		{"the operator owns the name by an apply", []metav1.ManagedFieldsEntry{
+			entry(selfhostedv1alpha1.FieldOwner, metav1.ManagedFieldsOperationApply, owns)}, false},
+		{"the operator and another manager own the name", []metav1.ManagedFieldsEntry{
+			entry(selfhostedv1alpha1.FieldOwner, metav1.ManagedFieldsOperationUpdate, owns),
+			entry("kubectl-set", metav1.ManagedFieldsOperationUpdate, owns)}, true},
+		{"another manager's entry cannot be read", []metav1.ManagedFieldsEntry{entry("kubectl-set", metav1.ManagedFieldsOperationUpdate, `{`)}, true},
+		{"the operator's own entry cannot be read", []metav1.ManagedFieldsEntry{
+			entry(selfhostedv1alpha1.FieldOwner, metav1.ManagedFieldsOperationUpdate, `{`)}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := templateServiceAccountOwned(tc.entries); got != tc.want {
+				t.Errorf("templateServiceAccountOwned = %v, want %v", got, tc.want)
 			}
 		})
 	}

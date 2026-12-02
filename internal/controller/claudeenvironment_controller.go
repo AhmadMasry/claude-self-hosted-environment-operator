@@ -747,9 +747,9 @@ var leftoverServiceAccountPatch = []byte(`{"spec":{"template":{"spec":{"serviceA
 // owns. When the name was then removed from the environment, the alias stayed
 // and the API server read it back as the name, so the pods kept running as
 // that ServiceAccount. That state is told apart by its ownership: no field
-// manager owns either field. A name another manager set, kubectl or a GitOps
-// tool, is left alone. obj holds the apply's response and spec the spec of its
-// pod template.
+// manager other than the operator's own owns either field. A name another
+// manager set, kubectl or a GitOps tool, is left alone. obj holds the apply's
+// response and spec the spec of its pod template.
 func (r *ClaudeEnvironmentReconciler) clearLeftoverServiceAccount(ctx context.Context, obj client.Object, want string, spec *corev1.PodSpec) error {
 	if want != "" || spec.ServiceAccountName == "" || templateServiceAccountOwned(obj.GetManagedFields()) {
 		return nil
@@ -764,13 +764,16 @@ func (r *ClaudeEnvironmentReconciler) clearLeftoverServiceAccount(ctx context.Co
 	return nil
 }
 
-// templateServiceAccountOwned reports whether a field manager owns the pod
-// template's serviceAccountName or serviceAccount in a workload's managed
-// fields. An entry that cannot be read counts as owning them, so nothing is
-// removed on a guess.
+// templateServiceAccountOwned reports whether a field manager other than the
+// operator's own owns the pod template's serviceAccountName or serviceAccount
+// in a workload's managed fields. The operator's own entries do not count,
+// whatever their operation: the apply that comes before this check names no
+// ServiceAccount, so a field the operator's manager still owns is a leftover
+// by definition. An entry of another manager that cannot be read counts as
+// owning them, so nothing is removed on a guess.
 func templateServiceAccountOwned(entries []metav1.ManagedFieldsEntry) bool {
 	for _, e := range entries {
-		if e.FieldsV1 == nil {
+		if e.FieldsV1 == nil || e.Manager == selfhostedv1alpha1.FieldOwner {
 			continue
 		}
 		var fields struct {
