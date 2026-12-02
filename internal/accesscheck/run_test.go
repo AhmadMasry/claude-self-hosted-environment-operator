@@ -207,6 +207,27 @@ func runIn(t *testing.T, dir string, adjust func(*runner)) (int, string) {
 	return code, stderr.String()
 }
 
+// runInBackground runs the check of runIn in a goroutine and sends its
+// stderr when it returns. The runner is built on the test's goroutine, where
+// a setup failure may end the test.
+func runInBackground(t *testing.T, dir string, adjust func(*runner)) <-chan string {
+	t.Helper()
+	r, err := sceneRunner(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adjust != nil {
+		adjust(&r)
+	}
+	done := make(chan string, 1)
+	go func() {
+		var stderr bytes.Buffer
+		r.run(sessionArgs(), environ(dir), &stderr)
+		done <- stderr.String()
+	}()
+	return done
+}
+
 // runOut runs the check as its own process, the test binary re-executed,
 // with the arguments --print hello.
 func runOut(t *testing.T, dir string, setup func(*exec.Cmd)) (code int, stdout, stderr string) {
@@ -662,11 +683,7 @@ func TestRunDoesNotWaitOnTheContainerLog(t *testing.T) {
 	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
 		t.Skipf("no FIFO here: %v", err)
 	}
-	done := make(chan string, 1)
-	go func() {
-		_, stderr := runIn(t, dir, func(r *runner) { r.logPath = fifo })
-		done <- stderr
-	}()
+	done := runInBackground(t, dir, func(r *runner) { r.logPath = fifo })
 	select {
 	case stderr := <-done:
 		if stderr != lineBobNotOn+"\n" {
@@ -716,11 +733,7 @@ func TestRunDoesNotWaitOnAFullContainerLog(t *testing.T) {
 	}
 	_ = syscall.Close(wfd)
 
-	done := make(chan string, 1)
-	go func() {
-		_, stderr := runIn(t, dir, func(r *runner) { r.logPath = fifo })
-		done <- stderr
-	}()
+	done := runInBackground(t, dir, func(r *runner) { r.logPath = fifo })
 	select {
 	case stderr := <-done:
 		if stderr != lineBobNotOn+"\n" {
