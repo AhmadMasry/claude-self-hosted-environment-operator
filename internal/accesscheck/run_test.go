@@ -545,6 +545,78 @@ func TestDiagnosticLine(t *testing.T) {
 	}
 }
 
+// TestStartFailedLine proves the start_failed line carries the text of an
+// errno only: an error that wraps one with a path, or any other error, never
+// puts that path in the line.
+func TestStartFailedLine(t *testing.T) {
+	const path = "/opt/claude/no-such-claude"
+	prefix := "access-check session=" + session + " account=- result=start_failed"
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"a bare errno", syscall.ENOENT, prefix + " error=\"no such file or directory\"\n"},
+		{"an errno wrapped with a path", &os.PathError{Op: "exec", Path: path, Err: syscall.ENOENT},
+			prefix + " error=\"no such file or directory\"\n"},
+		{"another error with a path", errors.New("cannot run " + path), prefix + " error=\"unknown\"\n"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := startFailedLine(Outcome{Result: resultAllowed, Identity: Identity{SessionID: session}}, c.err)
+			if got != c.want {
+				t.Fatalf("startFailedLine = %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// TestLookPath covers the edge cases of resolving $CLAUDE_RUNNER_CLAUDE_BIN:
+// each that is not a plain hit fails rather than names a file.
+func TestLookPath(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	for _, d := range []string{"abs", "rel", "dirs/claude-x"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, filepath.Join(dir, "abs", "claude-x"), "#!/bin/sh\n", 0o700)
+	writeFile(t, filepath.Join(dir, "abs", "claude-noexec"), "#!/bin/sh\n", 0o600)
+	writeFile(t, filepath.Join(dir, "rel", "claude-rel"), "#!/bin/sh\n", 0o700)
+	writeFile(t, filepath.Join(dir, "claude-dot"), "#!/bin/sh\n", 0o700)
+	abs := filepath.Join(dir, "abs")
+	cases := []struct {
+		name, bin, path, want string
+	}{
+		{name: "a bare name found in PATH", bin: "claude-x", path: abs, want: filepath.Join(abs, "claude-x")},
+		{name: "a value with a path separator is used as it is", bin: "./claude-x", path: abs, want: "./claude-x"},
+		{name: "an empty value", bin: "", path: abs},
+		{name: "a match in a relative PATH entry", bin: "claude-rel", path: "rel" + string(os.PathListSeparator) + abs},
+		{name: "a match in an empty PATH entry", bin: "claude-dot", path: string(os.PathListSeparator) + abs},
+		{name: "a directory under the name", bin: "claude-x", path: filepath.Join(dir, "dirs")},
+		{name: "a file without an execute bit", bin: "claude-noexec", path: abs},
+		{name: "a bare name not in PATH", bin: "claude-missing", path: abs},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := lookPath(c.bin, []string{"PATH=" + c.path})
+			if c.want == "" {
+				if err == nil {
+					t.Fatalf("want an error, got %q", got)
+				}
+				if got != "" || strings.Contains(err.Error(), dir) {
+					t.Fatalf("got %q, error %q: a failure names no file", got, err)
+				}
+				return
+			}
+			if err != nil || got != c.want {
+				t.Fatalf("got %q, %v; want %q", got, err, c.want)
+			}
+		})
+	}
+}
+
 func TestRunDoesNotWaitOnTheContainerLog(t *testing.T) {
 	dir := scene{claims: userClaims(bob), list: onList}.build(t)
 	fifo := filepath.Join(dir, "stalled-log")

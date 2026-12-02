@@ -249,8 +249,8 @@ listed account runs. The check never prints the token, an email address or the n
 
 It also writes one line per decision to the runner container's log, with the session ID, the first eight
 hex digits of the SHA-256 of the account ID, and the result (`allowed`, `audit`, `refused`,
-`identity_failed`, `check_failed` or `being_replaced`). The line ends with `unrecorded=true` when Audit mode
-started a session without a lock. A second line for the same session, with `start_failed` and the operating
+`identity_failed`, `check_failed`, `being_replaced` or `start_failed`). The line ends with `unrecorded=true`
+when Audit mode started a session without a lock. A second line for the same session, with `start_failed` and the operating
 system's error text (`error="no such file or directory"`), means the check let the session start but Claude,
 or the wrapper script, could not be started, and the session failed:
 

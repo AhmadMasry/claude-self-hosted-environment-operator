@@ -250,7 +250,10 @@ func lookPath(name string, environ []string) (string, error) {
 }
 
 // isExecutable reports whether path is a file that is not a directory and has
-// an execute bit, as exec requires of a match in PATH.
+// an execute bit for anyone. Unlike exec, it does not check that this user may
+// execute it, and so does not go on to a later PATH entry for such a file;
+// that is safe, as running a file this user cannot execute fails the verifier
+// call, and the session then fails without anything being started.
 func isExecutable(path string) bool {
 	fi, err := os.Stat(path)
 	return err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0
@@ -305,9 +308,14 @@ func diagnosticLine(out Outcome) string {
 
 // startFailedLine is the diagnostic line of a session the check let start but
 // could not hand over: the line of out with the result start_failed and the
-// error of syscall.Exec. That error is a bare errno, so its text is the
-// operating system's alone and names no path.
+// text of the errno in err, which is the operating system's alone and names no
+// path. An error without an errno is written as "unknown", so that a wrapped
+// error's path or argument never reaches the log.
 func startFailedLine(out Outcome, err error) string {
+	text := "unknown"
+	if errno, ok := errors.AsType[syscall.Errno](err); ok {
+		text = errno.Error()
+	}
 	out.Result = resultStartFailed
-	return strings.TrimSuffix(diagnosticLine(out), "\n") + fmt.Sprintf(" error=%q\n", err.Error())
+	return strings.TrimSuffix(diagnosticLine(out), "\n") + fmt.Sprintf(" error=%q\n", text)
 }
