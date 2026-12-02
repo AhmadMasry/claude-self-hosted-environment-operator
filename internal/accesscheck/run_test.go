@@ -307,6 +307,72 @@ func TestRunHandsOver(t *testing.T) {
 	})
 }
 
+// TestRunResolvesClaude runs the check with $CLAUDE_RUNNER_CLAUDE_BIN as an
+// absolute path and as a bare name, which is looked up in the inherited PATH
+// once for both the verifier and the hand-over.
+func TestRunResolvesClaude(t *testing.T) {
+	const (
+		// bareName is unlikely to name anything on the machine's own PATH.
+		bareName   = "accesscheck-test-claude"
+		handedOver = "claude --print hello\n"
+	)
+	cases := []struct {
+		name       string
+		bin        string
+		pathHasBin bool
+		wantCode   int
+		wantStdout string
+		wantStderr string
+		wantResult string
+	}{
+		{name: "an absolute path", wantStdout: handedOver, wantResult: "allowed"},
+		{name: "a bare name found through PATH", bin: bareName, pathHasBin: true,
+			wantStdout: handedOver, wantResult: "allowed"},
+		{name: "a bare name not in PATH", bin: bareName,
+			wantCode: 1, wantStderr: lineIdentity + "\n", wantResult: "identity_failed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := scene{claims: userClaims(alice), list: onList}.build(t)
+			binDir := filepath.Join(dir, "bin")
+			if err := os.Mkdir(binDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(dir, "claude"), filepath.Join(binDir, bareName)); err != nil {
+				t.Fatal(err)
+			}
+			env := environ(dir)
+			if tc.bin != "" {
+				path := os.Getenv("PATH")
+				if tc.pathHasBin {
+					path = binDir + string(os.PathListSeparator) + path
+				}
+				env = []string{"PATH=" + path, "CLAUDE_RUNNER_CLAUDE_BIN=" + tc.bin}
+			}
+			var code int
+			var stdout, stderr string
+			if tc.wantCode == 0 {
+				// A hand-over replaces the process: run it as its own.
+				code, stdout, stderr = runOut(t, dir, func(cmd *exec.Cmd) { cmd.Env = append(env, helperEnv+"="+dir) })
+			} else {
+				r, err := sceneRunner(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var errOut bytes.Buffer
+				code = r.run([]string{"--print", "hello"}, env, &errOut)
+				stderr = errOut.String()
+			}
+			if code != tc.wantCode || stdout != tc.wantStdout || stderr != tc.wantStderr {
+				t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
+			}
+			if log := readContainerLog(t, dir); !strings.HasSuffix(log, " result="+tc.wantResult+"\n") {
+				t.Fatalf("diagnostic line %q, want result=%s", log, tc.wantResult)
+			}
+		})
+	}
+}
+
 func TestRunDoesNotStart(t *testing.T) {
 	t.Run("refuses with the line on stderr and exit code 1", func(t *testing.T) {
 		dir := scene{claims: userClaims(bob), list: onList}.build(t)
@@ -482,7 +548,7 @@ func TestDecodeTokenEndsWithinItsBudget(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	if _, err := decodeToken(ctx, environ(dir)); err == nil {
+	if _, err := decodeToken(ctx, filepath.Join(dir, "claude"), environ(dir)); err == nil {
 		t.Fatal("want an error")
 	}
 	if took := time.Since(start); took > decodeWaitDelay+5*time.Second {

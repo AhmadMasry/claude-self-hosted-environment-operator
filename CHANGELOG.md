@@ -48,6 +48,11 @@ All notable changes to this project are recorded here. The format follows
   `ccr:role`, `ccr:account_id`, `ccr:session_id`, `act` and `act.sub` by their exact names, ignores a key
   in another case like any unknown key, and refuses a token that repeats one of them, as an identity that
   could not be verified.
+- A runner image that set `CLAUDE_RUNNER_CLAUDE_BIN` to a bare name, such as `claude`, had the session's
+  token verified and then failed every session with `could not start Claude after the access check`: the
+  verifier was looked up in `PATH`, the hand-over to Claude was not. The access check now looks the name up
+  in `PATH` once and uses that file for both; a name it cannot find fails the session as an identity that
+  could not be verified, before anything is started.
 
 ### Docs
 

@@ -22,6 +22,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -119,9 +120,18 @@ func (r runner) run(args, environ []string, stderr io.Writer) int {
 		c, setupErr = r.newClient(s, r.identityDir)
 	}
 
+	// Claude is resolved once, for the verifier and for the hand-over. When
+	// it cannot be, the identity cannot be verified and nothing starts.
+	claude, claudeErr := lookPath(lookupEnv(environ, claudeBinEnv), environ)
+
 	ctx, cancel := context.WithTimeout(context.Background(), checkBudget)
 	out := Check(ctx, s, pod, Deps{
-		Decode: func(ctx context.Context) ([]byte, error) { return decodeToken(ctx, environ) },
+		Decode: func(ctx context.Context) ([]byte, error) {
+			if claudeErr != nil {
+				return nil, claudeErr
+			}
+			return decodeToken(ctx, claude, environ)
+		},
 		ReadList: func(ctx context.Context) (*authz.AccessList, error) {
 			if setupErr != nil {
 				return nil, setupErr
@@ -146,7 +156,7 @@ func (r runner) run(args, environ []string, stderr io.Writer) int {
 	case Start:
 		next := s.NextProgram
 		if next == "" {
-			next = lookupEnv(environ, claudeBinEnv)
+			next = claude
 		}
 		// On success this does not return. Go opens its own files
 		// close-on-exec, so only the inherited descriptors reach Claude.
@@ -191,12 +201,12 @@ func readSettings(path string) (builders.AccessCheckSettings, error) {
 	return s, nil
 }
 
-// decodeToken runs Anthropic's verifier on the session token, which it finds
-// in the inherited environment, and returns the claims it prints. Its stderr
-// is discarded and its stdin is empty: neither the token nor Claude's input
-// passes through the check.
-func decodeToken(ctx context.Context, environ []string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, lookupEnv(environ, claudeBinEnv), "self-hosted-runner", "decode-token")
+// decodeToken runs Anthropic's verifier, the Claude binary at claude, on the
+// session token, which it finds in the inherited environment, and returns the
+// claims it prints. Its stderr is discarded and its stdin is empty: neither
+// the token nor Claude's input passes through the check.
+func decodeToken(ctx context.Context, claude string, environ []string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, claude, "self-hosted-runner", "decode-token")
 	cmd.Env = environ
 	cmd.WaitDelay = decodeWaitDelay
 	var out bytes.Buffer
@@ -205,6 +215,40 @@ func decodeToken(ctx context.Context, environ []string) ([]byte, error) {
 		return nil, err
 	}
 	return out.Bytes(), nil
+}
+
+// lookPath resolves a command name as exec does, but with the PATH of environ:
+// a name with a path separator is used as it is, and a bare name is looked up
+// in PATH, where a match in a relative directory is refused, as exec refuses
+// it. The errors name no path.
+func lookPath(name string, environ []string) (string, error) {
+	if name == "" {
+		return "", errors.New("no command name")
+	}
+	if strings.ContainsRune(name, os.PathSeparator) {
+		return name, nil
+	}
+	for _, dir := range filepath.SplitList(lookupEnv(environ, "PATH")) {
+		if dir == "" {
+			dir = "."
+		}
+		path := filepath.Join(dir, name)
+		if !isExecutable(path) {
+			continue
+		}
+		if !filepath.IsAbs(path) {
+			return "", errors.New("the command was found in a relative directory of PATH")
+		}
+		return path, nil
+	}
+	return "", errors.New("the command was not found in PATH")
+}
+
+// isExecutable reports whether path is a file that is not a directory and has
+// an execute bit, as exec requires of a match in PATH.
+func isExecutable(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0
 }
 
 // lookupEnv returns the value of key in environ, the last one when it is set
