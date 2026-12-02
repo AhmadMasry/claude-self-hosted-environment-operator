@@ -284,7 +284,18 @@ var _ = Describe("Admission policy runner-locks", Ordered, func() {
 		Expect(k8sClient.SubResource("token").Create(ctx, otherSA, req)).To(Succeed())
 		Expect(req.Status.Token).NotTo(BeEmpty(), "the TokenRequest returned no token")
 
-		expectDenied(clientFor(req.Status.Token).Create(ctx, lock(string(otherPod.UID), otherPod.Name, ownerOf(otherPod.Name, otherPod.UID))))
+		otherClient := clientFor(req.Status.Token)
+		By("waiting until the API server authenticates the token and authorizes it by the new RoleBinding")
+		// RBAC is decided from the API server's cache of RoleBindings, which
+		// can lag the create; until then a create is refused by RBAC, not by
+		// the policy. A get of an absent lock answers NotFound only once the
+		// token is accepted and the Role's rights apply.
+		Eventually(func(g Gomega) {
+			err := otherClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "absent"}, &selfhostedv1alpha1.ClaudeRunnerLock{})
+			g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "expected NotFound, got %v", err)
+		}, timeout, interval).Should(Succeed())
+
+		expectDenied(otherClient.Create(ctx, lock(string(otherPod.UID), otherPod.Name, ownerOf(otherPod.Name, otherPod.UID))))
 	})
 
 	It("does not apply to a user that is not a ServiceAccount", func() {
