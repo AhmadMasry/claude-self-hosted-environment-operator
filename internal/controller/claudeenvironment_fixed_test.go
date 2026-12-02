@@ -825,6 +825,25 @@ var _ = Describe("ClaudeEnvironment protected fixed fleet", func() {
 		Expect(binding.Subjects).To(Equal([]rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: om.Name, Namespace: env.Namespace}}))
 	})
 
+	It("gives the access-check installer the resources fixed.accessCheckInstaller sets", func() {
+		env := protectedFleet(newNamespace(ctx))
+		want := corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m"), corev1.ResourceMemory: resource.MustParse("64Mi")},
+			Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("64Mi")},
+		}
+		env.Spec.Fixed.AccessCheckInstaller = &selfhostedv1alpha1.HookInstallerSpec{Resources: want}
+		start(env)
+
+		tpl, err := fleetTemplate(ctx, env.Namespace)()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(tpl.Spec.InitContainers[0].Name).To(Equal(builders.AccessCheckInitContainerName))
+		got := tpl.Spec.InitContainers[0].Resources
+		Expect(got.Requests.Cpu().Equal(want.Requests[corev1.ResourceCPU])).To(BeTrue(), "requests: %v", got.Requests)
+		Expect(got.Requests.Memory().Equal(want.Requests[corev1.ResourceMemory])).To(BeTrue(), "requests: %v", got.Requests)
+		Expect(got.Limits).To(HaveLen(1))
+		Expect(got.Limits.Memory().Equal(want.Limits[corev1.ResourceMemory])).To(BeTrue(), "limits: %v", got.Limits)
+	})
+
 	It("does not start a protected fleet without a hook image", func() {
 		envReconciler.SetHookImage("")
 		DeferCleanup(func() { envReconciler.SetHookImage(testHookImage) })

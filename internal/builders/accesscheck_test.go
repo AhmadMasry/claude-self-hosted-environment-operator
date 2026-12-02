@@ -228,6 +228,34 @@ func TestWithAccessCheckInstallerResources(t *testing.T) {
 	}
 }
 
+// withFleetInstaller sets fixed.accessCheckInstaller's CPU request on env.
+func withFleetInstaller(env *selfhostedv1alpha1.ClaudeEnvironment) *selfhostedv1alpha1.ClaudeEnvironment {
+	env.Spec.Fixed.AccessCheckInstaller = &selfhostedv1alpha1.HookInstallerSpec{Resources: corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(testInstallerCPU)}}}
+	return env
+}
+
+func TestWithAccessCheckUsesTheFleetsInstallerResources(t *testing.T) {
+	_, spec := checkedFleetPod(withFleetInstaller(protectedFleet()))
+	r := spec.InitContainers[0].Resources
+	if r.Requests.Cpu().String() != testInstallerCPU || len(r.Requests) != 1 || len(r.Limits) != 0 {
+		t.Errorf("a fleet's installer uses fixed.accessCheckInstaller.resources in place of the defaults: %+v", r)
+	}
+
+	// A fleet without the access check has no installer: the field changes nothing.
+	plain := FixedDeployment(testEnv(), "hash", nil).Spec.Template
+	set := FixedDeployment(withFleetInstaller(testEnv()), "hash", nil).Spec.Template
+	if !reflect.DeepEqual(plain, set) {
+		t.Errorf("an unprotected fleet's pod template must not change:\n%+v\n%+v", plain, set)
+	}
+
+	// A warm pool keeps the orchestrator's hookInstaller.
+	_, spec = checkedPoolPod(protectedPool())
+	if got := spec.InitContainers[0].Resources.Requests.Cpu().String(); got != testInstallerCPU || len(spec.InitContainers[0].Resources.Limits) != 0 {
+		t.Errorf("a pool's installer: %+v", spec.InitContainers[0].Resources)
+	}
+}
+
 func TestWithAccessCheckMountsTheCheckReadOnly(t *testing.T) {
 	both(t, func(t *testing.T, _ *selfhostedv1alpha1.ClaudeEnvironment, _ metav1.ObjectMeta, spec corev1.PodSpec) {
 		installer := spec.InitContainers[0].VolumeMounts[0].Name

@@ -136,6 +136,77 @@ spec:
               fixed:
                 description: FixedFleetSpec runs a static set of runners.
                 properties:
+                  accessCheckInstaller:
+                    description: |-
+                      AccessCheckInstaller configures the install-access-check init container
+                      that a fleet with spec.authorization gets in every runner pod. Without
+                      spec.authorization the fleet's pods have no such container and the field
+                      has no effect. Setting or changing it changes the pod template, so the
+                      fleet's pods are replaced as for any other change to it.
+                    properties:
+                      resources:
+                        description: |-
+                          Resources replaces the operator's defaults (requests 10m CPU and 16Mi
+                          memory, limits 50m and 32Mi), for example to satisfy a namespace
+                          LimitRange whose minimums are above them.
+                        properties:
+                          claims:
+                            description: |-
+                              Claims lists the names of resources, defined in spec.resourceClaims,
+                              that are used by this container.
+
+                              This field depends on the
+                              DynamicResourceAllocation feature gate.
+
+                              This field is immutable. It can only be set for containers.
+                            items:
+                              description: ResourceClaim references one entry in PodSpec.ResourceClaims.
+                              properties:
+                                name:
+                                  description: |-
+                                    Name must match the name of one entry in pod.spec.resourceClaims of
+                                    the Pod where this field is used. It makes that resource available
+                                    inside a container.
+                                  type: string
+                                request:
+                                  description: |-
+                                    Request is the name chosen for a request in the referenced claim.
+                                    If empty, everything from the claim is made available, otherwise
+                                    only the result of this request.
+                                  type: string
+                              required:
+                              - name
+                              type: object
+                            type: array
+                            x-kubernetes-list-map-keys:
+                            - name
+                            x-kubernetes-list-type: map
+                          limits:
+                            additionalProperties:
+                              anyOf:
+                              - type: integer
+                              - type: string
+                              pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                              x-kubernetes-int-or-string: true
+                            description: |-
+                              Limits describes the maximum amount of compute resources allowed.
+                              More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                            type: object
+                          requests:
+                            additionalProperties:
+                              anyOf:
+                              - type: integer
+                              - type: string
+                              pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                              x-kubernetes-int-or-string: true
+                            description: |-
+                              Requests describes the minimum amount of compute resources required.
+                              If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
+                              otherwise to an implementation-defined value. Requests cannot exceed Limits.
+                              More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                            type: object
+                        type: object
+                    type: object
                   persistentWorkspace:
                     description: PersistentWorkspaceSpec switches the fleet to a StatefulSet
                       with a PVC per runner.
@@ -541,7 +612,8 @@ spec:
                           adds to the orchestrator pod. Its resources also apply to the
                           install-refusal init container of a refusal pod and to the
                           install-access-check init container of a warm pool's standby runner
-                          pods; a fixed fleet's install-access-check uses the defaults.
+                          pods. A fixed fleet sets its install-access-check through
+                          fixed.accessCheckInstaller.
                         properties:
                           resources:
                             description: |-

@@ -206,8 +206,14 @@ func WithAccessCheck(meta *metav1.ObjectMeta, spec *corev1.PodSpec, env *selfhos
 		identityVolume())
 
 	// The installer comes from the operator's image, which a pool's
-	// orchestrator pulls with its own pull secrets: the runner pod gets those too.
-	resources := orchestratorInstaller(env, spec)
+	// orchestrator pulls with its own pull secrets: the runner pod gets those
+	// too. A fixed fleet has no orchestrator and sets its own resources.
+	var resources corev1.ResourceRequirements
+	if env.Spec.Fixed != nil {
+		resources = hookInstallerResources(env.Spec.Fixed.AccessCheckInstaller)
+	} else {
+		resources = orchestratorInstaller(env, spec)
+	}
 	spec.InitContainers = append([]corev1.Container{{
 		Name:            AccessCheckInitContainerName,
 		Image:           hookImage,

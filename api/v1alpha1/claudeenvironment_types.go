@@ -188,6 +188,13 @@ type FixedFleetSpec struct {
 	Replicas *int32 `json:"replicas,omitempty"`
 	// +optional
 	PersistentWorkspace *PersistentWorkspaceSpec `json:"persistentWorkspace,omitempty"`
+	// AccessCheckInstaller configures the install-access-check init container
+	// that a fleet with spec.authorization gets in every runner pod. Without
+	// spec.authorization the fleet's pods have no such container and the field
+	// has no effect. Setting or changing it changes the pod template, so the
+	// fleet's pods are replaced as for any other change to it.
+	// +optional
+	AccessCheckInstaller *HookInstallerSpec `json:"accessCheckInstaller,omitempty"`
 }
 
 // PersistentWorkspaceSpec switches the fleet to a StatefulSet with a PVC per runner.
@@ -240,15 +247,18 @@ type OrchestratorSpec struct {
 	// adds to the orchestrator pod. Its resources also apply to the
 	// install-refusal init container of a refusal pod and to the
 	// install-access-check init container of a warm pool's standby runner
-	// pods; a fixed fleet's install-access-check uses the defaults.
+	// pods. A fixed fleet sets its install-access-check through
+	// fixed.accessCheckInstaller.
 	// +optional
 	HookInstaller *HookInstallerSpec `json:"hookInstaller,omitempty"`
 }
 
-// HookInstallerSpec configures the install-hook init container, which copies
-// the spawn-runner hook from the operator image and exits. A refusal pod's
-// install-refusal init container, which copies the same binary, uses the same
-// resources.
+// HookInstallerSpec configures an init container that copies a binary from
+// the operator image and exits. Under onDemand.orchestrator.hookInstaller it
+// governs the orchestrator pod's install-hook, a refusal pod's
+// install-refusal and a warm pool's standby runners' install-access-check;
+// under fixed.accessCheckInstaller it governs a fixed fleet's
+// install-access-check.
 type HookInstallerSpec struct {
 	// Resources replaces the operator's defaults (requests 10m CPU and 16Mi
 	// memory, limits 50m and 32Mi), for example to satisfy a namespace

@@ -286,11 +286,21 @@ Only the pods that run the check change. On-demand pods, and the pods a warm poo
 reach the hook, stay as they are.
 
 - **An init container, `install-access-check`**, which copies the check from the operator's image
-  (`--hook-image`) into a volume the runner mounts read-only. On a fixed fleet it has fixed resources,
-  requests of 10m CPU and 16Mi memory and limits of 50m and 32Mi, which cannot be set: a namespace
-  `LimitRange` with higher minimums rejects the pod. A warm pool uses
-  `onDemand.orchestrator.hookInstaller.resources`, and its standby pods also get the orchestrator's image
-  pull secrets, to pull the operator's image.
+  (`--hook-image`) into a volume the runner mounts read-only. Its resources default to requests of 10m CPU
+  and 16Mi memory and limits of 50m and 32Mi, which a namespace `LimitRange` with higher minimums rejects.
+  A fixed fleet replaces them with `fixed.accessCheckInstaller.resources` (the whole block replaces the
+  defaults); setting or changing it replaces the fleet's pods, as any change to the pod template does. A
+  warm pool uses `onDemand.orchestrator.hookInstaller.resources`, and its standby pods also get the
+  orchestrator's image pull secrets, to pull the operator's image.
+
+  ```yaml
+  spec:
+    fixed:
+      accessCheckInstaller:
+        resources:
+          requests: {cpu: 100m, memory: 64Mi}
+          limits: {cpu: 200m, memory: 128Mi}
+  ```
 - **A Kubernetes API token**, in a projected volume: bound to the pod, valid for 600 seconds and rotated by
   the kubelet, with the cluster CA and the pod's name and UID. It is mounted whatever
   `automountServiceAccountToken` says, which stays as the environment sets it for the default mount.

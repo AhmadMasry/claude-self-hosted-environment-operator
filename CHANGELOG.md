@@ -5,6 +5,13 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `spec.fixed.accessCheckInstaller.resources` sets the resources of the `install-access-check` init container
+  on a fixed fleet with an access list, in place of the defaults (requests 10m CPU and 16Mi memory, limits
+  50m and 32Mi), so a namespace `LimitRange` with higher minimums no longer rejects every fleet pod. A fleet
+  that does not set it keeps its pod template; setting or changing it replaces the fleet's pods.
+
 ### Changed
 
 - `make lint` also lints the kind suite (`test/e2e`) and the chart contract test (`test/chart`), which build

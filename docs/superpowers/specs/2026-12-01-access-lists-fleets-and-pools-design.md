@@ -515,9 +515,10 @@ Other limits:
   old pod is held, not started, until the pod is gone (section 4.6).
 - `fixed.persistentWorkspace` cannot be combined with an access list.
 - A `command` lifecycle hook is not run in pods that run the check (section 4.8).
-- On a fixed fleet the installer uses the operator's default resources (requests 10m and 16Mi,
-  limits 50m and 32Mi); a namespace LimitRange with higher minimums rejects the pod. A warm pool
-  uses `onDemand.orchestrator.hookInstaller`, as refusal pods do.
+- The installer uses the operator's default resources (requests 10m and 16Mi, limits 50m and
+  32Mi) unless the environment replaces them; a namespace LimitRange with higher minimums rejects
+  a pod with the defaults. A fixed fleet replaces them with `fixed.accessCheckInstaller`; a warm
+  pool uses `onDemand.orchestrator.hookInstaller`, as refusal pods do.
 - Agent (Claude Tag) sessions are refused in Enforce mode, as on on-demand.
 
 ## 9. Failure handling
