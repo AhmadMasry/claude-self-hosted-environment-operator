@@ -26,6 +26,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	selfhostedv1alpha1 "github.com/AhmadMasry/claude-self-hosted-environment-operator/api/v1alpha1"
@@ -55,6 +56,26 @@ var _ = Describe("ClaudeRunnerLock validation", func() {
 		lock.Spec.AccountID = ""
 		lock.Spec.Refused = true
 		Expect(k8sClient.Create(ctx, lock)).To(Succeed())
+	})
+
+	It("accepts a lock with the runner's start in clock ticks", func() {
+		lock := valid("prod-runner-abc")
+		lock.Spec.RunnerStartTicks = ptr.To[int64](4242)
+		Expect(k8sClient.Create(ctx, lock)).To(Succeed())
+
+		stored := &selfhostedv1alpha1.ClaudeRunnerLock{}
+		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lock), stored)).To(Succeed())
+		Expect(stored.Spec.RunnerStartTicks).To(HaveValue(Equal(int64(4242))))
+	})
+
+	It("rejects runner start ticks below 1", func() {
+		for _, ticks := range []*int64{ptr.To[int64](0), ptr.To[int64](-1)} {
+			lock := valid("prod-runner-abc")
+			lock.Spec.RunnerStartTicks = ticks
+			err := k8sClient.Create(ctx, lock)
+			Expect(err).To(HaveOccurred(), "ticks %d", *ticks)
+			Expect(err.Error()).To(ContainSubstring("spec.runnerStartTicks"))
+		}
 	})
 
 	It("rejects an account that is not an account ID", func() {
@@ -146,5 +167,23 @@ var _ = Describe("ClaudeRunnerLock validation", func() {
 		Entry("checkedAt", func(s *selfhostedv1alpha1.ClaudeRunnerLockSpec) {
 			s.CheckedAt = metav1.NewTime(s.CheckedAt.Add(time.Minute))
 		}),
+		Entry("runnerStartTicks added", func(s *selfhostedv1alpha1.ClaudeRunnerLockSpec) {
+			s.RunnerStartTicks = ptr.To[int64](4242)
+		}),
 	)
+
+	It("rejects a change to runnerStartTicks, and its removal", func() {
+		lock := valid("prod-runner-abc")
+		lock.Spec.RunnerStartTicks = ptr.To[int64](4242)
+		Expect(k8sClient.Create(ctx, lock)).To(Succeed())
+
+		for _, ticks := range []*int64{ptr.To[int64](4243), nil} {
+			latest := &selfhostedv1alpha1.ClaudeRunnerLock{}
+			Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(lock), latest)).To(Succeed())
+			latest.Spec.RunnerStartTicks = ticks
+			err := k8sClient.Update(ctx, latest)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring("spec is immutable"))
+		}
+	})
 })

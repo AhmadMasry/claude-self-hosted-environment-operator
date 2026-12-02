@@ -71,6 +71,12 @@ All notable changes to this project are recorded here. The format follows
   alerts keyed on `WorkloadApplyFailed` no longer see it. `WorkloadApplyFailed` means a failed apply.
 - `make lint` also lints the kind suite (`test/e2e`) and the chart contract test (`test/chart`), which build
   only with the `e2e` and `chart` tags and were skipped before.
+- A ClaudeRunnerLock records the runner that wrote it in a new optional field, `spec.runnerStartTicks`: the
+  start of the runner container's first process, in clock ticks since the node booted. The access check
+  compares it with its own runner's to tell whether the runner that took a session is the one that wrote
+  the pod's lock. A lock without the field is judged by the times, as before: the check writes one when it
+  cannot read the value, and the API server stores every lock without it until its lock CRD is updated
+  (see [upgrade](docs/upgrade.md)).
 
 ### Fixed
 
@@ -151,6 +157,16 @@ All notable changes to this project are recorded here. The format follows
   stayed. They now follow the environment on every pass. The `AccessRestricted` message of a protected
   fixed fleet or warm pool no longer says that the check runs in the runner pods while no new pod can be
   given it; it ends with `no new pod starts with the check until the operator's hook image is set`.
+- On a fixed fleet with an access list, a runner the kubelet restarted within the second in which the
+  pod's lock was written was taken for the runner that wrote the lock, by the access check and by the
+  operator alike. The pod was not replaced and went on serving: a session of the lock's account started in
+  it, and a session of another account failed with `this runner is busy with another person's session`.
+  The comparison also rested on the node's clock and boot time, so a clock step could move a runner's start
+  across the lock's second. Now the lock records the runner's start in clock ticks since the node booted,
+  and the check compares it with its own runner's, which does not depend on the clock: within one boot of
+  the node two runners never share the value. The operator also counts a running runner as gone when its
+  previous run ended at or after the lock was written. So a session that reaches such a runner is held, and
+  the operator replaces the pod once the restarted runner is ready.
 
 ### Security
 

@@ -26,6 +26,7 @@ import (
 	"time"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 
 	selfhostedv1alpha1 "github.com/AhmadMasry/claude-self-hosted-environment-operator/api/v1alpha1"
 	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/authz"
@@ -73,6 +74,13 @@ type fakes struct {
 	// runnerStart is when the runner that started the check was started.
 	runnerStart    time.Time
 	runnerStartErr error
+	// ticks is the same start in clock ticks. A case that sets neither ticks
+	// nor ticksErr runs twice: with the ticks unreadable and with ownTicks.
+	ticks    int64
+	ticksErr error
+	// dropTicks returns the lock the check wanted without its ticks, as a
+	// read of a lock stored where the lock CRD predates the field does.
+	dropTicks bool
 
 	listCalls  int
 	lockCalls  int
@@ -101,6 +109,9 @@ func (f *fakes) deps() Deps {
 			if f.stored != nil {
 				return *f.stored, nil
 			}
+			if f.dropTicks {
+				want.RunnerStartTicks = nil
+			}
 			return want, nil
 		},
 		Now: func() time.Time { return now },
@@ -108,6 +119,7 @@ func (f *fakes) deps() Deps {
 			f.startCalls++
 			return f.runnerStart, f.runnerStartErr
 		},
+		RunnerStartTicks: func() (int64, error) { return f.ticks, f.ticksErr },
 	}
 }
 
@@ -120,6 +132,25 @@ func storedLock(account string, refused bool) *selfhostedv1alpha1.ClaudeRunnerLo
 		PodName: pod.Name, AccountID: account, SessionID: "cse_01EXAMPLE0000000000000002",
 		Refused: refused, CheckedAt: metav1.NewTime(storedAt),
 	}
+}
+
+// The start of this check's runner in clock ticks, and of another runner.
+const (
+	ownTicks   int64 = 4242
+	otherTicks int64 = 4141
+)
+
+// withTicks is lock as written by a runner that started at ticks.
+func withTicks(lock *selfhostedv1alpha1.ClaudeRunnerLockSpec, ticks int64) *selfhostedv1alpha1.ClaudeRunnerLockSpec {
+	lock.RunnerStartTicks = &ticks
+	return lock
+}
+
+func ticksText(ticks *int64) string {
+	if ticks == nil {
+		return "none"
+	}
+	return fmt.Sprint(*ticks)
 }
 
 // lockWant is the lock a case expects Check to ask for.
@@ -284,66 +315,166 @@ func TestCheck(t *testing.T) {
 		{name: "20 refused in a restarted runner: refused with the line, never held",
 			f:      fakes{claims: userClaims(bob), list: onList, stored: storedLock(bob, true), runnerStart: restarted},
 			action: Refuse, result: resultRefused, line: lineBobNotOn, identity: bobID, lock: &lockWant{bob, true}},
+		// A stored lock with the ticks of its runner, compared with this
+		// check's own: equal is the same runner life, whatever the clock says.
+		{name: "21 same account, lock from an earlier second, equal ticks, runner started after it by the clock",
+			f: fakes{claims: userClaims(alice), list: onList, stored: withTicks(storedLock(alice, false), ownTicks),
+				ticks: ownTicks, runnerStart: restarted},
+			action: Start, result: resultAllowed, identity: aliceID, lock: &lockWant{alice, false}},
+		{name: "21 same account, lock written in this check's second, other ticks",
+			f: fakes{claims: userClaims(alice), list: onList, ticks: ownTicks, runnerStartErr: errFake,
+				stored: withTicks(&selfhostedv1alpha1.ClaudeRunnerLockSpec{PodName: pod.Name, AccountID: alice, CheckedAt: metav1.NewTime(now)}, otherTicks)},
+			action: Hold, result: resultBeingReplaced, identity: aliceID, lock: &lockWant{alice, false}},
+		{name: "21 same account, runner started in the lock's second by the clock, other ticks, Audit", audit: true,
+			f: fakes{claims: userClaims(alice), list: onList, stored: withTicks(storedLock(alice, false), otherTicks),
+				ticks: ownTicks, runnerStart: storedAt.Add(900 * time.Millisecond)},
+			action: Hold, result: resultBeingReplaced, identity: aliceID, lock: &lockWant{alice, false}},
+		{name: "22 another account, runner started in the lock's second by the clock, other ticks, Enforce",
+			f: fakes{claims: userClaims(alice), list: onList, stored: withTicks(storedLock(bob, false), otherTicks),
+				ticks: ownTicks, runnerStart: storedAt.Add(900 * time.Millisecond)},
+			action: Hold, result: resultBeingReplaced, identity: aliceID, lock: &lockWant{alice, false}},
+		{name: "22 another account, runner started in the lock's second by the clock, other ticks, Audit", audit: true,
+			f: fakes{claims: userClaims(alice), list: onList, stored: withTicks(storedLock(bob, false), otherTicks),
+				ticks: ownTicks, runnerStart: storedAt.Add(900 * time.Millisecond)},
+			action: Hold, result: resultBeingReplaced, identity: aliceID, lock: &lockWant{alice, false}},
+		{name: "22 another account, equal ticks, runner started after the lock by the clock, Enforce",
+			f: fakes{claims: userClaims(alice), list: onList, stored: withTicks(storedLock(bob, false), ownTicks),
+				ticks: ownTicks, runnerStart: restarted},
+			action: Fail, result: resultRunnerBusy, line: lineBusy, identity: aliceID, lock: &lockWant{alice, false}},
+		{name: "22 another account, equal ticks, Audit", audit: true,
+			f: fakes{claims: userClaims(alice), list: onList, stored: withTicks(storedLock(bob, false), ownTicks),
+				ticks: ownTicks, runnerStartErr: errFake},
+			action: Fail, result: resultRunnerBusy, line: lineBusy, identity: aliceID, lock: &lockWant{alice, false}},
+		// A stored lock with ticks while this check cannot read its own:
+		// the times are compared, as for a lock without ticks.
+		{name: "23 lock with ticks, own ticks and start unreadable, Enforce",
+			f: fakes{claims: userClaims(alice), list: onList, stored: withTicks(storedLock(alice, false), ownTicks),
+				ticksErr: errFake, runnerStartErr: errFake},
+			action: Fail, result: resultCheckFailed, line: lineNoCheck, identity: aliceID, lock: &lockWant{alice, false}, judged: true},
+		{name: "23 lock with ticks, own ticks and start unreadable, Audit", audit: true,
+			f: fakes{claims: userClaims(alice), list: onList, stored: withTicks(storedLock(alice, false), ownTicks),
+				ticksErr: errFake, runnerStartErr: errFake},
+			action: Start, result: resultAllowed, identity: aliceID, lock: &lockWant{alice, false}, judged: true},
+		{name: "23 lock of another account with ticks, own ticks and start unreadable, Enforce",
+			f: fakes{claims: userClaims(alice), list: onList, stored: withTicks(storedLock(bob, false), ownTicks),
+				ticksErr: errFake, runnerStartErr: errFake},
+			action: Hold, result: resultBeingReplaced, identity: aliceID, lock: &lockWant{alice, false}, judged: true},
+		{name: "23 lock of another account with ticks, own ticks and start unreadable, Audit", audit: true,
+			f: fakes{claims: userClaims(alice), list: onList, stored: withTicks(storedLock(bob, false), ownTicks),
+				ticksErr: errFake, runnerStartErr: errFake},
+			action: Hold, result: resultBeingReplaced, identity: aliceID, lock: &lockWant{alice, false}, judged: true},
+		{name: "23 lock with ticks, own ticks unreadable, runner restarted since by the clock",
+			f: fakes{claims: userClaims(alice), list: onList, stored: withTicks(storedLock(alice, false), ownTicks),
+				ticksErr: errFake, runnerStart: restarted},
+			action: Hold, result: resultBeingReplaced, identity: aliceID, lock: &lockWant{alice, false}, judged: true},
+		// Ticks present on both sides decide even when the start time
+		// cannot be read.
+		{name: "23 same account, lock from an earlier second, equal ticks, start unreadable, Enforce",
+			f: fakes{claims: userClaims(alice), list: onList, stored: withTicks(storedLock(alice, false), ownTicks),
+				ticks: ownTicks, runnerStartErr: errFake},
+			action: Start, result: resultAllowed, identity: aliceID, lock: &lockWant{alice, false}},
+		{name: "23 same account, lock from an earlier second, equal ticks, start unreadable, Audit", audit: true,
+			f: fakes{claims: userClaims(alice), list: onList, stored: withTicks(storedLock(alice, false), ownTicks),
+				ticks: ownTicks, runnerStartErr: errFake},
+			action: Start, result: resultAllowed, identity: aliceID, lock: &lockWant{alice, false}},
+		{name: "23 same account, lock from an earlier second, other ticks, start unreadable, Enforce",
+			f: fakes{claims: userClaims(alice), list: onList, stored: withTicks(storedLock(alice, false), otherTicks),
+				ticks: ownTicks, runnerStartErr: errFake},
+			action: Hold, result: resultBeingReplaced, identity: aliceID, lock: &lockWant{alice, false}},
+		{name: "23 same account, lock from an earlier second, other ticks, start unreadable, Audit", audit: true,
+			f: fakes{claims: userClaims(alice), list: onList, stored: withTicks(storedLock(alice, false), otherTicks),
+				ticks: ownTicks, runnerStartErr: errFake},
+			action: Hold, result: resultBeingReplaced, identity: aliceID, lock: &lockWant{alice, false}},
+		// Where the lock CRD predates the field, a read of the lock returns
+		// it without the ticks the check sent: the lock is still this
+		// check's, and the times decide.
+		{name: "24 the lock is returned without the ticks the check sent, as a read where the CRD lacks the field returns it",
+			f:      fakes{claims: userClaims(alice), list: onList, ticks: ownTicks, dropTicks: true, runnerStartErr: errFake},
+			action: Start, result: resultAllowed, identity: aliceID, lock: &lockWant{alice, false}},
 	}
 	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			s := builders.AccessCheckSettings{Environment: "prod", ConfigMapName: listName, ConfigMapKey: "accounts", Audit: c.audit}
-			f := c.f
-			got := Check(context.Background(), s, pod, f.deps())
-
-			if got.Action != c.action || got.Result != c.result {
-				t.Fatalf("got action %d result %q, want %d %q", got.Action, got.Result, c.action, c.result)
-			}
+		// A case that does not set this check's own ticks must hold whether
+		// they can be read or not, so it runs twice.
+		variants := []fakes{c.f}
+		if c.f.ticks == 0 && c.f.ticksErr == nil {
+			unreadable, read := c.f, c.f
+			unreadable.ticksErr = errFake
+			read.ticks = ownTicks
+			variants = []fakes{unreadable, read}
+		}
+		for _, f := range variants {
+			name := c.name
 			switch {
-			case c.line != "":
-				if got.Line != c.line {
-					t.Fatalf("line:\n got %q\nwant %q", got.Line, c.line)
-				}
-			case c.linePrefix != "":
-				if !strings.HasPrefix(got.Line, c.linePrefix) {
-					t.Fatalf("line %q does not start with %q", got.Line, c.linePrefix)
-				}
+			case len(variants) == 1:
+			case f.ticksErr != nil:
+				name += ", own ticks unreadable"
 			default:
-				if got.Line != "" {
-					t.Fatalf("want no line, got %q", got.Line)
+				name += ", own ticks read"
+			}
+			t.Run(name, func(t *testing.T) {
+				s := builders.AccessCheckSettings{Environment: "prod", ConfigMapName: listName, ConfigMapKey: "accounts", Audit: c.audit}
+				got := Check(context.Background(), s, pod, f.deps())
+				if got.Action != c.action || got.Result != c.result {
+					t.Fatalf("got action %d result %q, want %d %q", got.Action, got.Result, c.action, c.result)
 				}
-			}
-			for _, v := range []string{listName, fakeToken, "@"} {
-				if strings.Contains(got.Line, v) {
-					t.Fatalf("line %q contains %q", got.Line, v)
+				switch {
+				case c.line != "":
+					if got.Line != c.line {
+						t.Fatalf("line:\n got %q\nwant %q", got.Line, c.line)
+					}
+				case c.linePrefix != "":
+					if !strings.HasPrefix(got.Line, c.linePrefix) {
+						t.Fatalf("line %q does not start with %q", got.Line, c.linePrefix)
+					}
+				default:
+					if got.Line != "" {
+						t.Fatalf("want no line, got %q", got.Line)
+					}
 				}
-			}
-			if got.Identity != c.identity {
-				t.Fatalf("identity: got %+v want %+v", got.Identity, c.identity)
-			}
-			if got.Unrecorded != c.unrecorded {
-				t.Fatalf("unrecorded: got %v want %v", got.Unrecorded, c.unrecorded)
-			}
-			if wantList := map[bool]int{true: 0, false: 1}[c.noList]; f.listCalls != wantList {
-				t.Fatalf("ReadList called %d times, want %d", f.listCalls, wantList)
-			}
-			if wantStart := map[bool]int{true: 1, false: 0}[c.judged]; f.startCalls != wantStart {
-				t.Fatalf("RunnerStart called %d times, want %d", f.startCalls, wantStart)
-			}
-			if c.lock == nil {
-				if f.lockCalls != 0 {
-					t.Fatalf("EnsureLock called with %+v, want no call", f.wanted)
+				for _, v := range []string{listName, fakeToken, "@"} {
+					if strings.Contains(got.Line, v) {
+						t.Fatalf("line %q contains %q", got.Line, v)
+					}
 				}
-				return
-			}
-			if f.lockCalls != 1 {
-				t.Fatalf("EnsureLock called %d times, want 1", f.lockCalls)
-			}
-			want := selfhostedv1alpha1.ClaudeRunnerLockSpec{
-				PodName: pod.Name, AccountID: c.lock.account, SessionID: session,
-				Refused: c.lock.refused, CheckedAt: metav1.NewTime(now),
-			}
-			if !f.wanted.CheckedAt.Equal(&want.CheckedAt) || f.wanted.PodName != want.PodName ||
-				f.wanted.AccountID != want.AccountID || f.wanted.SessionID != want.SessionID ||
-				f.wanted.Refused != want.Refused {
-				t.Fatalf("lock:\n got %+v\nwant %+v", f.wanted, want)
-			}
-		})
+				if got.Identity != c.identity {
+					t.Fatalf("identity: got %+v want %+v", got.Identity, c.identity)
+				}
+				if got.Unrecorded != c.unrecorded {
+					t.Fatalf("unrecorded: got %v want %v", got.Unrecorded, c.unrecorded)
+				}
+				if wantList := map[bool]int{true: 0, false: 1}[c.noList]; f.listCalls != wantList {
+					t.Fatalf("ReadList called %d times, want %d", f.listCalls, wantList)
+				}
+				if wantStart := map[bool]int{true: 1, false: 0}[c.judged]; f.startCalls != wantStart {
+					t.Fatalf("RunnerStart called %d times, want %d", f.startCalls, wantStart)
+				}
+				if c.lock == nil {
+					if f.lockCalls != 0 {
+						t.Fatalf("EnsureLock called with %+v, want no call", f.wanted)
+					}
+					return
+				}
+				if f.lockCalls != 1 {
+					t.Fatalf("EnsureLock called %d times, want 1", f.lockCalls)
+				}
+				want := selfhostedv1alpha1.ClaudeRunnerLockSpec{
+					PodName: pod.Name, AccountID: c.lock.account, SessionID: session,
+					Refused: c.lock.refused, CheckedAt: metav1.NewTime(now),
+				}
+				if !f.wanted.CheckedAt.Equal(&want.CheckedAt) || f.wanted.PodName != want.PodName ||
+					f.wanted.AccountID != want.AccountID || f.wanted.SessionID != want.SessionID ||
+					f.wanted.Refused != want.Refused {
+					t.Fatalf("lock:\n got %+v\nwant %+v", f.wanted, want)
+				}
+				var wantTicks *int64
+				if f.ticksErr == nil {
+					wantTicks = &f.ticks
+				}
+				if !ptr.Equal(f.wanted.RunnerStartTicks, wantTicks) {
+					t.Fatalf("lock ticks: got %s want %s", ticksText(f.wanted.RunnerStartTicks), ticksText(wantTicks))
+				}
+			})
+		}
 	}
 }
 

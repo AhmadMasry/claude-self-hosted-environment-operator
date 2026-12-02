@@ -93,6 +93,9 @@ type Deps struct {
 	// RunnerStart returns when the container's first process, the runner
 	// that started this check, was started.
 	RunnerStart func() (time.Time, error)
+	// RunnerStartTicks returns the same start in clock ticks since the node
+	// booted, which the lock records.
+	RunnerStartTicks func() (int64, error)
 }
 
 // Check decides on one session: it verifies the identity, decides with the
@@ -118,14 +121,19 @@ func Check(ctx context.Context, s builders.AccessCheckSettings, pod PodIdentity,
 	decision := list.Decide(id.AccountID)
 	refused := !s.Audit && !decision.Allowed
 
-	checkedAt := d.Now()
-	stored, err := d.EnsureLock(ctx, selfhostedv1alpha1.ClaudeRunnerLockSpec{
+	want := selfhostedv1alpha1.ClaudeRunnerLockSpec{
 		PodName:   pod.Name,
 		AccountID: id.AccountID,
 		SessionID: id.SessionID,
 		Refused:   refused,
-		CheckedAt: metav1.NewTime(checkedAt),
-	})
+		CheckedAt: metav1.NewTime(d.Now()),
+	}
+	// Ticks that cannot be read leave the lock without them; the runner life
+	// is then told by the times alone.
+	if ticks, err := d.RunnerStartTicks(); err == nil {
+		want.RunnerStartTicks = &ticks
+	}
+	stored, err := d.EnsureLock(ctx, want)
 	if err != nil {
 		return notChecked(s, id)
 	}
@@ -141,9 +149,9 @@ func Check(ctx context.Context, s builders.AccessCheckSettings, pod PodIdentity,
 		return Outcome{Action: Hold, Result: resultBeingReplaced, Identity: id}
 	}
 	if stored.AccountID != id.AccountID {
-		return judgeOtherAccount(id, stored, checkedAt, d)
+		return judgeOtherAccount(id, stored, want, d)
 	}
-	if out, judged := judgeRunnerLife(s, id, stored, checkedAt, d); judged {
+	if out, judged := judgeRunnerLife(s, id, stored, want, d); judged {
 		return out
 	}
 	result := resultAllowed
@@ -157,15 +165,12 @@ func Check(ctx context.Context, s builders.AccessCheckSettings, pod PodIdentity,
 // an earlier check, before the runner that started this one, belongs to a
 // runner that has exited since: on a fixed fleet the kubelet restarted it in
 // the same pod, which the operator is about to replace, so the session is held
-// rather than started and then interrupted. Both times are compared in whole
-// seconds, as the lock stores them; the same second is the same life. A lock
-// this check created carries its own time, which no runner start can be
-// after, so the runner's start is read only for a lock from an earlier
-// second. When that start cannot be read, Enforce mode does not start the
-// session and Audit mode does. judged is false when the session may start.
-func judgeRunnerLife(s builders.AccessCheckSettings, id Identity, stored selfhostedv1alpha1.ClaudeRunnerLockSpec,
-	checkedAt time.Time, d Deps) (out Outcome, judged bool) {
-	wrote, err := runnerWroteLock(stored, checkedAt, d)
+// rather than started and then interrupted. runnerWroteLock tells the two
+// apart. When it cannot, Enforce mode does not start the session and Audit
+// mode does. judged is false when the session may start.
+func judgeRunnerLife(s builders.AccessCheckSettings, id Identity, stored, want selfhostedv1alpha1.ClaudeRunnerLockSpec,
+	d Deps) (out Outcome, judged bool) {
+	wrote, err := runnerWroteLock(stored, want, d)
 	switch {
 	case err != nil && s.Audit:
 		return Outcome{}, false
@@ -182,22 +187,32 @@ func judgeRunnerLife(s builders.AccessCheckSettings, id Identity, stored selfhos
 // lock still runs, it serves that account, and the operator does not replace
 // the pod, so the session fails at once, in either mode. A runner restarted
 // since is in a pod about to be replaced, so the session is held. When the
-// runner's start cannot be read, the two cannot be told apart and the session
-// is held, which never starts Claude.
-func judgeOtherAccount(id Identity, stored selfhostedv1alpha1.ClaudeRunnerLockSpec, checkedAt time.Time, d Deps) Outcome {
-	if wrote, err := runnerWroteLock(stored, checkedAt, d); err == nil && wrote {
+// two cannot be told apart, the session is held, which never starts Claude.
+func judgeOtherAccount(id Identity, stored, want selfhostedv1alpha1.ClaudeRunnerLockSpec, d Deps) Outcome {
+	if wrote, err := runnerWroteLock(stored, want, d); err == nil && wrote {
 		return Outcome{Action: Fail, Line: lineRunnerBusy, Result: resultRunnerBusy, Identity: id}
 	}
 	return Outcome{Action: Hold, Result: resultBeingReplaced, Identity: id}
 }
 
 // runnerWroteLock reports whether the runner that started this check is the
-// one that wrote the stored lock: it started in or before the lock's second.
-// A lock from this check's own second needs no runner start; err is set when
-// the start was needed and could not be read.
-func runnerWroteLock(stored selfhostedv1alpha1.ClaudeRunnerLockSpec, checkedAt time.Time, d Deps) (bool, error) {
+// one that wrote the stored lock. When both the stored lock and the lock this
+// check wants carry the runner's start in clock ticks, it is that runner
+// exactly when the two are equal. Otherwise the times are compared in whole
+// seconds, as the lock stores them: the runner started in or before the
+// lock's second. A lock from this check's own second needs no runner start;
+// err is set when the start was needed and could not be read. Where the lock
+// CRD predates the field, the API server stores no ticks: a lock this check
+// has just created still carries the ticks it sent (the create response does
+// not clear them) and is judged by them, and a lock read back later carries
+// none and is judged by the times. Either way the outcome is that of the
+// times.
+func runnerWroteLock(stored, want selfhostedv1alpha1.ClaudeRunnerLockSpec, d Deps) (bool, error) {
+	if stored.RunnerStartTicks != nil && want.RunnerStartTicks != nil {
+		return *stored.RunnerStartTicks == *want.RunnerStartTicks, nil
+	}
 	lockedAt := stored.CheckedAt.Truncate(time.Second)
-	if !lockedAt.Before(checkedAt.Truncate(time.Second)) {
+	if !lockedAt.Before(want.CheckedAt.Truncate(time.Second)) {
 		return true, nil
 	}
 	started, err := d.RunnerStart()

@@ -43,6 +43,10 @@ Helm does not upgrade CRDs placed in a chart's `crds/` directory. This chart ren
 `helm.sh/resource-policy: keep` while `crd.keep` is `true` (the default), so `helm uninstall` leaves the CRDs
 and your ClaudeEnvironments in place.
 
+In the release after 0.6.0 the ClaudeRunnerLock CRD gains a field, `spec.runnerStartTicks`, with which the
+access check tells one runner in a pod from the next. Until the CRDs are updated the API server drops that
+field from the locks the pods write, and the check falls back to comparing times, as in 0.6.0.
+
 Check `dist/chart/values.yaml` of the new version for new values before reusing old ones. The values the
 operator adds to the plugin's defaults are `admissionPolicy.enabled`, `watchNamespaces`,
 `tracing.endpoint` and `tracing.sampleRatio`; the hook image (`--hook-image`) always follows

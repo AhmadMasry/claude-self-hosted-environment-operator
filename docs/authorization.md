@@ -220,9 +220,18 @@ Two rules hold on every pod that runs the check:
   `runner.capacity` above 1, for example). A session of another account is never started: while the
   runner that wrote the lock still runs, it fails at once with `this runner is busy with another person's
   session`, and Anthropic retries it on another runner; when it reaches a runner started after the lock was
-  written, or the runner's start time cannot be read, it waits, as any session there does, for the pod to
-  be replaced. The check compares the start time of the container's first process (from `/proc`) with the
-  lock's `checkedAt`, in whole seconds.
+  written, or the check cannot tell which runner wrote the lock, it waits, as any session there does, for
+  the pod to be replaced. The lock records when the runner that wrote it started: the start of the
+  container's first process, in clock ticks since the node booted (`runnerStartTicks`, from `/proc`). The
+  check reads the same value for its own runner and takes equal values for the same runner: within one boot
+  of the node, two runners never share the value, also when both started within one second. The count starts
+  again when the node reboots; if the pod survives a short reboot, a restarted runner's value can, rarely,
+  equal the stored one, and a session of the lock's account then starts and is interrupted when the operator
+  replaces the pod. A lock without the value (the check that wrote it could not read it, or the cluster's
+  lock CRD is older than the field), or a check that cannot read its own, falls back to comparing the start
+  time of the container's first process with the lock's `checkedAt`, in whole seconds; a runner restarted
+  within the second in which the lock was written then counts as the one that wrote it, so a session of the
+  lock's account starts there and is interrupted when the operator replaces the pod.
 - **A fixed-fleet pod serves one account for its whole life.** After its runner has served or refused a
   session it exits. The kubelet restarts the runner in the same pod. These pods probe the runner's
   readiness one second after it starts and every two seconds after that, and the operator deletes the pod
@@ -233,7 +242,9 @@ Two rules hold on every pod that runs the check:
   Claude is never started for it in that pod, and another runner starts it with no failure shown. That
   session is delayed; see [Limits](#limits). The operator
   decides that the runner has exited from the runner container's start and exit times against the lock's
-  `checkedAt`. A runner that fails before any lock exists has served nobody and is left to the kubelet's
+  `checkedAt`: a runner that is running counts as exited when it started after `checkedAt`, or when its
+  previous run ended at or after `checkedAt`, which also covers a restart within the second in which the
+  lock was written. A runner that fails before any lock exists has served nobody and is left to the kubelet's
   restart back-off, as without a list.
 
 When a lock's account is taken off the list, the operator stops the session: on a fixed fleet it deletes the
@@ -259,19 +270,21 @@ The person sees the check's last line under the failed session. "Access denied" 
 | The ConfigMap or the key does not exist | Refused | Starts | `Access denied: this self-hosted environment's access list is unavailable, so every session is refused; ask the environment's administrators` |
 | The token could not be verified, or a claim is wrong | Not started | Not started | `Access check failed: this session's identity could not be verified on this self-hosted environment` |
 | The list could not be read, or the lock could not be read or written | Not started | Starts | `Access check failed: this self-hosted environment could not check its access list just now; try again` |
-| The pod's lock records a refusal, or was written before this runner started, or names another account and this runner's start time cannot be read | Held, then not started | The same | `Access check failed: this runner is being replaced; the session is retried on another runner` |
+| The pod's lock records a refusal, or was written by an earlier runner in this pod, or names another account and the check cannot tell which runner wrote it | Held, then not started | The same | `Access check failed: this runner is being replaced; the session is retried on another runner` |
 | The pod's lock names another account, and the runner that wrote it is still running | Not started | Not started | `Access check failed: this runner is busy with another person's session; your session is retried on another runner` |
-| The pod has a lock of the same account from an earlier session and the runner's start time cannot be read | Not started | Starts | `Access check failed: this self-hosted environment could not check its access list just now; try again` |
+| The pod has a lock of the same account from an earlier session and the check cannot tell which runner wrote it | Not started | Starts | `Access check failed: this self-hosted environment could not check its access list just now; try again` |
 
 In the `being_replaced` row the check waits up to 60 seconds for the pod to be deleted, without starting
-Claude. If the pod goes, the runner hands the session back and Anthropic gives it to another runner with
-no failure shown; if it is still there, the session fails with that line. When the
-session reached a runner the kubelet restarted after the lock was written, the operator deletes the pod
-once that runner is ready, so the pod is gone within those 60 seconds unless the operator is not running,
-or cannot delete the pod, for that long. A session of another account that reaches a runner still serving
-its lock's account (with `runner.capacity` above 1) is not held: it fails at once with its own line, the
-`runner_busy` row, unless the runner's start time cannot be read; then it is held, as the table says. The
-check never prints the token, an email address or the name of the list's ConfigMap.
+Claude. If the pod goes, the runner hands the session back and Anthropic gives it to another runner with no
+failure shown; if it is still there, the session fails with that line. When the session reached a runner the
+kubelet restarted after the lock was written, also within the same second, the operator deletes the pod once
+that runner is ready, so the pod is gone within those 60 seconds unless the operator is not running, or
+cannot delete the pod, for that long. A session of another account that reaches a runner still serving its
+lock's account (with `runner.capacity` above 1) is not held: it fails at once with its own line, the
+`runner_busy` row, unless the check cannot tell which runner wrote the lock; then it is held, as the table
+says. The check cannot tell when the lock is from an earlier second than the check's own, the lock or the
+check lacks the runner's start in clock ticks, and the start time of the container's first process cannot be
+read either. The check never prints the token, an email address or the name of the list's ConfigMap.
 
 It also writes one line per decision to the runner container's log, with the session ID, the first eight
 hex digits of the SHA-256 of the account ID, and the result (`allowed`, `audit`, `refused`,
@@ -582,13 +595,13 @@ Run in Audit mode until the events stop naming people who should have access, th
   run a program around Claude: the check hands over to it.
 - **Keep `shareProcessNamespace` off on pods that run the check.** A pod's lock serves one runner life. When
   the runner of a fixed-fleet pod exits and the kubelet restarts it in the same pod, the check of the next
-  session finds the pod's lock from an earlier second, reads the start time of the container's first
-  process (PID 1 in `/proc`) and holds the session (`this runner is being replaced`) when that process
-  started after the lock's `checkedAt`. With `shareProcessNamespace: true` on the pod, PID 1 is the pod's
-  pause process, which started before the lock and never restarts, so a session of the lock's own account
-  would start on the restarted runner instead of being held. The operator's API cannot set the field, but a
-  mutating webhook of the cluster could. The operator still replaces the pod once its runner has exited and
-  the restarted runner is ready.
+  session reads the start of the container's first process (PID 1 in `/proc`) and holds the session (`this
+  runner is being replaced`) when it differs from the start the lock records, or, when either lacks that
+  value, when that process started after the lock's `checkedAt`. With `shareProcessNamespace: true` on the
+  pod, PID 1 is the pod's pause process, which started before the lock and never restarts, so a session of
+  the lock's own account would start on the restarted runner instead of being held. The operator's API
+  cannot set the field, but a mutating webhook of the cluster could. The operator still replaces the pod
+  once its runner has exited and the restarted runner is ready.
 - **Keep the runner container's readiness probe on pods that run the check.** The operator learns from it
   that a restarted runner can be stopped. The operator's API cannot remove the probe, but a mutating
   webhook of the cluster could; without it the kubelet reports a restarted runner ready at once, and the

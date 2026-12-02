@@ -151,7 +151,8 @@ func (r runner) run(args, environ []string, stderr io.Writer) int {
 		Now: time.Now,
 		// PID 1 is the runner, or the init that started it: either way it
 		// started when the container did.
-		RunnerStart: func() (time.Time, error) { return runnerStart(r.procDir) },
+		RunnerStart:      func() (time.Time, error) { return runnerStart(r.procDir) },
+		RunnerStartTicks: func() (int64, error) { return runnerStartTicks(r.procDir) },
 	})
 	cancel()
 

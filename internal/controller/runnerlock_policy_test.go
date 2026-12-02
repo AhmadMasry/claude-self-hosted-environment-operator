@@ -190,6 +190,21 @@ var _ = Describe("Admission policy runner-locks", Ordered, func() {
 		Expect(podClient.Create(ctx, lock(string(pod.UID), pod.Name, ownerOf(pod.Name, pod.UID)))).To(Succeed())
 	})
 
+	It("lets a pod create its own lock with its runner's start in clock ticks", func() {
+		own := lock(string(pod.UID), pod.Name, ownerOf(pod.Name, pod.UID))
+		By("removing the lock the spec before created, as the pod has one name for a lock")
+		Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, own))).To(Succeed())
+		Eventually(func() bool {
+			return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(own), &selfhostedv1alpha1.ClaudeRunnerLock{}))
+		}, timeout, interval).Should(BeTrue())
+
+		own.Spec.RunnerStartTicks = ptr.To[int64](4242)
+		Expect(podClient.Create(ctx, own)).To(Succeed())
+		stored := &selfhostedv1alpha1.ClaudeRunnerLock{}
+		Expect(podClient.Get(ctx, client.ObjectKeyFromObject(own), stored)).To(Succeed())
+		Expect(stored.Spec.RunnerStartTicks).To(HaveValue(Equal(int64(4242))))
+	})
+
 	It("rejects another name", func() {
 		expectDenied(podClient.Create(ctx, lock("prod-runner-def", pod.Name, ownerOf(pod.Name, pod.UID))))
 	})
