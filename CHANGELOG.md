@@ -48,6 +48,10 @@ All notable changes to this project are recorded here. The format follows
   for a command that lists such environments before upgrading.
 - The API server rejects a ClaudeEnvironment without `spec` with `spec: Required value`; it was accepted
   before, and the operator then reported a missing Secret.
+- A failed delete of an object an environment no longer needs (an egress NetworkPolicy) is reported with
+  the new reason `WorkloadDeleteFailed` instead of `WorkloadApplyFailed`, on `FleetAvailable` and the Warning
+  event, and its message says `could not delete NetworkPolicy` instead of `could not apply NetworkPolicy`;
+  alerts keyed on `WorkloadApplyFailed` no longer see it. `WorkloadApplyFailed` means a failed apply.
 - `make lint` also lints the kind suite (`test/e2e`) and the chart contract test (`test/chart`), which build
   only with the `e2e` and `chart` tags and were skipped before.
 - A session that reached a runner busy with another account's session (a pod that runs the access check,
@@ -119,7 +123,7 @@ All notable changes to this project are recorded here. The format follows
   that fails for any reason other than "not found" is now retried, and nothing is deleted on that pass.
 - When the operator could not delete the runner ServiceAccount, Role or RoleBinding of an environment that
   no longer needs them, it retried without saying why. It now sets `FleetAvailable` to `False` with reason
-  `WorkloadApplyFailed` and the message `could not delete <Kind>`, and emits a Warning event, as it does
+  `WorkloadDeleteFailed` and the message `could not delete <Kind>`, and emits a Warning event, as it does
   for a failed apply.
 - An operator without its hook image (`--hook-image`) left an environment's runner ServiceAccount, Role and
   RoleBinding as they were until the image was set, so the ones of an access list removed in the meantime

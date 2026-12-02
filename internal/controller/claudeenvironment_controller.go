@@ -270,13 +270,13 @@ func (r *ClaudeEnvironmentReconciler) reconcileNetworkPolicy(ctx context.Context
 	check := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: builders.AccessCheckNetworkPolicyName(env), Namespace: env.Namespace}}
 	if np == nil || !np.Enabled {
 		if err := r.deleteIfOwned(ctx, env, &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: egress.Name, Namespace: egress.Namespace}}); err != nil {
-			return r.applyFailed(env, pass, "NetworkPolicy", err)
+			return r.deleteFailed(env, pass, "NetworkPolicy", err)
 		}
 		if err := r.deleteIfOwned(ctx, env, apiServer); err != nil {
-			return r.applyFailed(env, pass, "NetworkPolicy", err)
+			return r.deleteFailed(env, pass, "NetworkPolicy", err)
 		}
 		if err := r.deleteIfOwned(ctx, env, check); err != nil {
-			return r.applyFailed(env, pass, "NetworkPolicy", err)
+			return r.deleteFailed(env, pass, "NetworkPolicy", err)
 		}
 		return nil
 	}
@@ -303,10 +303,10 @@ func (r *ClaudeEnvironmentReconciler) reconcileNetworkPolicy(ctx context.Context
 				return r.applyFailed(env, pass, "NetworkPolicy", err)
 			}
 		} else if err := r.deleteIfOwned(ctx, env, check); err != nil {
-			return r.applyFailed(env, pass, "NetworkPolicy", err)
+			return r.deleteFailed(env, pass, "NetworkPolicy", err)
 		}
 		if err := r.deleteIfOwned(ctx, env, apiServer); err != nil {
-			return r.applyFailed(env, pass, "NetworkPolicy", err)
+			return r.deleteFailed(env, pass, "NetworkPolicy", err)
 		}
 		return nil
 	}
@@ -324,12 +324,11 @@ func (r *ClaudeEnvironmentReconciler) reconcileNetworkPolicy(ctx context.Context
 		return r.applyFailed(env, pass, "NetworkPolicy", err)
 	}
 	if keep {
-		err = r.apply(ctx, env, builders.AccessCheckNetworkPolicy(env, obj))
-	} else {
-		err = r.deleteIfOwned(ctx, env, check)
-	}
-	if err != nil {
-		return r.applyFailed(env, pass, "NetworkPolicy", err)
+		if err := r.apply(ctx, env, builders.AccessCheckNetworkPolicy(env, obj)); err != nil {
+			return r.applyFailed(env, pass, "NetworkPolicy", err)
+		}
+	} else if err := r.deleteIfOwned(ctx, env, check); err != nil {
+		return r.deleteFailed(env, pass, "NetworkPolicy", err)
 	}
 	if err := r.apply(ctx, env, egress); err != nil {
 		return r.applyFailed(env, pass, "NetworkPolicy", err)
@@ -1094,24 +1093,25 @@ func (r *ClaudeEnvironmentReconciler) deleteOrchestratorObjects(ctx context.Cont
 // API error only: the workload objects reference the Secret by name and never
 // hold its value.
 func (r *ClaudeEnvironmentReconciler) applyFailed(env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass, kind string, err error) error {
-	return r.workloadFailed(env, pass, "apply", kind, err)
+	return r.workloadFailed(env, pass, selfhostedv1alpha1.ReasonWorkloadApplyFailed, "apply", kind, err)
 }
 
 // deleteFailed is applyFailed for an object of kind the environment no longer
-// needs and could not delete.
+// needs and could not delete, with its own reason.
 func (r *ClaudeEnvironmentReconciler) deleteFailed(env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass, kind string, err error) error {
-	return r.workloadFailed(env, pass, "delete", kind, err)
+	return r.workloadFailed(env, pass, selfhostedv1alpha1.ReasonWorkloadDeleteFailed, "delete", kind, err)
 }
 
 // workloadFailed reports that the operator could not verb an object of kind,
-// on the FleetAvailable condition and in a Warning event, and returns err.
-func (r *ClaudeEnvironmentReconciler) workloadFailed(env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass, verb, kind string, err error) error {
+// on the FleetAvailable condition and in a Warning event with reason, and
+// returns err.
+func (r *ClaudeEnvironmentReconciler) workloadFailed(env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass, reason, verb, kind string, err error) error {
 	msg := fmt.Sprintf("could not %s %s: %s", verb, kind, err.Error())
-	if reason := apierrors.ReasonForError(err); reason != metav1.StatusReasonUnknown {
-		msg = fmt.Sprintf("could not %s %s (%s): %s", verb, kind, reason, err.Error())
+	if apiReason := apierrors.ReasonForError(err); apiReason != metav1.StatusReasonUnknown {
+		msg = fmt.Sprintf("could not %s %s (%s): %s", verb, kind, apiReason, err.Error())
 	}
-	pass.set(selfhostedv1alpha1.ConditionFleetAvailable, metav1.ConditionFalse, selfhostedv1alpha1.ReasonWorkloadApplyFailed, msg)
-	r.Recorder.Event(env, corev1.EventTypeWarning, selfhostedv1alpha1.ReasonWorkloadApplyFailed, msg)
+	pass.set(selfhostedv1alpha1.ConditionFleetAvailable, metav1.ConditionFalse, reason, msg)
+	r.Recorder.Event(env, corev1.EventTypeWarning, reason, msg)
 	return err
 }
 

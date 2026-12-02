@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"net/netip"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -38,6 +39,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
@@ -617,7 +619,7 @@ var _ = Describe("ClaudeEnvironment fixed mode", func() {
 		}, timeout, interval).Should(Succeed())
 	})
 
-	It("reports a NetworkPolicy delete failure as WorkloadApplyFailed", func() {
+	It("reports a NetworkPolicy delete failure as WorkloadDeleteFailed", func() {
 		ns := newNamespace(ctx)
 		Expect(k8sClient.Create(ctx, envSecret(ns, "environment-secret"))).To(Succeed())
 		env := fixedEnv(ns)
@@ -640,7 +642,8 @@ var _ = Describe("ClaudeEnvironment fixed mode", func() {
 			c, err := condition(ctx, key, selfhostedv1alpha1.ConditionFleetAvailable)()
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(c.Status).To(Equal(metav1.ConditionFalse))
-			g.Expect(c.Reason).To(Equal(selfhostedv1alpha1.ReasonWorkloadApplyFailed))
+			g.Expect(c.Reason).To(Equal(selfhostedv1alpha1.ReasonWorkloadDeleteFailed))
+			g.Expect(c.Message).To(HavePrefix("could not delete NetworkPolicy"))
 			g.Expect(c.Message).To(ContainSubstring("injected NetworkPolicy delete failure"))
 		}, timeout, interval).Should(Succeed())
 		Expect(k8sClient.Get(ctx, npKey, &networkingv1.NetworkPolicy{})).To(Succeed())
@@ -680,48 +683,66 @@ var _ = Describe("ClaudeEnvironment fixed mode", func() {
 
 func mustQuantity(s string) resource.Quantity { return resource.MustParse(s) }
 
-func TestRunnerRBACDeleteFailureIsReported(t *testing.T) {
+func TestDeleteFailureIsReported(t *testing.T) {
 	scheme := runtime.NewScheme()
-	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, rbacv1.AddToScheme, selfhostedv1alpha1.AddToScheme} {
+	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, rbacv1.AddToScheme, networkingv1.AddToScheme, selfhostedv1alpha1.AddToScheme} {
 		if err := add(scheme); err != nil {
 			t.Fatal(err)
 		}
 	}
-	// The environment has no access list, so its runner Role is no longer
-	// needed; deleting it fails.
-	env := fixedEnv("rbac-delete-fails")
+	// The environment has neither an access list nor a network policy, so its
+	// runner Role and egress NetworkPolicy are no longer needed; deleting them fails.
+	env := fixedEnv("delete-fails")
 	env.UID = "00000000-0000-4000-8000-0000000000ee"
-	role := &rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: builders.RunnerRBACName(env), Namespace: env.Namespace}}
-	if err := controllerutil.SetControllerReference(env, role, scheme); err != nil {
-		t.Fatal(err)
+	cases := []struct {
+		obj       client.Object
+		reconcile func(*ClaudeEnvironmentReconciler, *selfhostedv1alpha1.ClaudeEnvironment, *statusPass) error
+	}{
+		{&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: builders.RunnerRBACName(env), Namespace: env.Namespace}},
+			func(r *ClaudeEnvironmentReconciler, e *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass) error {
+				return r.reconcileRunnerRBAC(context.Background(), e, pass)
+			}},
+		{&networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: builders.EnvironmentNetworkPolicy(env).Name, Namespace: env.Namespace}},
+			func(r *ClaudeEnvironmentReconciler, e *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass) error {
+				return r.reconcileNetworkPolicy(context.Background(), e, pass)
+			}},
 	}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(env, role).WithInterceptorFuncs(interceptor.Funcs{
-		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-			if _, ok := obj.(*rbacv1.Role); ok {
-				return apierrors.NewForbidden(rbacv1.Resource("roles"), obj.GetName(), errors.New("injected"))
+	for _, tc := range cases {
+		kind := reflect.TypeOf(tc.obj).Elem().Name()
+		t.Run(kind, func(t *testing.T) {
+			if err := controllerutil.SetControllerReference(env, tc.obj, scheme); err != nil {
+				t.Fatal(err)
 			}
-			return c.Delete(ctx, obj, opts...)
-		},
-	}).Build()
-	rec := record.NewFakeRecorder(10)
-	r := &ClaudeEnvironmentReconciler{Client: c, Reader: c, Scheme: scheme, Recorder: rec}
-	pass := newStatusPass(env)
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(env.DeepCopy(), tc.obj).WithInterceptorFuncs(interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if reflect.TypeOf(obj) == reflect.TypeOf(tc.obj) && obj.GetName() == tc.obj.GetName() {
+						return apierrors.NewForbidden(schema.GroupResource{}, obj.GetName(), errors.New("injected"))
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			}).Build()
+			rec := record.NewFakeRecorder(10)
+			r := &ClaudeEnvironmentReconciler{Client: c, Reader: c, Scheme: scheme, Recorder: rec}
+			e := env.DeepCopy()
+			pass := newStatusPass(e)
 
-	if err := r.reconcileRunnerRBAC(context.Background(), env, pass); !apierrors.IsForbidden(err) {
-		t.Fatalf("reconcileRunnerRBAC = %v, want the failed delete", err)
-	}
-	want := "could not delete Role (Forbidden)"
-	if c := meta.FindStatusCondition(env.Status.Conditions, selfhostedv1alpha1.ConditionFleetAvailable); c == nil ||
-		c.Status != metav1.ConditionFalse || !strings.HasPrefix(c.Message, want) {
-		t.Errorf("FleetAvailable = %+v, want False with a message that starts %q", c, want)
-	}
-	close(rec.Events)
-	var events []string
-	for e := range rec.Events {
-		events = append(events, e)
-	}
-	if len(events) != 1 || !strings.HasPrefix(events[0], corev1.EventTypeWarning+" "+selfhostedv1alpha1.ReasonWorkloadApplyFailed+" "+want) {
-		t.Errorf("events = %q, want one Warning that names the Role", events)
+			if err := tc.reconcile(r, e, pass); !apierrors.IsForbidden(err) {
+				t.Fatalf("reconcile = %v, want the failed delete", err)
+			}
+			want := "could not delete " + kind + " (Forbidden)"
+			if c := meta.FindStatusCondition(e.Status.Conditions, selfhostedv1alpha1.ConditionFleetAvailable); c == nil ||
+				c.Status != metav1.ConditionFalse || c.Reason != selfhostedv1alpha1.ReasonWorkloadDeleteFailed || !strings.HasPrefix(c.Message, want) {
+				t.Errorf("FleetAvailable = %+v, want False, reason %s, with a message that starts %q", c, selfhostedv1alpha1.ReasonWorkloadDeleteFailed, want)
+			}
+			close(rec.Events)
+			var events []string
+			for ev := range rec.Events {
+				events = append(events, ev)
+			}
+			if len(events) != 1 || !strings.HasPrefix(events[0], corev1.EventTypeWarning+" "+selfhostedv1alpha1.ReasonWorkloadDeleteFailed+" "+want) {
+				t.Errorf("events = %q, want one Warning that names the %s", events, kind)
+			}
+		})
 	}
 }
 

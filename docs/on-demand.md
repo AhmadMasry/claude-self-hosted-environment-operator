@@ -202,8 +202,8 @@ the orchestrator reach the API server addresses listed in the `default/kubernete
 
 ## Environment status
 
-Conditions: `FleetAvailable` has reasons `WorkloadAvailable`, `OrchestratorUnavailable`, `HookImageUnset`
-and `WorkloadApplyFailed`. Status fields: `onDemand.orchestratorReadyReplicas`, `pendingRunners`,
+Conditions: `FleetAvailable` has reasons `WorkloadAvailable`, `OrchestratorUnavailable`, `HookImageUnset`,
+`WorkloadApplyFailed` and `WorkloadDeleteFailed`. Status fields: `onDemand.orchestratorReadyReplicas`, `pendingRunners`,
 `runningRunners`.
 
 ## Metrics

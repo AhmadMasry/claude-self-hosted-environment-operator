@@ -43,6 +43,10 @@ const (
 	ReasonAccessListAudited     = "AccessListAudited"
 	ReasonAccessListMissing     = "AccessListMissing"
 	ReasonAccessListInvalid     = "AccessListInvalid"
+	// ReasonWorkloadDeleteFailed reports an object the environment no longer
+	// needs that the operator could not delete; ReasonWorkloadApplyFailed
+	// reports one it could not apply.
+	ReasonWorkloadDeleteFailed = "WorkloadDeleteFailed"
 	// ReasonEnvironmentKeyShared degrades an environment with an access list
 	// whose environment key another environment in the namespace also uses.
 	ReasonEnvironmentKeyShared = "EnvironmentKeyShared"
