@@ -61,7 +61,7 @@ func TestWorkOrderSecretName(t *testing.T) {
 }
 
 func TestRunnerName(t *testing.T) {
-	uuid := "a00da0f1-e514-5935-917c-e9a94c1930d4"
+	uuid := "00000000-0000-5000-8000-000000000001"
 	env := func(name, prefix string) *selfhostedv1alpha1.ClaudeEnvironment {
 		return &selfhostedv1alpha1.ClaudeEnvironment{
 			ObjectMeta: metav1.ObjectMeta{Name: name},

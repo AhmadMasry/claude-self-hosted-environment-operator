@@ -14,7 +14,7 @@ For an environment named `<env>` it creates a ServiceAccount, Role, RoleBinding 
 Because the manager can only grant what it holds, the manager itself needs `create, patch, delete` on Secrets.
 
 Each work order becomes one ClaudeRunner and one pod, both named `<prefix>-<orderID>`, where the prefix
-is `onDemand.runnerNamePrefix` or, when unset, the environment name: `platform-a00da0f1-e514-5935-917c-e9a94c1930d4`.
+is `onDemand.runnerNamePrefix` or, when unset, the environment name: `platform-00000000-0000-5000-8000-000000000001`.
 The pod name is also the runner's hostname and so its default `--client-label` in the claude.ai Activity tab
 and the runner metrics. Names stay within the 63 characters a hostname allows: the prefix is cut to fit next
 to the order ID, with no trailing dash or dot, and an order ID that leaves no room stands alone. The environment's
