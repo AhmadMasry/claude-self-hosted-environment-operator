@@ -419,7 +419,14 @@ type ClaudeEnvironmentStatus struct {
 // +kubebuilder:printcolumn:name="Replicas",type=integer,JSONPath=`.status.fixed.readyReplicas`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
-// ClaudeEnvironment is the Schema for the claudeenvironments API.
+// ClaudeEnvironment is the Schema for the claudeenvironments API. Its name is
+// at most 63 characters, the longest label value, because every object the
+// operator creates carries it in the label claude.cloudeng.ps/environment; with
+// fixed.persistentWorkspace it is at most 45, because Kubernetes labels each
+// pod of the StatefulSet <name>-runner with <name>-runner-<revision hash>, and
+// the hash has up to 10 characters.
+// +kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 63",message="metadata.name must be at most 63 characters: the operator labels every object it creates with claude.cloudeng.ps/environment=<name>, and a label value is at most 63 characters"
+// +kubebuilder:validation:XValidation:rule="!has(self.spec) || !has(self.spec.fixed) || !has(self.spec.fixed.persistentWorkspace) || size(self.metadata.name) <= 45",message="metadata.name must be at most 45 characters with fixed.persistentWorkspace: the operator names the StatefulSet <name>-runner, and Kubernetes labels its pods with <name>-runner-<revision hash of up to 10 characters>, which must fit in 63 characters"
 type ClaudeEnvironment struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`

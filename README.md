@@ -195,7 +195,9 @@ The list shows Mode, Ready, Replicas and Age. Conditions on `.status.conditions`
   has taken the session and Anthropic's retries cannot be cut off. An access list cannot be combined with
   `runner.settings.lockToAccount`, which locks a fleet to one account. Off by default; see
   [access lists](docs/authorization.md).
-- **Validation.** `runner.image` needs a tag or digest and may not be `:latest`. `baseDir` and
+- **Validation.** The environment's name is at most 63 characters, and at most 45 with
+  `fixed.persistentWorkspace`, because the objects the operator creates are named and labelled after it.
+  `runner.image` needs a tag or digest and may not be `:latest`. `baseDir` and
   `podTemplate.volumeMounts` may not use `/etc/claude`, `/home/runner` or `/tmp`. `runner.env` may not set
   `SELF_HOSTED_RUNNER_HOST_CONFIG_DIR`, `SELF_HOSTED_RUNNER_CLIENT_LABEL` or
   `SELF_HOSTED_RUNNER_ENVIRONMENT_SECRET` (use `runner.hostConfig`, `settings.clientLabel` and

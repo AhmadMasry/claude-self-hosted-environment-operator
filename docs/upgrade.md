@@ -58,6 +58,22 @@ since Kubernetes 1.30) an update that leaves an offending field unchanged is sti
 touches it must satisfy the new rule. Fix such objects at your next edit; `kubectl apply --dry-run=server`
 shows the CEL message without changing anything.
 
+**The exception: the name rules of the release after 0.6.0.** That release limits an environment's name to
+63 characters, and to 45 with `spec.fixed.persistentWorkspace`. These rules look at the whole object, so
+ratcheting never applies to them: from the moment the CRD is upgraded, every write to an environment with a
+longer name is refused, the operator's own status updates included. The operator keeps applying the
+environment's objects, but its status, conditions and events stop updating, the manager logs the rule's
+message on every retry, and no edit is accepted. Such an environment never got all its objects (a name over
+63 characters, or 49 and more with a persistent workspace) or ran only until its StatefulSet's next revision
+(46 to 48 with a persistent workspace). The only remedy is to delete it and create it again under a shorter
+name; deleting it is still accepted. With a persistent workspace the volume claims are named after the old
+name (`workspace-<name>-runner-<n>`): the StatefulSet leaves them in place, and their data does not follow
+to the new environment's claims by itself. List the affected environments before upgrading:
+
+    kubectl get claudeenvironments -A -o json | jq -r '.items[] | select((.metadata.name | length) > 63 or
+        (.spec.fixed.persistentWorkspace != null and (.metadata.name | length) > 45))
+        | "\(.metadata.namespace)/\(.metadata.name)"'
+
 The operator re-renders its workloads after an upgrade. A change in the rendered pod template (new flags,
 labels or defaults) rolls the runner Deployment or StatefulSet and the orchestrator Deployment once, under
 the same drain budget as any other rollout. The orchestrator always rolls, because its hook image is the

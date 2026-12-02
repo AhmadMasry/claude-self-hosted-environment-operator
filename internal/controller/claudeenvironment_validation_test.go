@@ -225,6 +225,20 @@ var _ = Describe("ClaudeEnvironment CEL validation", func() {
 		}
 	})
 
+	It("evaluates the name rules on an object without a spec", func() {
+		obj := &unstructured.Unstructured{}
+		obj.SetGroupVersionKind(selfhostedv1alpha1.GroupVersion.WithKind("ClaudeEnvironment"))
+		// Longer than 45, so the persistentWorkspace rule cannot be decided by its name alone.
+		obj.SetName(nameOfLength(maxStatefulEnvName + 1))
+		obj.SetNamespace("default")
+		err := k8sClient.Create(ctx, obj)
+		if err == nil {
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, obj) })
+			return
+		}
+		Expect(err.Error()).NotTo(ContainSubstring("no such key"))
+	})
+
 	DescribeTable("accepts valid specs and applies defaults",
 		func(mutate func(*selfhostedv1alpha1.ClaudeEnvironment)) {
 			env := baseEnv("valid")

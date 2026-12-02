@@ -14,6 +14,25 @@ All notable changes to this project are recorded here. The format follows
 
 ### Changed
 
+- The API server rejects a ClaudeEnvironment whose name is longer than 63 characters, or longer than 45 with
+  `fixed.persistentWorkspace`, with `metadata.name must be at most 63 characters: ...` or `metadata.name must
+  be at most 45 characters with fixed.persistentWorkspace: ...`. Such a name was accepted before, and then the
+  objects named or labelled after it failed one by one with errors that did not name the cause: past 63
+  characters every object, because each carries the name in the label `claude.cloudeng.ps/environment`; past
+  45 with a persistent workspace the StatefulSet's pods, whenever their revision label
+  `<name>-runner-<hash>`, whose hash has up to 10 characters, came out longer than the 63 characters
+  Kubernetes allows.
+
+  The rules also apply to an environment that already exists with a longer name, from the moment the CRD is
+  upgraded: a name longer than 63 characters in any mode, or longer than 45 with a persistent workspace. Such
+  an environment either never got all its objects (over 63 characters, or 49 and more with a persistent
+  workspace) or ran only until its StatefulSet's next revision drew a 10-digit hash (46 to 48). The operator
+  keeps applying its objects, but its status, conditions and events stop updating, the manager logs the
+  rule's message on every retry, and no edit to it is accepted. The remedy is to delete it and create it
+  again under a shorter name. With a persistent workspace the volume claims are named after the old name
+  (`workspace-<name>-runner-<n>`): the StatefulSet leaves them in place, and their data does not follow to
+  the new environment's claims by itself. See [upgrade](docs/upgrade.md#when-the-crd-schema-gets-stricter)
+  for a command that lists such environments before upgrading.
 - `make lint` also lints the kind suite (`test/e2e`) and the chart contract test (`test/chart`), which build
   only with the `e2e` and `chart` tags and were skipped before.
 - A session that reached a runner busy with another account's session (a pod that runs the access check,
