@@ -172,7 +172,7 @@ The list shows Mode, Ready, Replicas and Age. Conditions on `.status.conditions`
 |---|---|
 | `Ready` | The environment is serving as configured |
 | `SecretFound` | The environment Secret and its key exist (`SecretMissing`, `SecretKeyMissing`) |
-| `FleetAvailable` | Enough runners are available (on-demand: `OrchestratorUnavailable` when the orchestrator is not ready, `WorkloadApplyFailed` when applying the workload failed; `WorkloadDeleteFailed` when an object the environment no longer needs could not be deleted) |
+| `FleetAvailable` | Enough runners are available (`True/WorkloadAvailable`). `False` reasons: `WorkloadUnavailable` (fixed: the runner Deployment or StatefulSet is not yet available), `OrchestratorUnavailable` (on-demand: the orchestrator is not ready), `HookImageUnset` (on-demand, and a fixed fleet with an access list: the operator has no hook image), `WorkloadApplyFailed` (both modes: applying an object failed), `WorkloadDeleteFailed` (both modes: an object the environment no longer needs could not be deleted) |
 | `Progressing` | A rollout or scale change is under way |
 | `Degraded` | Something needs attention, for example `ConfigMapMissing`, `GracePeriodTooShort`, `RunnerFailedStart`, `HookImageUnset` |
 | `SecretOnRunners` | The Secret is mounted on runner pods; `False/OnDemandSecretOnOrchestrator` in on-demand mode |

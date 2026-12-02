@@ -240,6 +240,12 @@ When a lock's account is taken off the list, the operator stops the session: on 
 pod; on a warm pool it ends the standby runner as `Failed` with reason `Unauthorized` and deletes its pod.
 Anthropic hands the session to another runner, whose check refuses it with the reason. How long the deleted
 pod can keep running is under [Removing access](#removing-access).
+In Enforce mode, if the session ends before the operator sees the change, a standby runner whose pod has
+finished ends with its pod's outcome, `Succeeded` after a session that ended normally or `Failed` if the
+pod failed, with no event, as in on-demand mode. A fixed fleet still reports that pod with an
+`Unauthorized` event on the environment when it replaces it. In Audit mode nothing is stopped; once the
+pod has finished, a standby runner whose account the list refuses gets an `UnauthorizedAudit` event, and a
+fixed fleet reports the replaced pod with an `UnauthorizedAudit` event on the environment.
 
 ### What the check prints
 
@@ -643,11 +649,11 @@ Run in Audit mode until the events stop naming people who should have access, th
   own token.
 - **Session code in a runner pod that runs the check.** It runs as the same user as the check and can read
   the pod's API token. With the operator's `<env>-runner` ServiceAccount that token can read the list, read a
-  lock whose name it knows, and create one lock, and nothing else; a ServiceAccount named in
-  `podTemplate.serviceAccountName` adds every right bound to it, so give it none. The lock is written before Claude starts and cannot be changed or
-  deleted with the `<env>-runner` token. With the `runner-locks` admission policy the token can
-  create no lock but its own pod's; without it, RBAC alone lets it create a lock under any name (see
-  [hardening](hardening.md#admission-policy)).
+  lock whose name it knows, and create locks, and nothing else; a ServiceAccount named in
+  `podTemplate.serviceAccountName` adds every right bound to it, so give it none. The lock is written
+  before Claude starts and cannot be changed or deleted with the `<env>-runner` token. With the
+  `runner-locks` admission policy the token can create no lock but its own pod's; without it, RBAC alone
+  lets it create a lock under any name (see [hardening](hardening.md#admission-policy)).
 - **The people who are not on the list, with `refusal: InSession`.** Each of their attempts starts a
   refusal pod. It runs nothing they control, and about five run at a time for an environment, but they
   can keep those five busy, each with the resources of a runner pod. With `AtSpawn` they can start nothing.
