@@ -1,8 +1,8 @@
 # Access lists on fixed fleets and warm pools: design
 
 Date: 2026-12-01
-Status: approved by the user on 2026-12-01; built on the branch `feat/access-lists-fleets-pools`
-with the refinements listed in section 15; not released
+Status: approved by the user on 2026-12-01; built with the refinements listed in section 15;
+released in 0.6.0. The real-environment run of section 10 has not been done yet.
 Extends: `docs/authorization.md` (access lists as shipped in v0.4.0, v0.4.1 and v0.5.0) and
 `docs/superpowers/specs/2026-10-02-claude-selfhosted-operator-design.md`
 

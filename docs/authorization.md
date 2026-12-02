@@ -156,7 +156,12 @@ stopped over a list the environment no longer names.
 A fixed fleet has no spawn request, and a standby runner of a warm pool is started before any session exists
 and takes whatever session is queued next. Neither tells the operator whose session it is before a runner
 has taken it. So the check runs in the runner pod, in the runner pods of a protected fixed fleet and in the
-standby runner pods of a protected warm pool:
+standby runner pods of a protected warm pool.
+
+As of 0.6.0 the check is tested on envtest and on kind with a stand-in runner. It has not been run against a
+real Anthropic environment yet.
+
+How a session goes:
 
 1. A runner takes the session and clones its repository. This is Anthropic's runner; nothing of the
    operator's runs before this point.

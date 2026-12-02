@@ -5,6 +5,11 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-02
+
+The access check on fixed fleets and warm pools is tested on envtest and on kind with a stand-in runner. It
+has not been run against a real Anthropic environment yet.
+
 ### Validation change that affects on-demand environments
 
 - An access list together with `--lock-to-account` is rejected, in every mode, on-demand included. The
@@ -310,7 +315,8 @@ section for what that promises.
 
 - The manager's `--zap-*` flags; use `--log-level` and `--log-format`.
 
-[Unreleased]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.3.1...v0.4.0
