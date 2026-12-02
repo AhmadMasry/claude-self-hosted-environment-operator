@@ -340,7 +340,16 @@ var _ = Describe("ClaudeEnvironment CEL validation", func() {
 			Expect(saved[i]["x-kubernetes-validations"]).NotTo(BeNil(), strings.Join(path, "."))
 		}
 		setRules([]map[string]any{{}, {}})
-		DeferCleanup(func() { setRules(saved) })
+		DeferCleanup(func() {
+			setRules(saved)
+			// Wait until the API server enforces the rules again, as the passing path does.
+			Eventually(func() error {
+				probe := fixedEnv("default")
+				probe.Name = "probe"
+				withConfigMapRefs(probe, "Platform-Access", "accounts")
+				return k8sClient.Create(ctx, probe, client.DryRunAll)
+			}, timeout, interval).Should(MatchError(ContainSubstring(configMapNameMessage)))
+		})
 
 		ns := newNamespace(ctx)
 		Expect(k8sClient.Create(ctx, envSecret(ns, "environment-secret"))).To(Succeed())
