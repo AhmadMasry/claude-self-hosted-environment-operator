@@ -765,6 +765,71 @@ func TestDeleteFailureIsReported(t *testing.T) {
 	}
 }
 
+// A protected fleet without the operator's image reconciles its runner RBAC
+// before it reports HookImageUnset, so a failed apply is what FleetAvailable
+// shows, and the image is reported only once the RBAC is in place.
+func TestHookImageUnsetComesAfterTheRunnerRBAC(t *testing.T) {
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, appsv1.AddToScheme, rbacv1.AddToScheme, selfhostedv1alpha1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := context.Background()
+	env := protectedFleet("hook-unset-rbac")
+	env.UID = "00000000-0000-4000-8000-0000000000ef"
+	failing := true
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(env.DeepCopy()).WithInterceptorFuncs(interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*corev1.ServiceAccount); ok && failing {
+				return apierrors.NewForbidden(schema.GroupResource{Resource: "serviceaccounts"}, obj.GetName(), errors.New("injected"))
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	}).Build()
+	r := &ClaudeEnvironmentReconciler{Client: c, Reader: c, Scheme: scheme, Recorder: record.NewFakeRecorder(10)}
+	reasons := func(pass *statusPass) []string {
+		out := make([]string, 0, len(pass.events))
+		for _, ev := range pass.events {
+			out = append(out, ev.reason)
+		}
+		return out
+	}
+
+	e := env.DeepCopy()
+	pass := newStatusPass(e)
+	if _, err := r.reconcileFixed(ctx, e, pass, nil, nil); !apierrors.IsForbidden(err) {
+		t.Fatalf("reconcileFixed = %v, want the failed apply", err)
+	}
+	if got := meta.FindStatusCondition(e.Status.Conditions, selfhostedv1alpha1.ConditionFleetAvailable); got == nil ||
+		got.Reason != selfhostedv1alpha1.ReasonWorkloadApplyFailed || !strings.HasPrefix(got.Message, "could not apply ServiceAccount") {
+		t.Errorf("FleetAvailable = %+v, want WorkloadApplyFailed for the ServiceAccount", got)
+	}
+	if got := reasons(pass); len(got) != 0 {
+		t.Errorf("queued events %q on a pass whose RBAC failed, want none", got)
+	}
+
+	failing = false
+	e = env.DeepCopy()
+	pass = newStatusPass(e)
+	if _, err := r.reconcileFixed(ctx, e, pass, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := meta.FindStatusCondition(e.Status.Conditions, selfhostedv1alpha1.ConditionFleetAvailable); got == nil ||
+		got.Reason != selfhostedv1alpha1.ReasonHookImageUnset {
+		t.Errorf("FleetAvailable = %+v, want HookImageUnset", got)
+	}
+	if got := reasons(pass); len(got) != 1 || got[0] != selfhostedv1alpha1.ReasonHookImageUnset {
+		t.Errorf("queued events %q, want one HookImageUnset", got)
+	}
+	key := types.NamespacedName{Name: builders.RunnerRBACName(env), Namespace: env.Namespace}
+	for _, obj := range []client.Object{&corev1.ServiceAccount{}, &rbacv1.Role{}, &rbacv1.RoleBinding{}} {
+		if err := c.Get(ctx, key, obj); err != nil {
+			t.Errorf("runner %T: %v", obj, err)
+		}
+	}
+}
+
 func TestTemplateServiceAccountOwned(t *testing.T) {
 	entry := func(manager string, op metav1.ManagedFieldsOperationType, fields string) metav1.ManagedFieldsEntry {
 		return metav1.ManagedFieldsEntry{Manager: manager, Operation: op, FieldsType: "FieldsV1",
