@@ -49,7 +49,9 @@ All notable changes to this project are recorded here. The format follows
   the new environment's claims by itself. See [upgrade](docs/upgrade.md#when-the-crd-schema-gets-stricter)
   for a command that lists such environments before upgrading.
 - The API server rejects a ClaudeEnvironment without `spec` with `spec: Required value`; it was accepted
-  before, and the operator then reported a missing Secret.
+  before, and the operator then reported a missing Secret. Such an environment never worked; one stored
+  before the upgrade keeps getting its status updates and can be deleted, but any edit that does not add
+  `spec`, such as a label or an annotation, is refused.
 - A failed delete of an object an environment no longer needs (an egress NetworkPolicy) is reported with
   the new reason `WorkloadDeleteFailed` instead of `WorkloadApplyFailed`, on `FleetAvailable` and the Warning
   event, and its message says `could not delete NetworkPolicy` instead of `could not apply NetworkPolicy`;
@@ -98,7 +100,8 @@ All notable changes to this project are recorded here. The format follows
   deletion was requested keeps its own outcome. A pod that had started gives the runner its
   `status.startedAt` and its spawn duration, also when the operator first sees it running as it is deleted.
   A refusal runner (`authorization.refusal: InSession`) whose pod is deleted still ends `Unauthorized` once
-  its pod has finished, and counts as `unauthorized`, as before.
+  the operator sees its pod finished, and counts as `unauthorized`, as before; a refusal pod that is gone
+  before the operator sees it finished still ends the runner `PodLost`, as in 0.6.0.
 - Removing `runner.podTemplate.serviceAccountName` from a fixed fleet without an access list left the pods
   running as the removed ServiceAccount: the API server copies the name into the deprecated field
   `serviceAccount`, which the operator's apply did not own, and read it back as the name. The operator now

@@ -58,25 +58,32 @@ since Kubernetes 1.30) an update that leaves an offending field unchanged is sti
 touches it must satisfy the new rule. Fix such objects at your next edit; `kubectl apply --dry-run=server`
 shows the CEL message without changing anything.
 
+**A missing `spec`.** The release after 0.6.0 makes `spec` required on a ClaudeEnvironment. Ratcheting does
+not cover a missing required field: an environment stored without `spec` keeps getting the operator's status
+updates and can be deleted, but any edit that does not add `spec`, such as a label or an annotation, is
+refused with `spec: Required value`. Such an environment never worked (the operator reported a missing
+Secret); delete it, or give it a complete `spec`.
+
 **The exception: the name rules of the release after 0.6.0.** That release limits an environment's name to
 63 characters, and with `spec.fixed.persistentWorkspace` to 45 characters without a dot. These rules look
 at the whole object, so ratcheting never applies to them: from the moment the CRD is upgraded, every write to
 an environment with such a name is refused, the operator's own status updates included. The operator keeps
-applying the environment's objects, but its status and conditions stop updating, and with them the events the operator
-sends when a status changes; events it sends directly, such as a failed apply, still appear. The manager
-logs the rule's message on every retry, and no edit is accepted. An environment named over 63 characters
-could not create its objects. One with a persistent workspace and a name of 46 to 54 characters could
-create its pods only while its StatefulSet's revision hash happened to be short, which gets rarer with every
-extra character; with 55 characters or more it never could, whatever the hash, because the pods' label
-`<name>-runner-<hash>` would be longer than 63 characters. One with a persistent workspace and a dot in its name never had its StatefulSet:
-Kubernetes refuses a dot in a StatefulSet's name, and the operator reported `WorkloadApplyFailed`. The only
-remedy is to delete it and create it again under a shorter name, or one without a dot; deleting it is still
-accepted. With a persistent workspace the volume claims are named after the old
-name (`workspace-<name>-runner-<n>`): the StatefulSet leaves them in place, and their data does not follow
-to the new environment's claims by itself. List the affected environments before upgrading:
+applying the environment's objects, but its status and conditions stop updating, and with them the events the
+operator sends when a status changes; events it sends directly, such as a failed apply, still appear. The
+manager logs the rule's message on every retry, and no edit is accepted. An environment named over 63
+characters could not create its objects. One with a persistent workspace and a name of 46 to 54 characters
+could create its pods only while its StatefulSet's revision hash happened to be short, which gets rarer with
+every extra character; with 55 characters or more it never could, whatever the hash, because the pods' label
+`<name>-runner-<hash>` would be longer than 63 characters. One with a persistent workspace and a dot in its
+name never had its StatefulSet: Kubernetes refuses a dot in a StatefulSet's name, and the operator reported
+`WorkloadApplyFailed`. The only remedy is to delete it and create it again under a shorter name, or one
+without a dot; deleting it is still accepted. With a persistent workspace the volume claims are named after
+the old name (`workspace-<name>-runner-<n>`): the StatefulSet leaves them in place, and their data does not
+follow to the new environment's claims by itself. List the affected environments before upgrading:
 
     kubectl get claudeenvironments -A -o json | jq -r '.items[] | select((.metadata.name | length) > 63 or
-        (.spec.fixed.persistentWorkspace != null and ((.metadata.name | length) > 45 or (.metadata.name | contains(".")))))
+        (.spec.fixed.persistentWorkspace != null
+          and ((.metadata.name | length) > 45 or (.metadata.name | contains(".")))))
         | "\(.metadata.namespace)/\(.metadata.name)"'
 
 The operator re-renders its workloads after an upgrade. A change in the rendered pod template (new flags,
