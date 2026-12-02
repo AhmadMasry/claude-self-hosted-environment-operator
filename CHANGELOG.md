@@ -14,6 +14,12 @@ All notable changes to this project are recorded here. The format follows
 
 ### Changed
 
+- On a fixed fleet with an access list, the runner container's readiness probe starts one second after the
+  runner and runs every two seconds (`initialDelaySeconds: 1`, `periodSeconds: 2`), instead of after five
+  and every ten. The operator replaces such a pod once its restarted runner is ready, so the pod goes, and a
+  session waiting for it starts, sooner. `failureThreshold: 15` keeps a failing runner reported not ready
+  after about 30 seconds, as before. The fleet gets the probe with the roll every upgrade already gives it;
+  other pods, an unprotected fleet's included, keep their probes and do not roll.
 - The API server rejects a ClaudeEnvironment whose name is longer than 63 characters, or longer than 45 with
   `fixed.persistentWorkspace`, with `metadata.name must be at most 63 characters: ...` or `metadata.name must
   be at most 45 characters with fixed.persistentWorkspace: ...`. Such a name was accepted before, and then the

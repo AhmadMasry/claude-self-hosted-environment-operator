@@ -83,6 +83,11 @@ belong to their ClaudeRunner, not to the orchestrator, and sessions in progress 
 releases its leader lease on shutdown, so the new manager pod takes over without waiting out the lease;
 ClaudeRunners created during the handover get their pods as soon as it is in.
 
+A fixed fleet with an access list rolls on every upgrade, because the `install-access-check` init container
+of its pods runs the operator image. From the release after 0.6.0 that roll also gives its runner container
+a readiness probe that starts one second after the runner and runs every two seconds; a fleet without an
+access list keeps its probe and does not roll for it.
+
 ### Notes for the hardening release
 
 - The manager no longer accepts the `--zap-*` flags. Logging is set with `--log-format` (`json` or `text`)

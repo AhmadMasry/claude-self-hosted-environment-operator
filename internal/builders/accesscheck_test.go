@@ -673,3 +673,39 @@ func TestRunnerServiceAccountMountsNoTokenByItself(t *testing.T) {
 		}
 	})
 }
+
+// probeTiming is the timing of a probe: initial delay, period, failure threshold.
+func probeTiming(p *corev1.Probe) [3]int32 {
+	return [3]int32{p.InitialDelaySeconds, p.PeriodSeconds, p.FailureThreshold}
+}
+
+func TestWithAccessCheckProbesAFleetRunnersReadinessSooner(t *testing.T) {
+	plain := runnerContainer(t, FixedDeployment(testEnv(), "hash", nil).Spec.Template.Spec)
+	_, spec := checkedFleetPod(t, protectedFleet())
+	c := runnerContainer(t, spec)
+	if got, want := probeTiming(c.ReadinessProbe), [3]int32{1, 2, 15}; got != want {
+		t.Errorf("readiness timing: got %v want %v", got, want)
+	}
+	// Only the timing changes: path, port, timeout and success threshold stay.
+	ready := c.ReadinessProbe.DeepCopy()
+	ready.InitialDelaySeconds, ready.PeriodSeconds, ready.FailureThreshold = plain.ReadinessProbe.InitialDelaySeconds, plain.ReadinessProbe.PeriodSeconds, plain.ReadinessProbe.FailureThreshold
+	if !reflect.DeepEqual(ready, plain.ReadinessProbe) {
+		t.Errorf("readiness probe: got %+v want %+v apart from its timing", c.ReadinessProbe, plain.ReadinessProbe)
+	}
+	if !reflect.DeepEqual(c.LivenessProbe, plain.LivenessProbe) {
+		t.Errorf("liveness probe: got %+v want %+v", c.LivenessProbe, plain.LivenessProbe)
+	}
+
+	// Every other runner pod keeps 5 and 10 and the default threshold.
+	unchanged := [3]int32{5, 10, 0}
+	_, standby := checkedPoolPod(t, protectedPool())
+	for name, s := range map[string]corev1.PodSpec{
+		"unprotected fleet": FixedDeployment(testEnv(), "hash", nil).Spec.Template.Spec,
+		"on-demand runner":  OnDemandRunnerPod(onDemandEnv(), testRunner(), "hash", nil).Spec,
+		"warm pool standby": standby,
+	} {
+		if got := probeTiming(runnerContainer(t, s).ReadinessProbe); got != unchanged {
+			t.Errorf("%s: readiness timing %v want %v", name, got, unchanged)
+		}
+	}
+}

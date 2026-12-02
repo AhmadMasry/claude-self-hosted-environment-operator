@@ -218,9 +218,10 @@ Two rules hold on every pod that runs the check:
   be replaced. The check compares the start time of the container's first process (from `/proc`) with the
   lock's `checkedAt`, in whole seconds.
 - **A fixed-fleet pod serves one account for its whole life.** After its runner has served or refused a
-  session it exits. The kubelet restarts the runner in the same pod, and the operator deletes the pod once
-  the restarted runner is ready, 5 to 15 seconds later, so that the runner acts on the stop signal, or at
-  once when the kubelet holds the runner back instead of restarting it; the Deployment starts a fresh one.
+  session it exits. The kubelet restarts the runner in the same pod. These pods probe the runner's
+  readiness one second after it starts and every two seconds after that, and the operator deletes the pod
+  once that probe has passed, so that the runner acts on the stop signal, or at once when the kubelet holds
+  the runner back instead of restarting it; the Deployment starts a fresh one.
   A session the restarted runner takes in the meantime, even one of the same, listed account, is held by
   the check, handed back when the pod is deleted, and started by another runner with no failure shown; it
   is not started and then interrupted. That session is delayed; see [Limits](#limits). The operator

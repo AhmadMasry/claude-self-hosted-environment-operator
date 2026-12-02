@@ -84,6 +84,14 @@ const (
 	// identityTokenSeconds is the life of the projected token; the kubelet
 	// rotates it well before then.
 	identityTokenSeconds = int64(600)
+	// The readiness probe of a protected fleet's runner. The operator replaces
+	// such a pod once its restarted runner is ready, so the probe starts one
+	// second after the runner and runs every two seconds; fifteen failures
+	// keep the time a failing runner takes to be reported not ready at about
+	// 30 seconds, as with the default probe's three failures ten seconds apart.
+	fleetReadinessDelaySeconds     = int32(1)
+	fleetReadinessPeriodSeconds    = int32(2)
+	fleetReadinessFailureThreshold = int32(15)
 	// clusterCAConfigMap is published in every namespace by the API server.
 	clusterCAConfigMap = "kube-root-ca.crt"
 	clusterCAKey       = "ca.crt"
@@ -196,7 +204,10 @@ func identityVolume() corev1.Volume {
 // wrapper's, before the environment's extraArgs, and the wrapper becomes the
 // program the check hands over to. The pod runs as the runner ServiceAccount
 // and gets a projected identity; automountServiceAccountToken is left as the
-// environment sets it. The environment must have spec.authorization.
+// environment sets it. On a fixed fleet the runner's readiness probe starts
+// after one second and runs every two, so a pod the operator replaces once
+// its restarted runner is ready goes sooner. The environment must have
+// spec.authorization.
 //
 // It returns an error when the runner's arguments do not end the way
 // RunnerArgs builds them; meta and spec are then partly changed and must not
@@ -232,6 +243,11 @@ func WithAccessCheck(meta *metav1.ObjectMeta, spec *corev1.PodSpec, env *selfhos
 		c := &spec.Containers[i]
 		if c.Name != RunnerContainerName {
 			continue
+		}
+		if env.Spec.Fixed != nil {
+			c.ReadinessProbe.InitialDelaySeconds = fleetReadinessDelaySeconds
+			c.ReadinessProbe.PeriodSeconds = fleetReadinessPeriodSeconds
+			c.ReadinessProbe.FailureThreshold = fleetReadinessFailureThreshold
 		}
 		c.VolumeMounts = append(c.VolumeMounts,
 			corev1.VolumeMount{Name: volAccessCheck, MountPath: AccessCheckMountPath, ReadOnly: true},
