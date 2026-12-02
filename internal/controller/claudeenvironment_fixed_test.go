@@ -844,6 +844,31 @@ var _ = Describe("ClaudeEnvironment protected fixed fleet", func() {
 		}, 2*time.Second, interval).Should(BeTrue())
 	})
 
+	It("keeps the runner RBAC and the AccessRestricted text right without a hook image", func() {
+		env := protectedFleet(newNamespace(ctx))
+		key := start(env)
+		rbacKey := types.NamespacedName{Name: builders.RunnerRBACName(env), Namespace: env.Namespace}
+		Expect(k8sClient.Get(ctx, rbacKey, &corev1.ServiceAccount{})).To(Succeed())
+
+		envReconciler.SetHookImage("")
+		DeferCleanup(func() { envReconciler.SetHookImage(testHookImage) })
+		poke(ctx, key, "unset")
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionFleetAvailable), timeout, interval).Should(
+			haveReason(metav1.ConditionFalse, selfhostedv1alpha1.ReasonHookImageUnset))
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), timeout, interval).Should(And(
+			haveReason(metav1.ConditionTrue, selfhostedv1alpha1.ReasonAccessListEnforced),
+			HaveField("Message", HaveSuffix("; no new pod starts with the check until the operator's hook image is set"))))
+
+		By("removing the operator's ServiceAccount once the pod template names its own")
+		const teamSA = "fleet-team-sa"
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) { e.Spec.Runner.PodTemplate.ServiceAccountName = teamSA })
+		Eventually(func() bool { return apierrors.IsNotFound(k8sClient.Get(ctx, rbacKey, &corev1.ServiceAccount{})) }, timeout, interval).Should(BeTrue())
+		Eventually(func() ([]rbacv1.Subject, error) {
+			got := &rbacv1.RoleBinding{}
+			return got.Subjects, k8sClient.Get(ctx, rbacKey, got)
+		}, timeout, interval).Should(ConsistOf(rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Name: teamSA, Namespace: env.Namespace}))
+	})
+
 	It("removes a running fleet when a list is added and there is no hook image", func() {
 		ns := newNamespace(ctx)
 		Expect(k8sClient.Create(ctx, envSecret(ns, "environment-secret"))).To(Succeed())

@@ -450,6 +450,10 @@ func (r *ClaudeEnvironmentReconciler) reportAccessList(ctx context.Context, env 
 		msg += "; refusals are shown in the session"
 	}
 	switch {
+	case builders.RunsAccessCheck(env) && r.hookImage() == "":
+		// The check is installed from the operator's image (see reconcileFixed
+		// and the ClaudeRunner controller's standby pods).
+		msg += "; no new pod starts with the check until the operator's hook image is set"
 	case builders.RunsAccessCheck(env) && env.Spec.Fixed != nil:
 		msg += "; the check runs in the runner pods"
 	case builders.RunsAccessCheck(env):
@@ -658,10 +662,16 @@ func (r *ClaudeEnvironmentReconciler) reconcileFixed(ctx context.Context, env *s
 				return ctrl.Result{}, err
 			}
 		}
+		env.Status.Fixed = nil
+		// The runner RBAC still follows the environment, so nothing it no
+		// longer needs waits for the image. It comes first, so that a failure
+		// is what the condition shows and the image is otherwise.
+		if err := r.reconcileRunnerRBAC(ctx, env, pass); err != nil {
+			return ctrl.Result{}, err
+		}
 		msg := hookImageUnsetMessage + "; a fixed fleet with an access list does not run without it"
 		pass.set(selfhostedv1alpha1.ConditionFleetAvailable, metav1.ConditionFalse, selfhostedv1alpha1.ReasonHookImageUnset, msg)
 		pass.degradeOnce(r.Recorder, env, selfhostedv1alpha1.ReasonHookImageUnset, msg)
-		env.Status.Fixed = nil
 		return ctrl.Result{RequeueAfter: requeueAfterUserFix}, nil
 	}
 	if err := r.reconcileRunnerRBAC(ctx, env, pass); err != nil {
@@ -829,10 +839,16 @@ func (r *ClaudeEnvironmentReconciler) reconcileOnDemand(ctx context.Context, env
 	}
 
 	if r.hookImage() == "" {
+		env.Status.OnDemand = nil
+		// The runner RBAC still follows the environment, so nothing it no
+		// longer needs waits for the image. It comes first, so that a failure
+		// is what the condition shows and the image is otherwise.
+		if err := r.reconcileRunnerRBAC(ctx, env, pass); err != nil {
+			return ctrl.Result{}, err
+		}
 		msg := hookImageUnsetMessage
 		pass.set(selfhostedv1alpha1.ConditionFleetAvailable, metav1.ConditionFalse, selfhostedv1alpha1.ReasonHookImageUnset, msg)
 		pass.degradeOnce(r.Recorder, env, selfhostedv1alpha1.ReasonHookImageUnset, msg)
-		env.Status.OnDemand = nil
 		return ctrl.Result{RequeueAfter: requeueAfterUserFix}, nil
 	}
 

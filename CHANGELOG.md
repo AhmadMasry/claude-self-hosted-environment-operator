@@ -69,6 +69,11 @@ All notable changes to this project are recorded here. The format follows
   no longer needs them, it retried without saying why. It now sets `FleetAvailable` to `False` with reason
   `WorkloadApplyFailed` and the message `could not delete <Kind>`, and emits a Warning event, as it does
   for a failed apply.
+- An operator without its hook image (`--hook-image`) left an environment's runner ServiceAccount, Role and
+  RoleBinding as they were until the image was set, so the ones of an access list removed in the meantime
+  stayed. They now follow the environment on every pass. The `AccessRestricted` message of a protected
+  fixed fleet or warm pool no longer says that the check runs in the runner pods while no new pod can be
+  given it; it ends with `no new pod starts with the check until the operator's hook image is set`.
 
 ### Docs
 

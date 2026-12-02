@@ -68,6 +68,10 @@ from selecting it: that part belongs to Anthropic.
    `status: "True"`, reason `AccessListEnforced` and the message `2 accounts allowed by ConfigMap
    "prod-access" key "accounts"` mean the list is read and enforced. On a fixed fleet the message ends with
    `; the check runs in the runner pods`, on a warm pool with `; the check runs in standby runner pods`.
+   When the operator has no hook image of its own (`--hook-image`), both end with `; no new pod starts with
+   the check until the operator's hook image is set`: the check is installed from that image, so a fixed
+   fleet does not run and a warm pool starts no new standby pod, while standby pods already running keep
+   their check.
    In Enforce mode, while a fixed fleet rolls out the check, the condition is `False` with reason
    `AccessCheckPending` and the message `<n> of <total> runner pods do not run the access check yet`; those
    pods still serve every account. In Audit mode it stays `AccessListAudited`. On a warm pool, a runner that

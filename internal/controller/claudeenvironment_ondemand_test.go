@@ -470,6 +470,22 @@ var _ = Describe("ClaudeEnvironment protected warm pool", func() {
 		expectRunnerRBACGone(runnerKey(ns))
 	})
 
+	It("removes them without a hook image when the access list is removed", func() {
+		ns := newNamespace(ctx)
+		key := createPool(ns, nil)
+		envReconciler.SetHookImage("")
+		DeferCleanup(func() { envReconciler.SetHookImage(testHookImage) })
+		poke(ctx, key, "unset")
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionDegraded), timeout, interval).Should(
+			haveReason(metav1.ConditionTrue, selfhostedv1alpha1.ReasonHookImageUnset))
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), timeout, interval).Should(And(
+			haveReason(metav1.ConditionTrue, selfhostedv1alpha1.ReasonAccessListEnforced),
+			HaveField("Message", HaveSuffix("; no new pod starts with the check until the operator's hook image is set"))))
+
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) { e.Spec.Authorization = nil })
+		expectRunnerRBACGone(runnerKey(ns))
+	})
+
 	It("removes them when minIdle returns to 0", func() {
 		ns := newNamespace(ctx)
 		key := createPool(ns, nil)
