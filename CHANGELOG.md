@@ -18,8 +18,9 @@ All notable changes to this project are recorded here. The format follows
   runner and runs every two seconds (`initialDelaySeconds: 1`, `periodSeconds: 2`), instead of after five
   and every ten. The operator replaces such a pod once its restarted runner is ready, so the pod goes, and a
   session waiting for it starts, sooner. `failureThreshold: 15` keeps a failing runner reported not ready
-  after about 30 seconds, as before. The fleet gets the probe with the roll every upgrade already gives it;
-  other pods, an unprotected fleet's included, keep their probes and do not roll.
+  after about 30 seconds, as before. The fleet gets the probe when it next rolls: a fleet with an access
+  list rolls whenever an upgrade changes the operator image. Other pods, an unprotected fleet's included,
+  keep their probes and do not roll.
 - The API server rejects a ClaudeEnvironment whose name is longer than 63 characters, or longer than 45 with
   `fixed.persistentWorkspace`, with `metadata.name must be at most 63 characters: ...` or `metadata.name must
   be at most 45 characters with fixed.persistentWorkspace: ...`. Such a name was accepted before, and then the
@@ -36,8 +37,9 @@ All notable changes to this project are recorded here. The format follows
   upgraded: a name longer than 63 characters in any mode, or, with a persistent workspace, longer than 45 or
   with a dot. An environment with a dot in its name and a persistent workspace never had its StatefulSet. An
   environment named over 63 characters could not create its objects; one with a persistent workspace and a
-  name of 46 characters or more could create its pods only while its StatefulSet's revision hash happened
-  to be short, which gets rarer with every extra character. The operator keeps applying its objects, but its
+  name of 46 to 54 characters could create its pods only while its StatefulSet's revision hash happened
+  to be short, which gets rarer with every extra character; with 55 characters or more it never could,
+  whatever the hash. The operator keeps applying its objects, but its
   status and conditions stop updating, and with them the events the operator sends when a status changes;
   events it sends directly, such as a failed apply, still appear. The manager logs the rule's message on
   every retry, and no edit to it is accepted. The remedy is to delete it and create it
@@ -142,10 +144,9 @@ All notable changes to this project are recorded here. The format follows
 ### Docs
 
 - The access check on fixed fleets and warm pools was run against a real Anthropic environment on
-  2026-12-02; `docs/authorization.md` records what was seen. It also showed a limit: a session queued
-  behind a busy protected fleet can be taken by the pod that is being replaced, where the check holds it
-  without starting Claude; the session then fails once or loses its runner and waits minutes for
-  Anthropic's retry.
+  2026-12-02; `docs/authorization.md` records what was seen. The run found the problem described under Fixed,
+  a session queued while a fleet pod was being replaced that failed once or lost its runner, which this
+  release fixes.
 - The `runner-locks` admission policy and the installation of the CRDs were run once against the API servers
   of Kubernetes 1.30 to 1.36 (envtest).
 - New limit in `docs/authorization.md`: keep `shareProcessNamespace` off on pods that run the access check.

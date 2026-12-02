@@ -65,9 +65,10 @@ an environment with such a name is refused, the operator's own status updates in
 applying the environment's objects, but its status and conditions stop updating, and with them the events the operator
 sends when a status changes; events it sends directly, such as a failed apply, still appear. The manager
 logs the rule's message on every retry, and no edit is accepted. An environment named over 63 characters
-could not create its objects; one with a persistent workspace and a name of 46 characters or more could
+could not create its objects. One with a persistent workspace and a name of 46 to 54 characters could
 create its pods only while its StatefulSet's revision hash happened to be short, which gets rarer with every
-extra character. One with a persistent workspace and a dot in its name never had its StatefulSet:
+extra character; with 55 characters or more it never could, whatever the hash, because the pods' label
+`<name>-runner-<hash>` would be longer than 63 characters. One with a persistent workspace and a dot in its name never had its StatefulSet:
 Kubernetes refuses a dot in a StatefulSet's name, and the operator reported `WorkloadApplyFailed`. The only
 remedy is to delete it and create it again under a shorter name, or one without a dot; deleting it is still
 accepted. With a persistent workspace the volume claims are named after the old

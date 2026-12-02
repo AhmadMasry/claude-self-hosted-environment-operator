@@ -228,9 +228,10 @@ Two rules hold on every pod that runs the check:
   readiness one second after it starts and every two seconds after that, and the operator deletes the pod
   once that probe has passed, so that the runner acts on the stop signal, or at once when the kubelet holds
   the runner back instead of restarting it; the Deployment starts a fresh one.
-  A session the restarted runner takes in the meantime, even one of the same, listed account, is held by
-  the check, handed back when the pod is deleted, and started by another runner with no failure shown; it
-  is not started and then interrupted. That session is delayed; see [Limits](#limits). The operator
+  A session the restarted runner takes in the meantime, even one of the same, listed account, is handed
+  back when the pod is deleted; if the check has already started for it, the check holds it until then.
+  Claude is never started for it in that pod, and another runner starts it with no failure shown. That
+  session is delayed; see [Limits](#limits). The operator
   decides that the runner has exited from the runner container's start and exit times against the lock's
   `checkedAt`. A runner that fails before any lock exists has served nobody and is left to the kubelet's
   restart back-off, as without a list.
