@@ -181,6 +181,11 @@ chart's `rbac.namespaced=true`. What that run showed:
   runner, failed, and was retried by Anthropic five minutes or more later. The operator has since been
   changed to wait for the restarted runner to be ready before it deletes the pod; see the first entry
   under [Limits](#limits).
+- With that change, a one-pod fleet in Enforce mode served three sessions queued behind each other, and
+  none failed or showed `this runner is being replaced`. Each time, the restarted runner took the next
+  waiting session, the check held it, the operator deleted the pod 10 to 11 seconds after the runner had
+  restarted, and the runner handed the session back. Each waiting person's session started about 21
+  seconds after the previous person's runner had exited.
 
 How a session goes:
 
@@ -503,9 +508,11 @@ Run in Audit mode until the events stop naming people who should have access, th
 - **A session queued behind a busy protected fleet starts later than on a free pod.** The pod that just
   finished a session is replaced first: the operator waits for its restarted runner to be ready (5 to 15
   seconds), deletes the pod, and the session then starts on a fresh pod after Anthropic gives it to another
-  runner (18 seconds after the hand-back in the measured run). A session the restarted runner takes in the
-  meantime is held by the check, never started in that pod, and handed back when the pod is deleted. A warm
-  pool is not affected: a standby pod is never restarted.
+  runner. In a run against a real environment with three sessions queued behind a one-pod fleet, each
+  waiting person's session started about 21 seconds after the previous person's runner had exited, with no
+  failure. A session the restarted runner takes in the meantime is held by the check, never started in
+  that pod, and handed back when the pod is deleted. A warm pool is not affected: a standby pod is never
+  restarted.
 - **On a fixed fleet or a warm pool a refusal comes after a pod has taken the session.** The pod exists and
   the session's repository is cloned into it before the check runs; none of the refused person's code runs.
 - **Retries cannot be cut off on a fixed fleet or a warm pool.** On-demand mode ends them with the hook's exit

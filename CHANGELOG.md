@@ -19,6 +19,8 @@ All notable changes to this project are recorded here. The format follows
   just restarted before that runner could act on it, so the runner stayed registered and took the session.
   The operator now deletes the pod once the restarted runner is ready, 5 to 15 seconds later: the runner
   hands such a session back, and another runner starts it with no failure shown.
+  Against a real environment, three sessions queued behind a one-pod fleet were all served with no failure,
+  each starting about 21 seconds after the previous person's runner had exited.
 - A warm pool switched from `Audit` to `Enforce` now stops each standby runner whose pod runs the access
   check in Audit mode and has no lock, as `Failed` with reason `Unauthorized`. Audit mode can start a
   session whose lock could not be written, and that session kept running under `Enforce` for an account
