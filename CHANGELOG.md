@@ -108,6 +108,13 @@ All notable changes to this project are recorded here. The format follows
   fixed fleet or warm pool no longer says that the check runs in the runner pods while no new pod can be
   given it; it ends with `no new pod starts with the check until the operator's hook image is set`.
 
+### Security
+
+- The ServiceAccount `<env>-runner` that the operator creates for the pods that run the access check sets
+  `automountServiceAccountToken: false`, so another pod that names it gets no token mounted unless that pod
+  asks for one. The operator's own pods are unchanged: they set the field themselves and get the check's
+  token from their projected volume.
+
 ### Docs
 
 - The access check on fixed fleets and warm pools was run against a real Anthropic environment on

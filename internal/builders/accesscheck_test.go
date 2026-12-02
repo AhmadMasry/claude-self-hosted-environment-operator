@@ -659,3 +659,17 @@ func TestRunnerServiceAccountAndItsNameAgree(t *testing.T) {
 		}
 	}
 }
+
+func TestRunnerServiceAccountMountsNoTokenByItself(t *testing.T) {
+	sa := RunnerServiceAccount(protectedFleet())
+	if a := sa.AutomountServiceAccountToken; a == nil || *a {
+		t.Errorf("a pod that names the runner ServiceAccount must get no token unless it asks: %v", a)
+	}
+	// The pods the operator builds with it set the field themselves, so the
+	// ServiceAccount's setting does not change them.
+	both(t, func(t *testing.T, _ *selfhostedv1alpha1.ClaudeEnvironment, _ metav1.ObjectMeta, spec corev1.PodSpec) {
+		if spec.ServiceAccountName != sa.Name || spec.AutomountServiceAccountToken == nil {
+			t.Errorf("pod: service account %q, automount %v", spec.ServiceAccountName, spec.AutomountServiceAccountToken)
+		}
+	})
+}

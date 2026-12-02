@@ -305,7 +305,8 @@ reach the hook, stay as they are.
   the kubelet, with the cluster CA and the pod's name and UID. It is mounted whatever
   `automountServiceAccountToken` says, which stays as the environment sets it for the default mount.
 - **The ServiceAccount `<env>-runner`**, which the operator creates, unless `podTemplate.serviceAccountName`
-  names another. A template that names `default` counts as naming none. Image pull secrets or
+  names another; it sets `automountServiceAccountToken: false`, so another pod that names it gets no token
+  unless that pod asks for one. A template that names `default` counts as naming none. Image pull secrets or
   workload-identity annotations attached to the namespace's `default` ServiceAccount therefore no longer
   apply to these pods: set `podTemplate.imagePullSecrets`, or name a ServiceAccount of your own, which the
   operator then binds the Role to without creating one. A ServiceAccount you name keeps every other right

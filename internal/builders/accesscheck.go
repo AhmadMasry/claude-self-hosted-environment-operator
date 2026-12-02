@@ -291,14 +291,18 @@ func runnerRBACMeta(env *selfhostedv1alpha1.ClaudeEnvironment) metav1.ObjectMeta
 
 // RunnerServiceAccount is the ServiceAccount the operator creates for the pods
 // that run the check, or nil when the pod template names its own (other than
-// default; see RunnerServiceAccountName).
+// default; see RunnerServiceAccountName). It mounts no token by itself: the
+// operator's pods set automountServiceAccountToken and get the check's token
+// from a projected volume, and any other pod that names it gets none unless it
+// asks.
 func RunnerServiceAccount(env *selfhostedv1alpha1.ClaudeEnvironment) *corev1.ServiceAccount {
 	if _, ok := namedServiceAccount(env); ok {
 		return nil
 	}
 	return &corev1.ServiceAccount{
-		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: kindSA},
-		ObjectMeta: runnerRBACMeta(env),
+		TypeMeta:                     metav1.TypeMeta{APIVersion: "v1", Kind: kindSA},
+		ObjectMeta:                   runnerRBACMeta(env),
+		AutomountServiceAccountToken: new(false),
 	}
 }
 
