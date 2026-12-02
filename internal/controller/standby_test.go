@@ -117,11 +117,14 @@ var _ = Describe("ClaudeRunner controller and the locks of standby runners", fun
 		Expect(metricstest.RunnersTotal(ns, envName, metrics.OutcomeUnauthorized)).To(Equal(1.0))
 		events := &corev1.EventList{}
 		Expect(k8sClient.List(ctx, events, client.InNamespace(ns))).To(Succeed())
+		found := 0
 		for _, e := range events.Items {
 			if e.Reason == selfhostedv1alpha1.ReasonUnauthorized {
+				found++
 				Expect(e.Type).To(Equal(corev1.EventTypeWarning), "event %q", e.Message)
 			}
 		}
+		Expect(found).To(BeNumerically(">", 0), "no Unauthorized event to check")
 	})
 
 	It("stops it when the account is taken off the list later", func() {
@@ -287,6 +290,8 @@ var _ = Describe("ClaudeRunner controller and the locks of standby runners", fun
 		updateEnv(ctx, client.ObjectKeyFromObject(env), func(e *selfhostedv1alpha1.ClaudeEnvironment) {
 			e.Spec.Authorization.Mode = selfhostedv1alpha1.AuthorizationEnforce
 		})
+		// A pass under Enforce, so that the wait below proves something.
+		pokeRunner(ctx, key, "enforce")
 		stillRunning(key)
 	})
 
