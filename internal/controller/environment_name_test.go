@@ -19,10 +19,12 @@ package controller
 import (
 	"context"
 	"maps"
+	"regexp"
 	"strings"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
+	gomegatypes "github.com/onsi/gomega/types"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
@@ -49,6 +51,12 @@ const (
 	// name ends with: an FNV-32 sum in decimal, at most 10 characters.
 	longestHash = "5d8c7b9f4b"
 )
+
+// tooLongLabel matches Kubernetes' refusal of label value v as too long.
+// Kubernetes 1.30 says "63 characters" where later versions say "63 bytes".
+func tooLongLabel(v string) gomegatypes.GomegaMatcher {
+	return MatchRegexp(regexp.QuoteMeta(`"`+v+`": must be no more than 63 `) + `(bytes|characters)`)
+}
 
 // nameOfLength is a valid environment name of n characters.
 func nameOfLength(n int) string {
@@ -160,7 +168,7 @@ var _ = Describe("ClaudeEnvironment name", func() {
 		pod.Labels[selfhostedv1alpha1.LabelEnvironment] = nameOfLength(maxEnvName + 1)
 		err = k8sClient.Create(ctx, pod)
 		Expect(err).To(HaveOccurred(), "Kubernetes rejects the environment label with a longer name")
-		Expect(err.Error()).To(ContainSubstring(`"` + nameOfLength(maxEnvName+1) + `": must be no more than 63 bytes`))
+		Expect(err.Error()).To(tooLongLabel(nameOfLength(maxEnvName + 1)))
 	})
 
 	It("builds a fleet with a persistent workspace whose name has 45 characters, and rejects 46", func() {
@@ -192,7 +200,7 @@ var _ = Describe("ClaudeEnvironment name", func() {
 		tooLong.Name = longer.Name + "-runner"
 		err = k8sClient.Create(ctx, statefulSetPod(tooLong))
 		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring(`"` + tooLong.Name + "-" + longestHash + `": must be no more than 63 bytes`))
+		Expect(err.Error()).To(tooLongLabel(tooLong.Name + "-" + longestHash))
 
 		By("still accepting a 63-character name without the persistent workspace")
 		Expect(k8sClient.Create(ctx, renamed(fixedEnv(ns), maxEnvName))).To(Succeed())
@@ -295,7 +303,8 @@ var _ = Describe("ClaudeEnvironment name", func() {
 			return versions[0].(map[string]any)["schema"].(map[string]any)["openAPIV3Schema"].(map[string]any)
 		}
 		setRules := func(rules any) {
-			EventuallyWithOffset(1, func() error {
+			GinkgoHelper()
+			Eventually(func() error {
 				crd := &unstructured.Unstructured{}
 				crd.SetGroupVersionKind(crdKind)
 				if err := k8sClient.Get(ctx, crdKey, crd); err != nil {
@@ -319,23 +328,34 @@ var _ = Describe("ClaudeEnvironment name", func() {
 		Expect(k8sClient.Get(ctx, crdKey, crd)).To(Succeed())
 		saved := rootRules(crd)["x-kubernetes-validations"]
 		Expect(saved).NotTo(BeNil())
-		setRules(nil)
-		DeferCleanup(func() { setRules(saved) })
-
 		ns := newNamespace(ctx)
+		const message = "metadata.name must be at most 45 characters with fixed.persistentWorkspace"
+		// restoreRules puts the rules back and waits until the API server enforces
+		// them; once that has succeeded, the cleanup does nothing.
+		restored := false
+		restoreRules := func() {
+			GinkgoHelper()
+			if restored {
+				return
+			}
+			setRules(saved)
+			Eventually(func() error {
+				// A dry run: the probe is never stored, whether or not the rules are in force yet.
+				probe := withStatefulWorkspace(renamed(fixedEnv(ns), maxStatefulEnvName+2))
+				return k8sClient.Create(ctx, probe, client.DryRunAll)
+			}, timeout, interval).Should(MatchError(ContainSubstring(message)))
+			restored = true
+		}
+		setRules(nil)
+		DeferCleanup(func() { restoreRules() })
+
 		Expect(k8sClient.Create(ctx, envSecret(ns, "environment-secret"))).To(Succeed())
 		env := withStatefulWorkspace(renamed(fixedEnv(ns), maxStatefulEnvName+1))
 		Eventually(func() error { return k8sClient.Create(ctx, env.DeepCopy()) }, timeout, interval).Should(Succeed())
 		key := client.ObjectKeyFromObject(env)
 
 		By("upgrading the CRD to one with the rules")
-		setRules(saved)
-		const message = "metadata.name must be at most 45 characters with fixed.persistentWorkspace"
-		Eventually(func() error {
-			// A dry run: the probe is never stored, whether or not the rules are in force yet.
-			probe := withStatefulWorkspace(renamed(fixedEnv(ns), maxStatefulEnvName+2))
-			return k8sClient.Create(ctx, probe, client.DryRunAll)
-		}, timeout, interval).Should(MatchError(ContainSubstring(message)))
+		restoreRules()
 
 		By("refusing a status update, as the operator makes on every pass")
 		got := &selfhostedv1alpha1.ClaudeEnvironment{}

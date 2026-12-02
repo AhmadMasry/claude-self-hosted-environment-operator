@@ -265,7 +265,6 @@ func TestDeletedPodCountsOnlyOnceStored(t *testing.T) {
 			t.Errorf("spawn observed %d times, want 1", got)
 		}
 	})
-
 }
 
 // A pod first seen with its runner terminated after the delete request ends
