@@ -56,6 +56,9 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
+- An on-demand runner whose environment name is cut to fit 63 characters next to the order ID was named
+  `<cut name>.-<orderID>` when the cut landed just after a dot, which is not a valid object name, so its
+  ClaudeRunner and pod could not be created. The cut now drops trailing dots as well as dashes.
 - On a fixed fleet with an access list, a session that waited in the queue while a pod was being replaced
   failed once with `Access check failed: this runner is being replaced; the session is retried on another
   runner`, or lost its runner, and then waited five minutes or more for Anthropic's retry. The operator

@@ -17,7 +17,7 @@ Each work order becomes one ClaudeRunner and one pod, both named `<prefix>-<orde
 is `onDemand.runnerNamePrefix` or, when unset, the environment name: `platform-a00da0f1-e514-5935-917c-e9a94c1930d4`.
 The pod name is also the runner's hostname and so its default `--client-label` in the claude.ai Activity tab
 and the runner metrics. Names stay within the 63 characters a hostname allows: the prefix is cut to fit next
-to the order ID, with no trailing dash, and an order ID that leaves no room stands alone. The environment's
+to the order ID, with no trailing dash or dot, and an order ID that leaves no room stands alone. The environment's
 own name is at most 63 characters (see
 [troubleshooting](../TROUBLESHOOTING.md#admission-and-validation-errors)). The work-order Secret is
 `<orderID>-work-order` whatever the prefix. Change the prefix only while no order is in flight: a
