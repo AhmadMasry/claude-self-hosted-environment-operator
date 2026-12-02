@@ -40,8 +40,9 @@ const MaxRunnerNameLength = 63
 // <prefix>-<orderID>, where the prefix is onDemand.runnerNamePrefix or the
 // ClaudeEnvironment name. The prefix is cut, and trailing dashes and dots
 // dropped, so the whole name fits MaxRunnerNameLength and stays a valid
-// object name; an order ID that leaves no room stands alone. The name must be a pure function of the environment and the
-// order, so a redelivered order finds its ClaudeRunner.
+// object name; an order ID that leaves no room stands alone. The name must
+// be a pure function of the environment and the order, so a redelivered
+// order finds its ClaudeRunner.
 func RunnerName(env *selfhostedv1alpha1.ClaudeEnvironment, orderID string) string {
 	prefix := env.Name
 	if env.Spec.OnDemand != nil && env.Spec.OnDemand.RunnerNamePrefix != "" {
