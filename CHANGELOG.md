@@ -5,6 +5,11 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- `make lint` also lints the kind suite (`test/e2e`) and the chart contract test (`test/chart`), which build
+  only with the `e2e` and `chart` tags and were skipped before.
+
 ### Fixed
 
 - A warm pool switched from `Audit` to `Enforce` now stops each standby runner whose pod runs the access

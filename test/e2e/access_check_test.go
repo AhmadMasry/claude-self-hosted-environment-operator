@@ -1,5 +1,4 @@
 //go:build e2e
-// +build e2e
 
 /*
 Copyright 2026 Ahmad Masry.
@@ -60,8 +59,9 @@ func fleetPods(g Gomega, env string) []checkPod {
 	out, err := kubectlCheck("get", "pods", "-l", "claude.cloudeng.ps/environment="+env, "-o",
 		`jsonpath={range .items[*]}{.metadata.name} {.metadata.uid} {.status.phase} {.metadata.deletionTimestamp}{"\n"}{end}`)
 	g.Expect(err).NotTo(HaveOccurred())
-	var pods []checkPod
-	for _, line := range utils.GetNonEmptyLines(out) {
+	lines := utils.GetNonEmptyLines(out)
+	pods := make([]checkPod, 0, len(lines))
+	for _, line := range lines {
 		f := strings.Fields(line)
 		g.Expect(len(f)).To(BeNumerically(">=", 3), line)
 		pods = append(pods, checkPod{name: f[0], uid: f[1], phase: f[2], deleting: len(f) > 3})

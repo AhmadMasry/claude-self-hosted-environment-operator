@@ -1,6 +1,11 @@
 version: "2"
 run:
   allow-parallel-runners: true
+  # The kind suite (test/e2e) and the chart contract test (test/chart) build
+  # only with these tags; without them the linters skip both.
+  build-tags:
+    - e2e
+    - chart
 linters:
   default: none
   enable:
@@ -56,6 +61,13 @@ linters:
           - dupl
           - lll
         path: internal/*
+      # The kind suite and the chart test repeat kubectl arguments, jsonpath
+      # expressions and phase names across specs.
+      - linters:
+          - dupl
+          - goconst
+          - lll
+        path: ^test/
     paths:
       - third_party$
       - builtin$
