@@ -62,6 +62,9 @@ All notable changes to this project are recorded here. The format follows
   lock of the environment to the retried pass, including the pod of a person just taken off the list. The
   operator now handles the other locks on the same pass and retries the failed ones. A list or an
   environment that cannot be read still ends the pass at once.
+- A standby runner that refused a session and finished keeps its pod until its TTL; a pod read that failed
+  for a moment made the operator take the runner for one it had stopped and delete that pod early. A read
+  that fails for any reason other than "not found" is now retried, and nothing is deleted on that pass.
 
 ### Docs
 

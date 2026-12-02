@@ -18,16 +18,24 @@ package controller
 
 import (
 	"context"
+	"testing"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	selfhostedv1alpha1 "github.com/AhmadMasry/claude-self-hosted-environment-operator/api/v1alpha1"
+	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/builders"
 	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/metrics"
 	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/metrics/metricstest"
 )
@@ -390,3 +398,72 @@ var _ = Describe("ClaudeRunner controller and the locks of standby runners", fun
 		stillRunning(key)
 	})
 })
+
+// podGetFailer is a client whose pod reads fail with err.
+type podGetFailer struct {
+	client.Client
+	err error
+}
+
+func (c podGetFailer) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if _, ok := obj.(*corev1.Pod); ok {
+		return c.err
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func TestStoppedStandbyPodReadError(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := selfhostedv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	const env, order = "platform", "order-a"
+	// run reconciles a standby runner that ended Unauthorized after its pod
+	// refused a session and finished, with the cached client's pod reads
+	// failing with readErr. It returns the pass's error and whether the pod
+	// is still there.
+	run := func(t *testing.T, ns string, readErr error) (bool, error) {
+		t.Helper()
+		finished := metav1.NewTime(time.Now())
+		runner := &selfhostedv1alpha1.ClaudeRunner{ObjectMeta: metav1.ObjectMeta{Name: order, Namespace: ns, UID: "00000000-0000-4000-8000-0000000000aa"},
+			Spec: selfhostedv1alpha1.ClaudeRunnerSpec{EnvironmentRef: selfhostedv1alpha1.LocalObjectRef{Name: env}, Standby: true},
+			Status: selfhostedv1alpha1.ClaudeRunnerStatus{Phase: selfhostedv1alpha1.RunnerFailed, Reason: selfhostedv1alpha1.ReasonUnauthorized,
+				PodName: order, FinishedAt: &finished}}
+		pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: order, Namespace: ns},
+			Status: corev1.PodStatus{Phase: corev1.PodSucceeded, ContainerStatuses: []corev1.ContainerStatus{{Name: builders.RunnerContainerName,
+				State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, FinishedAt: finished}}}}}}
+		if err := controllerutil.SetControllerReference(runner, pod, scheme); err != nil {
+			t.Fatal(err)
+		}
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
+			&selfhostedv1alpha1.ClaudeEnvironment{ObjectMeta: metav1.ObjectMeta{Name: env, Namespace: ns},
+				Spec: selfhostedv1alpha1.ClaudeEnvironmentSpec{OnDemand: &selfhostedv1alpha1.OnDemandSpec{}}},
+			pod, runner).Build()
+		r := &ClaudeRunnerReconciler{Client: podGetFailer{Client: c, err: readErr}, Reader: c, Scheme: scheme, Recorder: record.NewFakeRecorder(10)}
+		_, err := r.reconcile(context.Background(), runner)
+		return c.Get(context.Background(), client.ObjectKeyFromObject(pod), &corev1.Pod{}) == nil, err
+	}
+
+	t.Run("a read error ends the pass and deletes nothing", func(t *testing.T) {
+		kept, err := run(t, "standby-read-error", apierrors.NewServiceUnavailable("injected pod read failure"))
+		if !apierrors.IsServiceUnavailable(err) {
+			t.Errorf("reconcile = %v, want the pod read error", err)
+		}
+		if !kept {
+			t.Error("the kept pod of a standby runner that finished by itself was deleted over a read error")
+		}
+	})
+
+	t.Run("not found means there is no finished pod", func(t *testing.T) {
+		kept, err := run(t, "standby-not-found", apierrors.NewNotFound(corev1.Resource("pods"), order))
+		if err != nil {
+			t.Errorf("reconcile = %v, want no error", err)
+		}
+		if kept {
+			t.Error("a pod the uncached read finds is deleted, as for a runner the controller stopped")
+		}
+	})
+}

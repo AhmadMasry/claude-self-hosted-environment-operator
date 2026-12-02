@@ -218,15 +218,15 @@ func (r *ClaudeRunnerReconciler) auditLock(ctx context.Context, env *selfhostedv
 	}
 }
 
-// podFinished reports whether the runner's pod has finished. A pod that
-// cannot be read counts as not finished, so a stopped runner's pod is still
-// deleted.
-func (r *ClaudeRunnerReconciler) podFinished(ctx context.Context, runner *selfhostedv1alpha1.ClaudeRunner) bool {
+// podFinished reports whether the runner's pod has finished. A pod that is
+// not found counts as not finished, so a stopped runner's pod is still
+// deleted; any other read error is returned, and nothing is decided on it.
+func (r *ClaudeRunnerReconciler) podFinished(ctx context.Context, runner *selfhostedv1alpha1.ClaudeRunner) (bool, error) {
 	pod := &corev1.Pod{}
 	if err := r.Get(ctx, client.ObjectKeyFromObject(runner), pod); err != nil {
-		return false
+		return false, client.IgnoreNotFound(err)
 	}
-	return derivePhase(pod, r.now()).Phase.IsTerminal()
+	return derivePhase(pod, r.now()).Phase.IsTerminal(), nil
 }
 
 // runnerOfLock maps a lock to the runner its pod belongs to: a runner's pod

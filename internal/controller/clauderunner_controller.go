@@ -145,13 +145,7 @@ func (r *ClaudeRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 func (r *ClaudeRunnerReconciler) reconcile(ctx context.Context, runner *selfhostedv1alpha1.ClaudeRunner) (ctrl.Result, error) {
 	if runner.Status.Phase.IsTerminal() {
-		if r.stopped(ctx, runner) {
-			// The pass that stopped the runner may have failed to delete the pod.
-			if _, err := r.deleteOwnPod(ctx, runner); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-		return r.expire(ctx, runner)
+		return r.reconcileTerminal(ctx, runner)
 	}
 
 	env, err := r.environment(ctx, runner)
@@ -246,21 +240,39 @@ func (r *ClaudeRunnerReconciler) reconcile(ctx context.Context, runner *selfhost
 	}
 }
 
+// reconcileTerminal deletes the pod of a terminal runner the controller
+// stopped, which the pass that stopped it may have failed to delete, and
+// expires the runner.
+func (r *ClaudeRunnerReconciler) reconcileTerminal(ctx context.Context, runner *selfhostedv1alpha1.ClaudeRunner) (ctrl.Result, error) {
+	stopped, err := r.stopped(ctx, runner)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if stopped {
+		if _, err := r.deleteOwnPod(ctx, runner); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	return r.expire(ctx, runner)
+}
+
 // stopped reports whether the controller stopped the terminal runner, so its
-// pod is deleted rather than kept until the TTL.
-func (r *ClaudeRunnerReconciler) stopped(ctx context.Context, runner *selfhostedv1alpha1.ClaudeRunner) bool {
+// pod is deleted rather than kept until the TTL. A pod read that fails is
+// returned as err, and the caller deletes nothing.
+func (r *ClaudeRunnerReconciler) stopped(ctx context.Context, runner *selfhostedv1alpha1.ClaudeRunner) (bool, error) {
 	switch {
 	case runner.Status.Reason == selfhostedv1alpha1.ReasonSpawnTimeout:
-		return true
+		return true, nil
 	case runner.Status.Reason != selfhostedv1alpha1.ReasonUnauthorized || runner.Spec.Refused:
 		// A refused runner's pod ended by itself and is kept until the TTL.
-		return false
+		return false, nil
 	case runner.Spec.Standby:
 		// A standby runner whose pod refused a session and then finished
 		// keeps its pod, as a refused runner does.
-		return !r.podFinished(ctx, runner)
+		finished, err := r.podFinished(ctx, runner)
+		return !finished, err
 	}
-	return true
+	return true, nil
 }
 
 // podFor returns the runner's pod: the one recorded in its status, or a new
