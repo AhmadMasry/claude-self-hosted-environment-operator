@@ -62,10 +62,12 @@ shows the CEL message without changing anything.
 63 characters, and to 45 with `spec.fixed.persistentWorkspace`. These rules look at the whole object, so
 ratcheting never applies to them: from the moment the CRD is upgraded, every write to an environment with a
 longer name is refused, the operator's own status updates included. The operator keeps applying the
-environment's objects, but its status, conditions and events stop updating, the manager logs the rule's
-message on every retry, and no edit is accepted. Such an environment never got all its objects (a name over
-63 characters, or 49 and more with a persistent workspace) or ran only until its StatefulSet's next revision
-(46 to 48 with a persistent workspace). The only remedy is to delete it and create it again under a shorter
+environment's objects, but its status and conditions stop updating, and with them the events the operator
+sends when a status changes; events it sends directly, such as a failed apply, still appear. The manager
+logs the rule's message on every retry, and no edit is accepted. An environment named over 63 characters
+could not create its objects; one with a persistent workspace and a name of 46 characters or more could
+create its pods only while its StatefulSet's revision hash happened to be short, which gets rarer with every
+extra character. The only remedy is to delete it and create it again under a shorter
 name; deleting it is still accepted. With a persistent workspace the volume claims are named after the old
 name (`workspace-<name>-runner-<n>`): the StatefulSet leaves them in place, and their data does not follow
 to the new environment's claims by itself. List the affected environments before upgrading:
@@ -83,10 +85,10 @@ belong to their ClaudeRunner, not to the orchestrator, and sessions in progress 
 releases its leader lease on shutdown, so the new manager pod takes over without waiting out the lease;
 ClaudeRunners created during the handover get their pods as soon as it is in.
 
-A fixed fleet with an access list rolls on every upgrade, because the `install-access-check` init container
-of its pods runs the operator image. From the release after 0.6.0 that roll also gives its runner container
-a readiness probe that starts one second after the runner and runs every two seconds; a fleet without an
-access list keeps its probe and does not roll for it.
+A fixed fleet with an access list rolls whenever an upgrade changes the operator image, because the
+`install-access-check` init container of its pods runs that image. From the release after 0.6.0 that roll
+also gives its runner container a readiness probe that starts one second after the runner and runs every two
+seconds; a fleet without an access list keeps its probe and does not roll for it.
 
 ### Notes for the hardening release
 

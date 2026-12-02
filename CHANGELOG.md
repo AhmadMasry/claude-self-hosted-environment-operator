@@ -30,11 +30,13 @@ All notable changes to this project are recorded here. The format follows
   Kubernetes allows.
 
   The rules also apply to an environment that already exists with a longer name, from the moment the CRD is
-  upgraded: a name longer than 63 characters in any mode, or longer than 45 with a persistent workspace. Such
-  an environment either never got all its objects (over 63 characters, or 49 and more with a persistent
-  workspace) or ran only until its StatefulSet's next revision drew a 10-digit hash (46 to 48). The operator
-  keeps applying its objects, but its status, conditions and events stop updating, the manager logs the
-  rule's message on every retry, and no edit to it is accepted. The remedy is to delete it and create it
+  upgraded: a name longer than 63 characters in any mode, or longer than 45 with a persistent workspace. An
+  environment named over 63 characters could not create its objects; one with a persistent workspace and a
+  name of 46 characters or more could create its pods only while its StatefulSet's revision hash happened
+  to be short, which gets rarer with every extra character. The operator keeps applying its objects, but its
+  status and conditions stop updating, and with them the events the operator sends when a status changes;
+  events it sends directly, such as a failed apply, still appear. The manager logs the rule's message on
+  every retry, and no edit to it is accepted. The remedy is to delete it and create it
   again under a shorter name. With a persistent workspace the volume claims are named after the old name
   (`workspace-<name>-runner-<n>`): the StatefulSet leaves them in place, and their data does not follow to
   the new environment's claims by itself. See [upgrade](docs/upgrade.md#when-the-crd-schema-gets-stricter)
@@ -54,10 +56,11 @@ All notable changes to this project are recorded here. The format follows
   runner`, or lost its runner, and then waited five minutes or more for Anthropic's retry. The operator
   deleted the pod as soon as its runner had exited, and the stop signal reached the runner the kubelet had
   just restarted before that runner could act on it, so the runner stayed registered and took the session.
-  The operator now deletes the pod once the restarted runner is ready, 5 to 15 seconds later: the runner
-  hands such a session back, and another runner starts it with no failure shown.
-  Against a real environment, three sessions queued behind a one-pod fleet were all served with no failure,
-  each starting about 21 seconds after the previous person's runner had exited.
+  The operator now deletes the pod once the restarted runner's readiness probe has passed: the runner hands
+  such a session back, and another runner starts it with no failure shown. Against a real environment, with
+  the faster readiness probe described in the entry on it under Changed, three sessions queued behind a
+  one-pod fleet were all served with no failure, each starting 10 to 12 seconds after the previous person's
+  runner had exited.
 - A warm pool switched from `Audit` to `Enforce` now stops each standby runner whose pod runs the access
   check in Audit mode and has no lock, as `Failed` with reason `Unauthorized`. Audit mode can start a
   session whose lock could not be written, and that session kept running under `Enforce` for an account

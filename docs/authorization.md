@@ -181,11 +181,17 @@ chart's `rbac.namespaced=true`. What that run showed:
   runner, failed, and was retried by Anthropic five minutes or more later. The operator has since been
   changed to wait for the restarted runner to be ready before it deletes the pod; see the first entry
   under [Limits](#limits).
-- With that change, a one-pod fleet in Enforce mode served three sessions queued behind each other, and
-  none failed or showed `this runner is being replaced`. Each time, the restarted runner took the next
-  waiting session, the check held it, the operator deleted the pod 10 to 11 seconds after the runner had
-  restarted, and the runner handed the session back. Each waiting person's session started about 21
-  seconds after the previous person's runner had exited.
+- With that change, and with the runner's readiness probe on these pods starting one second after the
+  runner and running every two seconds, a one-pod fleet in Enforce mode served three sessions queued behind
+  each other, and none failed or showed `this runner is being replaced`. Each time, the kubelet restarted
+  the runner after its session, and the restarted runner took the next waiting session about half a second
+  after it registered. The operator deleted the pod 2 to 4 seconds after the runner had restarted; the
+  runner acted on the stop signal and handed the session back (where the logs show it, before the session's
+  repository was cloned), and a fresh pod's runner took the session about one second later. Each waiting
+  person's session started 10 to 12 seconds after the previous person's runner had exited; before the
+  probe was made faster, the same run gave about 21 seconds. In one start the runner needed about 1.8
+  seconds before it could act on a stop signal; the operator's delete, which waits for the readiness probe,
+  still came after that.
 
 How a session goes:
 
@@ -521,13 +527,14 @@ Run in Audit mode until the events stop naming people who should have access, th
 ## Limits
 
 - **A session queued behind a busy protected fleet starts later than on a free pod.** The pod that just
-  finished a session is replaced first: the operator waits for its restarted runner to be ready (5 to 15
-  seconds), deletes the pod, and the session then starts on a fresh pod after Anthropic gives it to another
-  runner. In a run against a real environment with three sessions queued behind a one-pod fleet, each
-  waiting person's session started about 21 seconds after the previous person's runner had exited, with no
-  failure. A session the restarted runner takes in the meantime is held by the check, never started in
-  that pod, and handed back when the pod is deleted. A warm pool is not affected: a standby pod is never
-  restarted.
+  finished a session is replaced first: the operator waits until its restarted runner's readiness probe
+  has passed (the probe runs one second after the runner starts and every two seconds after that), deletes
+  the pod, and the session then starts on a fresh pod after Anthropic gives it to another runner. In a run
+  against a real environment with three sessions queued behind a one-pod fleet, each waiting person's
+  session started 10 to 12 seconds after the previous person's runner had exited, with no failure. A
+  session the restarted runner takes in the meantime is handed back when the pod is deleted; if the check
+  has already started for it, the check holds it until then. Claude is never started for it in that pod. A
+  warm pool is not affected: a standby pod is never restarted.
 - **On a fixed fleet or a warm pool a refusal comes after a pod has taken the session.** The pod exists and
   the session's repository is cloned into it before the check runs; none of the refused person's code runs.
 - **Retries cannot be cut off on a fixed fleet or a warm pool.** On-demand mode ends them with the hook's exit
