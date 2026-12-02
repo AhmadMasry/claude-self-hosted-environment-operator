@@ -488,9 +488,11 @@ Run in Audit mode until the events stop naming people who should have access, th
   runner ignores a `command` hook and `SELF_HOSTED_RUNNER_EXEC_PATH` once that flag is set. The check still
   runs, and the environment is `Degraded` with reason `AccessCheckBypassed`. Use `runner.wrapperScript` to
   run a program around Claude: the check hands over to it.
-- **A list or environment that cannot be read is a retry, never a verdict.** On such a pass an Enforce-mode
-  fleet deletes no pod, and the check in the pods starts no session (`could not check its access list just
-  now; try again`).
+- **A failed read is a retry, never a verdict.** When the request for the list or the environment fails (a
+  timeout, a server error, throttling), an Enforce-mode fleet deletes no pod on that pass, and the check in
+  the pods starts no session (`could not check its access list just now; try again`). Running sessions
+  continue until a read succeeds. A ConfigMap or key that does not exist is an answer, not a failed read:
+  every session is refused and running sessions are stopped (see [Rules](#rules)).
 - **Edge cases of mode and list changes.** In Enforce mode, a warm-pool session of an unlisted account that
   started under Audit mode and whose pod finishes before the operator sees its lock ends `Succeeded` without
   an event: a finished pod keeps its outcome, as on on-demand. When the access list is removed from a warm
