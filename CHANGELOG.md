@@ -117,7 +117,8 @@ All notable changes to this project are recorded here. The format follows
   deleted before it finished`, as soon as the pod is marked for deletion. It ended `Succeeded`, because
   the runner hands the session back on SIGTERM and exits 0. A runner that had finished before the
   deletion was requested keeps its own outcome. A pod that had started gives the runner its
-  `status.startedAt` and its spawn duration, also when the operator first sees it running as it is deleted.
+  `status.startedAt`, and its spawn duration once the operator sees it running, also when it first sees it
+  running as it is deleted.
   A refusal runner (`authorization.refusal: InSession`) whose pod is deleted still ends `Unauthorized` once
   the operator sees its pod finished, and counts as `unauthorized`, as before; a refusal pod that is gone
   before the operator sees it finished still ends the runner `PodLost`, as in 0.6.0.

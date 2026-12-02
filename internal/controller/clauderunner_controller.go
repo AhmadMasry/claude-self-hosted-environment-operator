@@ -337,19 +337,20 @@ func (r *ClaudeRunnerReconciler) podFor(ctx context.Context, env *selfhostedv1al
 // finished as PodLost. The controller stores a runner as terminal before it
 // deletes its pod, so a pass that reads such a runner from a cache that does
 // not show that yet fails to store this outcome in conclude, and so counts
-// and reports nothing. A pod that started keeps its start time, and its spawn
-// is observed once the outcome is stored, unless an earlier pass saw it
-// running (wasRunning) and observed it then.
+// and reports nothing. A pod that started keeps its start time. Its spawn is
+// observed once the outcome is stored, by the test of the RunnerRunning case
+// in reconcile: only while the pod still runs in this pass, and only when no
+// earlier pass saw it running (wasRunning) and observed it then.
 func (r *ClaudeRunnerReconciler) concludePodLost(ctx context.Context, runner *selfhostedv1alpha1.ClaudeRunner, pod *corev1.Pod,
 	ph phaseResult, wasRunning bool) (ctrl.Result, error) {
 	runner.Status.PodName = runner.Name
-	var observeSpawn func()
 	if ph.StartedAt != nil {
 		runner.Status.StartedAt = ph.StartedAt
-		if !wasRunning {
-			observeSpawn = func() {
-				metrics.ObserveSpawn(runner.Namespace, runner.Spec.EnvironmentRef.Name, spawnDuration(runner, pod, r.now()))
-			}
+	}
+	var observeSpawn func()
+	if ph.Phase == selfhostedv1alpha1.RunnerRunning && !wasRunning {
+		observeSpawn = func() {
+			metrics.ObserveSpawn(runner.Namespace, runner.Spec.EnvironmentRef.Name, spawnDuration(runner, pod, r.now()))
 		}
 	}
 	return r.concludeThen(ctx, runner, selfhostedv1alpha1.ReasonPodLost,

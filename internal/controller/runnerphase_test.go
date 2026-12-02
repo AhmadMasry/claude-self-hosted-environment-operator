@@ -268,6 +268,48 @@ func TestDeletedPodCountsOnlyOnceStored(t *testing.T) {
 
 }
 
+// A pod first seen with its runner terminated after the delete request ends
+// its runner PodLost with its start time, but its spawn is not observed: no
+// pass saw it running, and the normal path would not observe it either.
+func TestDeletedPodFirstSeenFinishedObservesNoSpawn(t *testing.T) {
+	const ns, env = "deleted-pod-first-seen-done", deletedPodEnv
+	ctx := context.Background()
+	started := metav1.NewTime(time.Now().Truncate(time.Second))
+	r, rec, cached := deletedPodRunner(t, ns, selfhostedv1alpha1.RunnerPending, started)
+	pod := &corev1.Pod{}
+	if err := r.Get(ctx, client.ObjectKey{Namespace: ns, Name: deletedPodOrder}, pod); err != nil {
+		t.Fatal(err)
+	}
+	pod.Status.Phase = corev1.PodSucceeded
+	pod.Status.ContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+		FinishedAt: metav1.NewTime(pod.DeletionTimestamp.Add(time.Second))}}
+	if err := r.Status().Update(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.reconcile(ctx, cached); err != nil {
+		t.Fatal(err)
+	}
+	stored := &selfhostedv1alpha1.ClaudeRunner{}
+	if err := r.Get(ctx, client.ObjectKeyFromObject(cached), stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Phase != selfhostedv1alpha1.RunnerFailed || stored.Status.Reason != selfhostedv1alpha1.ReasonPodLost {
+		t.Errorf("stored %s/%s, want Failed/PodLost", stored.Status.Phase, stored.Status.Reason)
+	}
+	if stored.Status.StartedAt == nil || !stored.Status.StartedAt.Equal(&started) {
+		t.Errorf("stored startedAt %v, want %v", stored.Status.StartedAt, started)
+	}
+	if got := metricstest.RunnersTotal(ns, env, metrics.OutcomeFailed); got != 1 {
+		t.Errorf("failed counted %v times, want 1", got)
+	}
+	if got := drainEvents(rec); len(got) != 1 || !strings.Contains(got[0], "PodLost runner pod order-a was deleted before it finished") {
+		t.Errorf("events: %q", got)
+	}
+	if got := metricstest.SpawnCount(ns, env); got != 0 {
+		t.Errorf("spawn observed %d times for a runner never seen running, want 0", got)
+	}
+}
+
 // A refusal runner's pod has no session to cut: deleted before it finished,
 // it still ends its runner Unauthorized once it has finished, as before the
 // PodLost rule.
