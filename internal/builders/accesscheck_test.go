@@ -515,6 +515,28 @@ func TestRunsCurrentAccessCheck(t *testing.T) {
 	})
 }
 
+func TestRunsAccessCheckInAuditMode(t *testing.T) {
+	_, audit := checkedPoolPod(protect(protectedPool(), selfhostedv1alpha1.AuthorizationAudit))
+	if !RunsAccessCheckInAuditMode(&corev1.Pod{Spec: audit}) {
+		t.Error("a pod built for an Audit environment runs the check in Audit mode")
+	}
+	_, enforce := checkedPoolPod(protectedPool())
+	if RunsAccessCheckInAuditMode(&corev1.Pod{Spec: enforce}) {
+		t.Error("a pod built for an Enforce environment does not run the check in Audit mode")
+	}
+	noInstaller := audit.DeepCopy()
+	noInstaller.InitContainers = noInstaller.InitContainers[1:]
+	if RunsAccessCheckInAuditMode(&corev1.Pod{Spec: *noInstaller}) {
+		t.Error("a pod without the installer does not run the check in Audit mode")
+	}
+	notJSON := audit.DeepCopy()
+	args := notJSON.InitContainers[0].Args
+	args[len(args)-1] = "audit"
+	if RunsAccessCheckInAuditMode(&corev1.Pod{Spec: *notJSON}) {
+		t.Error("a pod whose settings are not JSON does not run the check in Audit mode")
+	}
+}
+
 // withWrapper gives env a wrapper script.
 func withWrapper(env *selfhostedv1alpha1.ClaudeEnvironment) *selfhostedv1alpha1.ClaudeEnvironment {
 	env.Spec.Runner.WrapperScript = &selfhostedv1alpha1.ConfigMapKeyRef{Name: "check-wrapper", Key: "around-claude.sh"}

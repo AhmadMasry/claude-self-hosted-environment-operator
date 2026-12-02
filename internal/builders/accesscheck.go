@@ -148,6 +148,23 @@ func RunsCurrentAccessCheck(pod *corev1.Pod, env *selfhostedv1alpha1.ClaudeEnvir
 	return false
 }
 
+// RunsAccessCheckInAuditMode reports whether pod's install-access-check init
+// container installs the check in Audit mode, which starts every session. A
+// pod without that container, or whose settings do not parse, does not.
+func RunsAccessCheckInAuditMode(pod *corev1.Pod) bool {
+	for _, c := range pod.Spec.InitContainers {
+		if c.Name != AccessCheckInitContainerName || len(c.Args) == 0 {
+			continue
+		}
+		var s AccessCheckSettings
+		if err := json.Unmarshal([]byte(c.Args[len(c.Args)-1]), &s); err != nil {
+			return false
+		}
+		return s.Audit
+	}
+	return false
+}
+
 // identityVolume projects what the check needs to prove which pod it runs
 // in: a token bound to the pod, the cluster CA, and the pod's name, UID and
 // namespace.

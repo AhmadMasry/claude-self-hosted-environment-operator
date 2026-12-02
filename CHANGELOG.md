@@ -5,6 +5,13 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- A warm pool switched from `Audit` to `Enforce` now stops each standby runner whose pod runs the access
+  check in Audit mode and has no lock, as `Failed` with reason `Unauthorized`. Audit mode can start a
+  session whose lock could not be written, and that session kept running under `Enforce` for an account
+  nobody had checked against the list. An idle pod stopped this way is replaced by a new pre-warmed one.
+
 ## [0.6.0] - 2026-12-02
 
 The access check on fixed fleets and warm pools is tested on envtest and on kind with a stand-in runner. It

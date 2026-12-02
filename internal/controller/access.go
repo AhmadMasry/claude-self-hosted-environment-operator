@@ -30,6 +30,7 @@ import (
 
 	selfhostedv1alpha1 "github.com/AhmadMasry/claude-self-hosted-environment-operator/api/v1alpha1"
 	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/authz"
+	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/builders"
 	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/metrics"
 	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/redact"
 )
@@ -88,9 +89,11 @@ func lockOf(ctx context.Context, r client.Reader, pod *corev1.Pod) (*selfhostedv
 // in the pod's lock.
 //
 // While the pod runs, a pod that does not run the check is stopped in Enforce
-// mode, and the account of a lock that records a started session goes through
-// checkAccess. A lock that records a refusal is left alone: the runner in the
-// pod reports the refusal to the session first. Once the pod has finished, a
+// mode, and so is a pod without a lock whose check runs in Audit mode: it is
+// idle or serves a session Audit mode started without a record. The account
+// of a lock that records a started session goes through checkAccess. A lock
+// that records a refusal is left alone: the runner in the pod reports the
+// refusal to the session first. Once the pod has finished, a
 // refusal lock ends the runner Failed/Unauthorized and the pod is kept, and in
 // Audit mode an account the list would refuse is reported. stopped is true when
 // the caller returns res and err.
@@ -104,7 +107,14 @@ func (r *ClaudeRunnerReconciler) checkStandby(ctx context.Context, env *selfhost
 	}
 	if !ph.Phase.IsTerminal() {
 		if pod.Labels[selfhostedv1alpha1.LabelAccessCheck] != "true" {
-			return r.stopUnchecked(ctx, env, runner)
+			return r.stopStandby(ctx, env, runner,
+				"Stopping a standby runner whose pod does not run the access check",
+				"this standby runner's pod does not run the access check, because it started before the access list applied; it was stopped so that it serves no session unchecked")
+		}
+		if lock == nil && builders.RunsAccessCheckInAuditMode(pod) {
+			return r.stopStandby(ctx, env, runner,
+				"Stopping a standby runner whose pod runs the access check in Audit mode",
+				"this standby runner's pod runs the access check in Audit mode, because it started before the environment enforced its access list; it was stopped so that it serves no session without a record")
 		}
 		if lock != nil && !lock.Spec.Refused {
 			return r.checkAccess(ctx, env, runner, lock.Spec.AccountID)
@@ -127,11 +137,13 @@ func (r *ClaudeRunnerReconciler) checkStandby(ctx context.Context, env *selfhost
 	return ctrl.Result{}, false, nil
 }
 
-// stopUnchecked stops, in Enforce mode, a standby runner whose pod does not
-// run the access check: it was started before the list applied and would serve
-// whoever dispatches to it. The environment is read uncached first.
-func (r *ClaudeRunnerReconciler) stopUnchecked(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment,
-	runner *selfhostedv1alpha1.ClaudeRunner) (res ctrl.Result, stopped bool, err error) {
+// stopStandby stops, in Enforce mode, a standby runner whose pod the access
+// list does not govern, logging logMsg and ending the runner with msg: its pod
+// does not run the check, or runs it in Audit mode without a lock. The
+// environment is read uncached first, and nothing is stopped unless it still
+// enforces an access list.
+func (r *ClaudeRunnerReconciler) stopStandby(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment,
+	runner *selfhostedv1alpha1.ClaudeRunner, logMsg, msg string) (res ctrl.Result, stopped bool, err error) {
 	if !authz.Enforced(env) {
 		return ctrl.Result{}, false, nil
 	}
@@ -142,10 +154,8 @@ func (r *ClaudeRunnerReconciler) stopUnchecked(ctx context.Context, env *selfhos
 	if !authz.Enforced(fresh) {
 		return ctrl.Result{}, false, nil
 	}
-	logf.FromContext(ctx).Info("Stopping a standby runner whose pod does not run the access check")
-	res, err = r.conclude(ctx, runner, selfhostedv1alpha1.ReasonUnauthorized,
-		"this standby runner's pod does not run the access check, because it started before the access list applied; it was stopped so that it serves no session unchecked",
-		metrics.OutcomeUnauthorized, true)
+	logf.FromContext(ctx).Info(logMsg)
+	res, err = r.conclude(ctx, runner, selfhostedv1alpha1.ReasonUnauthorized, msg, metrics.OutcomeUnauthorized, true)
 	return res, true, err
 }
 

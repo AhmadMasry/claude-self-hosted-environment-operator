@@ -431,7 +431,10 @@ Deleting the ConfigMap refuses everyone and stops every running session of the e
 by editing it, not by deleting and recreating it (`kubectl replace --force` does the latter).
 
 Switching `mode` from `Audit` to `Enforce` applies the list to the sessions that are running at that moment
-too.
+too. On a warm pool, a standby pod that still runs the check in Audit mode and has recorded no session is
+stopped and replaced at the switch: it is either idle or serves a session that Audit mode started without a
+record. A session that is being started on such a pod at that very moment can be interrupted once; it is
+retried on a new runner.
 
 ## Rolling it out with Audit mode
 

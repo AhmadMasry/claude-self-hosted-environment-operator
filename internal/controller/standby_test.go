@@ -205,6 +205,36 @@ var _ = Describe("ClaudeRunner controller and the locks of standby runners", fun
 		Expect(expectStopped(ctx, key)).To(ContainSubstring("no user account ID"))
 	})
 
+	It("stops a standby runner without a lock whose pod runs the check in Audit mode once the mode is Enforce", func() {
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, accessList(ns, alice))).To(Succeed())
+		env := auditPool(ns)
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		// Audit mode may start a session whose lock could not be written.
+		key, _ := runningStandby(ctx, env, "order-audit-unrecorded")
+		stillRunning(key)
+
+		updateEnv(ctx, client.ObjectKeyFromObject(env), func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Authorization.Mode = selfhostedv1alpha1.AuthorizationEnforce
+		})
+		Expect(expectStopped(ctx, key)).To(ContainSubstring("runs the access check in Audit mode"))
+		Expect(metricstest.RunnersTotal(ns, envName, metrics.OutcomeUnauthorized)).To(Equal(1.0))
+	})
+
+	It("keeps a standby runner started under Audit whose lock names a listed account", func() {
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, accessList(ns, alice))).To(Succeed())
+		env := auditPool(ns)
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		key, pod := runningStandby(ctx, env, "order-audit-listed")
+		writeLock(ctx, pod, pod.Name, alice, false)
+
+		updateEnv(ctx, client.ObjectKeyFromObject(env), func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Authorization.Mode = selfhostedv1alpha1.AuthorizationEnforce
+		})
+		stillRunning(key)
+	})
+
 	It("stops a pre-warmed runner created before the list applied", func() {
 		ns := newNamespace(ctx)
 		Expect(k8sClient.Create(ctx, accessList(ns, alice))).To(Succeed())
