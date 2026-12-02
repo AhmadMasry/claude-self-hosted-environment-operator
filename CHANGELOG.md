@@ -52,8 +52,8 @@ All notable changes to this project are recorded here. The format follows
   check.
 - A fixed fleet with an access list is not started without the operator's image (`--hook-image`): the
   environment is `Degraded` with `HookImageUnset` and an existing runner Deployment is deleted.
-- Dependencies: Ginkgo 2.35.0 and helm-docs 1.15.1; indirect `google.golang.org/genproto` modules refreshed;
-  the reply-sink build image digest refreshed.
+- Dependencies: Ginkgo 2.35.0 and helm-docs 1.15.1; indirect `google.golang.org/genproto` modules refreshed
+  and indirect `github.com/go-openapi/swag` modules 0.29.3; the reply-sink build image digest refreshed.
 
 ### Fixed
 
