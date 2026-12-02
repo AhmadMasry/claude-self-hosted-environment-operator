@@ -106,7 +106,7 @@ func (r *ClaudeRunnerReconciler) checkStandby(ctx context.Context, env *selfhost
 		return ctrl.Result{}, true, err
 	}
 	if !ph.Phase.IsTerminal() {
-		if pod.Labels[selfhostedv1alpha1.LabelAccessCheck] != "true" {
+		if pod.Labels[selfhostedv1alpha1.LabelAccessCheck] != selfhostedv1alpha1.LabelAccessCheckValue {
 			return r.stopStandby(ctx, env, runner,
 				"Stopping a standby runner whose pod does not run the access check",
 				"this standby runner's pod does not run the access check, because it started before the access list applied; it was stopped so that it serves no session unchecked")
@@ -176,15 +176,11 @@ func prewarmedBeforeList(runner *selfhostedv1alpha1.ClaudeRunner) bool {
 // refusalLockMessage says which session the access check refused, and for
 // which account. Both are IDs; an agent session has no account.
 func refusalLockMessage(lock *selfhostedv1alpha1.ClaudeRunnerLock) string {
-	session := lock.Spec.SessionID
-	if session == "" {
-		session = "unknown"
-	}
 	account := lock.Spec.AccountID
 	if account == "" {
 		account = "none (the session has no user account ID)"
 	}
-	return fmt.Sprintf("the access check refused session %s (account %s) on this self-hosted environment; the runner reported the refusal to the session", session, account)
+	return fmt.Sprintf("the access check refused session %s (account %s) on this self-hosted environment; the runner reported the refusal to the session", sessionOf(lock), account)
 }
 
 // auditLock reports, in Audit mode, a finished standby runner whose lock

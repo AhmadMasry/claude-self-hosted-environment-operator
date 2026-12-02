@@ -98,6 +98,8 @@ const (
 	// LabelAccessCheck marks a fixed-fleet or warm-pool runner pod that checks
 	// each session against the access list before Claude starts.
 	LabelAccessCheck = "claude.cloudeng.ps/access-check"
+	// LabelAccessCheckValue is the value of LabelAccessCheck on such a pod.
+	LabelAccessCheckValue = "true"
 	// AnnotationRefusalMessage carries the reason a refusal pod reports.
 	AnnotationRefusalMessage = "claude.cloudeng.ps/refusal-message"
 	LabelSessionID           = "claude.cloudeng.ps/session-id"

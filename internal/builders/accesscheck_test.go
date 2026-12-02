@@ -34,14 +34,14 @@ import (
 )
 
 const (
-	testListConfigMap = "platform-access"
-	testListKey       = "accounts"
-	testRunnerSA      = testEnvName + "-runner"
-	testInitContainer = "fetch-ca"
-	testOperatorPull  = "operator-regcred"
-	testInstallerCPU  = "100m"
-	defaultInstallCPU = "10m"
-	defaultInstallMem = "32Mi"
+	testListConfigMap      = "platform-access"
+	testListKey            = "accounts"
+	testRunnerSA           = testEnvName + "-runner"
+	testInitContainer      = "fetch-ca"
+	testOperatorPull       = "operator-regcred"
+	testInstallerCPU       = "100m"
+	defaultInstallCPU      = "10m"
+	defaultInstallMemLimit = "32Mi"
 )
 
 func protect(env *selfhostedv1alpha1.ClaudeEnvironment, mode selfhostedv1alpha1.AuthorizationMode) *selfhostedv1alpha1.ClaudeEnvironment {
@@ -223,7 +223,7 @@ func TestWithAccessCheckInstallerResources(t *testing.T) {
 	}
 	_, spec = checkedFleetPod(protectedFleet())
 	r := spec.InitContainers[0].Resources
-	if r.Requests.Cpu().String() != defaultInstallCPU || r.Requests.Memory().String() != "16Mi" || r.Limits.Cpu().String() != "50m" || r.Limits.Memory().String() != defaultInstallMem {
+	if r.Requests.Cpu().String() != defaultInstallCPU || r.Requests.Memory().String() != "16Mi" || r.Limits.Cpu().String() != "50m" || r.Limits.Memory().String() != defaultInstallMemLimit {
 		t.Errorf("a fleet's installer uses the defaults: %+v", r)
 	}
 }

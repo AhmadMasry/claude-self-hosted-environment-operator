@@ -76,7 +76,7 @@ func runnerGone(pod *corev1.Pod, lock *selfhostedv1alpha1.ClaudeRunnerLock) bool
 // a started session for an account the list now refuses is deleted. A pod with
 // a refusal lock is left until its runner exits: the runner reports the
 // refusal to the session first.
-func (r *ClaudeEnvironmentReconciler) reconcileLocks(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, _ *statusPass) error {
+func (r *ClaudeEnvironmentReconciler) reconcileLocks(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment) error {
 	locks := &selfhostedv1alpha1.ClaudeRunnerLockList{}
 	if err := r.List(ctx, locks, client.InNamespace(env.Namespace),
 		client.MatchingLabels{selfhostedv1alpha1.LabelEnvironment: env.Name}); err != nil {
@@ -279,7 +279,8 @@ func (r *ClaudeEnvironmentReconciler) deleteRunnerPod(ctx context.Context, pod *
 	}
 }
 
-// sessionOf names the first session a lock records.
+// sessionOf names the first session a lock records, or "unknown" when it
+// records none.
 func sessionOf(lock *selfhostedv1alpha1.ClaudeRunnerLock) string {
 	if lock.Spec.SessionID == "" {
 		return "unknown"

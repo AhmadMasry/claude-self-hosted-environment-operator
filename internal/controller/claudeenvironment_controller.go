@@ -191,7 +191,7 @@ func (r *ClaudeEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 // apply. Its error and the rest of the pass's are returned together.
 func (r *ClaudeEnvironmentReconciler) reconcile(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass) (ctrl.Result, error) {
 	accessErr := r.reportAccessList(ctx, env, pass)
-	lockErr := r.reconcileLocks(ctx, env, pass)
+	lockErr := r.reconcileLocks(ctx, env)
 	if accessErr != nil {
 		return ctrl.Result{}, errors.Join(accessErr, lockErr)
 	}

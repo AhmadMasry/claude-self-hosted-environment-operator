@@ -88,7 +88,7 @@ const (
 	clusterCAConfigMap = "kube-root-ca.crt"
 	clusterCAKey       = "ca.crt"
 
-	labelTrue         = "true"
+	labelTrue         = selfhostedv1alpha1.LabelAccessCheckValue
 	rbacVerbCreate    = "create"
 	kindRole          = "Role"
 	kindSA            = "ServiceAccount"
@@ -206,22 +206,14 @@ func WithAccessCheck(meta *metav1.ObjectMeta, spec *corev1.PodSpec, env *selfhos
 
 	// The installer comes from the operator's image, which a pool's
 	// orchestrator pulls with its own pull secrets: the runner pod gets those too.
-	var installer *selfhostedv1alpha1.HookInstallerSpec
-	if env.Spec.OnDemand != nil {
-		installer = env.Spec.OnDemand.Orchestrator.HookInstaller
-		for _, ref := range env.Spec.OnDemand.Orchestrator.PodTemplate.ImagePullSecrets {
-			if !slices.Contains(spec.ImagePullSecrets, ref) {
-				spec.ImagePullSecrets = append(spec.ImagePullSecrets, ref)
-			}
-		}
-	}
+	resources := orchestratorInstaller(env, spec)
 	spec.InitContainers = append([]corev1.Container{{
 		Name:            AccessCheckInitContainerName,
 		Image:           hookImage,
 		Command:         []string{HookBinaryPath},
 		Args:            accessCheckInstallerArgs(env),
 		VolumeMounts:    []corev1.VolumeMount{{Name: volAccessCheck, MountPath: AccessCheckInstallDir}},
-		Resources:       hookInstallerResources(installer),
+		Resources:       resources,
 		SecurityContext: restrictedContainerSecurityContext(),
 	}}, spec.InitContainers...)
 
