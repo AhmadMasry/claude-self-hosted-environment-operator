@@ -489,6 +489,31 @@ func TestRunDiagnostic(t *testing.T) {
 		}
 	})
 
+	t.Run("writes a second line when Claude could not be started", func(t *testing.T) {
+		dir := scene{claims: userClaims(alice), list: onList}.build(t)
+		s := settings
+		s.NextProgram = filepath.Join(dir, "no-such-wrapper")
+		b, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(dir, builders.AccessCheckSettingsName), string(b), 0o600)
+		if code, stderr := runIn(t, dir, nil); code != 1 || stderr != lineNoStart+"\n" {
+			t.Fatalf("exit %d, stderr %q", code, stderr)
+		}
+		sum := sha256.Sum256([]byte(alice))
+		prefix := "access-check session=" + session + " account=" + hex.EncodeToString(sum[:])[:8]
+		want := prefix + " result=allowed\n" +
+			prefix + " result=start_failed error=\"no such file or directory\"\n"
+		log := readContainerLog(t, dir)
+		if log != want {
+			t.Fatalf("diagnostic lines %q, want %q", log, want)
+		}
+		if strings.Contains(log, dir) || strings.Contains(log, "no-such-wrapper") {
+			t.Fatalf("the diagnostic lines carry a path: %q", log)
+		}
+	})
+
 	t.Run("carries on when the diagnostic line cannot be written", func(t *testing.T) {
 		dir := scene{claims: userClaims(bob), list: onList}.build(t)
 		code, stderr := runIn(t, dir, func(r *runner) { r.logPath = filepath.Join(dir, "missing", "log") })

@@ -61,6 +61,10 @@ const (
 	containerLog = "/proc/1/fd/1"
 
 	claudeBinEnv = "CLAUDE_RUNNER_CLAUDE_BIN"
+
+	// resultStartFailed is the result of a second diagnostic line, written
+	// when the hand-over to a session the check let start fails.
+	resultStartFailed = "start_failed"
 )
 
 // diagnosticSessionID is what a session ID may look like in the diagnostic
@@ -151,7 +155,7 @@ func (r runner) run(args, environ []string, stderr io.Writer) int {
 	})
 	cancel()
 
-	r.writeDiagnostic(out)
+	r.writeDiagnostic(diagnosticLine(out))
 	switch out.Action {
 	case Start:
 		next := s.NextProgram
@@ -160,7 +164,8 @@ func (r runner) run(args, environ []string, stderr io.Writer) int {
 		}
 		// On success this does not return. Go opens its own files
 		// close-on-exec, so only the inherited descriptors reach Claude.
-		_ = syscall.Exec(next, append([]string{next}, args...), environ)
+		err := syscall.Exec(next, append([]string{next}, args...), environ)
+		r.writeDiagnostic(startFailedLine(out, err))
 		_, _ = fmt.Fprintln(stderr, lineNotStarted)
 		return 1
 	case Hold:
@@ -263,18 +268,19 @@ func lookupEnv(environ []string, key string) string {
 	return v
 }
 
-// writeDiagnostic writes the decision to the container's log. A log that
-// cannot be written does not change the decision, and one that nobody reads
-// does not hold the session up: the log is opened without blocking, and a
-// write to a full pipe gives up after diagnosticWriteTimeout (where Go polls
-// the pipe; elsewhere the write fails at once).
-func (r runner) writeDiagnostic(out Outcome) {
+// writeDiagnostic writes a diagnostic line, the decision or a hand-over that
+// failed, to the container's log. A log that cannot be written does not change
+// the decision, and one that nobody reads does not hold the session up: the
+// log is opened without blocking, and a write to a full pipe gives up after
+// diagnosticWriteTimeout (where Go polls the pipe; elsewhere the write fails
+// at once).
+func (r runner) writeDiagnostic(line string) {
 	f, err := os.OpenFile(r.logPath, os.O_WRONLY|os.O_APPEND|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return
 	}
 	_ = f.SetWriteDeadline(time.Now().Add(diagnosticWriteTimeout))
-	_, _ = io.WriteString(f, diagnosticLine(out))
+	_, _ = io.WriteString(f, line)
 	_ = f.Close()
 }
 
@@ -295,4 +301,13 @@ func diagnosticLine(out Outcome) string {
 		line += " unrecorded=true"
 	}
 	return line + "\n"
+}
+
+// startFailedLine is the diagnostic line of a session the check let start but
+// could not hand over: the line of out with the result start_failed and the
+// error of syscall.Exec. That error is a bare errno, so its text is the
+// operating system's alone and names no path.
+func startFailedLine(out Outcome, err error) string {
+	out.Result = resultStartFailed
+	return strings.TrimSuffix(diagnosticLine(out), "\n") + fmt.Sprintf(" error=%q\n", err.Error())
 }

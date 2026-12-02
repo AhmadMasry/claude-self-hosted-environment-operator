@@ -53,6 +53,10 @@ All notable changes to this project are recorded here. The format follows
   verifier was looked up in `PATH`, the hand-over to Claude was not. The access check now looks the name up
   in `PATH` once and uses that file for both; a name it cannot find fails the session as an identity that
   could not be verified, before anything is started.
+- When the access check let a session start but Claude, or the environment's wrapper script, could not be
+  started, the person saw `could not start Claude after the access check` while the runner container's log
+  said only `result=allowed`. The check now writes a second line for the session, `result=start_failed`
+  with the operating system's error text (for example `error="no such file or directory"`).
 
 ### Docs
 
