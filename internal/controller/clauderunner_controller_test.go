@@ -501,7 +501,11 @@ var _ = Describe("ClaudeRunner controller", func() {
 		Expect(k8sClient.Create(ctx, s)).To(Succeed())
 
 		Eventually(func() error { return k8sClient.Get(ctx, key, &corev1.Pod{}) }, timeout, interval).Should(Succeed())
-		Expect(runnerPhase(ctx, key)()).NotTo(Equal(selfhostedv1alpha1.RunnerFailed))
+		Eventually(func() (string, error) {
+			got := &selfhostedv1alpha1.ClaudeRunner{}
+			return got.Status.PodName, k8sClient.Get(ctx, key, got)
+		}, timeout, interval).Should(Equal("order-18"))
+		Consistently(runnerPhase(ctx, key), "2s", interval).ShouldNot(Equal(selfhostedv1alpha1.RunnerFailed))
 	})
 
 	It("counts a spawn timeout once when the status update after the pod delete conflicts", func() {
@@ -582,10 +586,16 @@ var _ = Describe("ClaudeRunner controller", func() {
 		Expect(k8sClient.Create(ctx, r)).To(Succeed())
 		key := client.ObjectKeyFromObject(r)
 		Eventually(func() error { return k8sClient.Get(ctx, key, &corev1.Pod{}) }, timeout, interval).Should(Succeed())
-		got := &selfhostedv1alpha1.ClaudeRunner{}
-		Expect(k8sClient.Get(ctx, key, got)).To(Succeed())
-		Expect(got.Status.Phase.IsTerminal()).To(BeFalse())
-		Expect(got.Status.Reason).NotTo(Equal(selfhostedv1alpha1.ReasonEnvironmentMissing))
+		Eventually(func() (string, error) {
+			got := &selfhostedv1alpha1.ClaudeRunner{}
+			return got.Status.PodName, k8sClient.Get(ctx, key, got)
+		}, timeout, interval).Should(Equal("order-19"))
+		Consistently(func() (*selfhostedv1alpha1.ClaudeRunnerStatus, error) {
+			got := &selfhostedv1alpha1.ClaudeRunner{}
+			return &got.Status, k8sClient.Get(ctx, key, got)
+		}, "2s", interval).Should(And(
+			WithTransform(func(s *selfhostedv1alpha1.ClaudeRunnerStatus) bool { return s.Phase.IsTerminal() }, BeFalse()),
+			HaveField("Reason", Not(Equal(selfhostedv1alpha1.ReasonEnvironmentMissing)))))
 	})
 
 	It("deletes the pod before the runner object disappears", func() {

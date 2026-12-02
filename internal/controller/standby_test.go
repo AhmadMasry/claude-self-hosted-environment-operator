@@ -399,6 +399,47 @@ var _ = Describe("ClaudeRunner controller and the locks of standby runners", fun
 	})
 })
 
+func TestStopStandbyLeavesARunnerWhenTheEnvironmentNowAudits(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	if err := selfhostedv1alpha1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	const ns = "standby-mode-switch"
+	// The cache still has the environment in Enforce mode; the API server
+	// already has it in Audit mode.
+	cached := protectedPool(ns)
+	fresh := auditPool(ns)
+	runner := &selfhostedv1alpha1.ClaudeRunner{ObjectMeta: metav1.ObjectMeta{Name: "order-a", Namespace: ns},
+		Spec:   selfhostedv1alpha1.ClaudeRunnerSpec{EnvironmentRef: selfhostedv1alpha1.LocalObjectRef{Name: cached.Name}, Standby: true},
+		Status: selfhostedv1alpha1.ClaudeRunnerStatus{Phase: selfhostedv1alpha1.RunnerRunning, PodName: "order-a"}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(&selfhostedv1alpha1.ClaudeRunner{}).
+		WithObjects(cached, runner.DeepCopy()).Build()
+	reader := fake.NewClientBuilder().WithScheme(scheme).WithObjects(fresh).Build()
+	rec := record.NewFakeRecorder(10)
+	r := &ClaudeRunnerReconciler{Client: c, Reader: reader, Scheme: scheme, Recorder: rec}
+
+	res, stopped, err := r.stopStandby(context.Background(), cached, runner, "Stopping", "stopped")
+	if err != nil || stopped || !res.IsZero() {
+		t.Fatalf("stopStandby = %+v, %v, %v; want nothing stopped", res, stopped, err)
+	}
+	if runner.Status.Phase != selfhostedv1alpha1.RunnerRunning {
+		t.Errorf("runner phase %s, want Running", runner.Status.Phase)
+	}
+	stored := &selfhostedv1alpha1.ClaudeRunner{}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(runner), stored); err != nil {
+		t.Fatal(err)
+	}
+	if stored.Status.Phase != selfhostedv1alpha1.RunnerRunning {
+		t.Errorf("stored phase %s, want Running", stored.Status.Phase)
+	}
+	if len(rec.Events) != 0 {
+		t.Errorf("%d events, want none", len(rec.Events))
+	}
+}
+
 // podGetFailer is a client whose pod reads fail with err.
 type podGetFailer struct {
 	client.Client
