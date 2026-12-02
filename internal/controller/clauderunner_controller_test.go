@@ -715,6 +715,6 @@ var _ = Describe("ClaudeRunner controller on a protected warm pool", func() {
 		pod := &corev1.Pod{}
 		Eventually(func() error { return k8sClient.Get(ctx, key, pod) }, timeout, interval).Should(Succeed())
 		Expect(pod.Labels).To(HaveKeyWithValue(selfhostedv1alpha1.LabelAccessCheck, "true"))
-		Expect(runnerPhase(ctx, key)()).NotTo(Equal(selfhostedv1alpha1.RunnerFailed))
+		Consistently(runnerPhase(ctx, key), "2s", interval).ShouldNot(Equal(selfhostedv1alpha1.RunnerFailed))
 	})
 })

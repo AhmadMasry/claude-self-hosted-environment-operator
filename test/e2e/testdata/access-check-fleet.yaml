@@ -62,7 +62,6 @@ spec:
   environmentSecretRef:
     name: claude-env-secret
   authorization:
-    mode: Enforce
     allowedAccountsFrom:
       configMapKeyRef: {name: refused-access, key: accounts}
   runner:

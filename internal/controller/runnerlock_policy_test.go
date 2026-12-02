@@ -152,6 +152,28 @@ var _ = Describe("Admission policy runner-locks", Ordered, func() {
 		}))
 	})
 
+	// envtest runs no namespace controller, so the namespaces stay; delete
+	// what the specs created in them. Runs before the policy is removed.
+	AfterAll(func(ctx context.Context) {
+		for _, n := range []string{ns, "lock-policy-other"} {
+			Expect(k8sClient.DeleteAllOf(ctx, &selfhostedv1alpha1.ClaudeRunnerLock{}, client.InNamespace(n))).To(Succeed())
+			Expect(k8sClient.DeleteAllOf(ctx, &corev1.Pod{}, client.InNamespace(n), client.GracePeriodSeconds(0))).To(Succeed())
+			Expect(k8sClient.DeleteAllOf(ctx, &rbacv1.RoleBinding{}, client.InNamespace(n))).To(Succeed())
+			Expect(k8sClient.DeleteAllOf(ctx, &rbacv1.Role{}, client.InNamespace(n))).To(Succeed())
+			Expect(k8sClient.DeleteAllOf(ctx, &corev1.ServiceAccount{}, client.InNamespace(n))).To(Succeed())
+		}
+		Eventually(func(g Gomega) {
+			for _, n := range []string{ns, "lock-policy-other"} {
+				locks := &selfhostedv1alpha1.ClaudeRunnerLockList{}
+				g.Expect(k8sClient.List(ctx, locks, client.InNamespace(n))).To(Succeed())
+				g.Expect(locks.Items).To(BeEmpty())
+				pods := &corev1.PodList{}
+				g.Expect(k8sClient.List(ctx, pods, client.InNamespace(n))).To(Succeed())
+				g.Expect(pods.Items).To(BeEmpty())
+			}
+		}, timeout, interval).Should(Succeed())
+	})
+
 	It("takes effect", func() {
 		// The policy becomes active some seconds after it is created; until
 		// then the create succeeds, so each attempt uses a fresh name.

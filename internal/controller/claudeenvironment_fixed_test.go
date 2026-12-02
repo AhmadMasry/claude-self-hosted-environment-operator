@@ -868,7 +868,9 @@ var _ = Describe("ClaudeEnvironment protected fixed fleet", func() {
 
 		By("reporting True once the pods run the check with the current mode")
 		Eventually(fleetTemplate(ctx, env.Namespace), timeout, interval).Should(
-			HaveField("Spec.InitContainers", ContainElement(HaveField("Args", ContainElement(Not(ContainSubstring(`"audit":true`)))))))
+			HaveField("Spec.InitContainers", ContainElement(And(
+				HaveField("Name", builders.AccessCheckInitContainerName),
+				HaveField("Args", Not(ContainElement(ContainSubstring(`"audit":true`))))))))
 		Expect(k8sClient.Delete(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "platform-runner-audit", Namespace: env.Namespace}})).To(Succeed())
 		fleetPod(ctx, env, "platform-runner-enforce", true)
 		poke(ctx, key, "1")
@@ -937,6 +939,22 @@ var _ = Describe("ClaudeEnvironment protected fixed fleet", func() {
 			haveReason(metav1.ConditionTrue, bypassed),
 			HaveField("Message", And(ContainSubstring("SELF_HOSTED_RUNNER_EXEC_PATH"), ContainSubstring("ignored"),
 				ContainSubstring("runner.wrapperScript")))))
+	})
+
+	It("degrades with AccessCheckBypassed for a command lifecycle hook on a warm pool", func() {
+		// The lifecycle-hooks key the runner ignores once --exec-path is set.
+		const commandHook = "command"
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, envSecret(ns, "environment-secret"))).To(Succeed())
+		Expect(k8sClient.Create(ctx, accessList(ns, alice))).To(Succeed())
+		Expect(k8sClient.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: hooksName, Namespace: ns},
+			Data: map[string]string{commandHook: "#!/bin/sh\nexec \"$@\"\n"}})).To(Succeed())
+		env := protectedPool(ns)
+		env.Spec.Runner.LifecycleHooks = &selfhostedv1alpha1.ConfigMapRef{Name: hooksName}
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		Eventually(condition(ctx, client.ObjectKeyFromObject(env), selfhostedv1alpha1.ConditionDegraded), timeout, interval).Should(And(
+			haveReason(metav1.ConditionTrue, bypassed),
+			HaveField("Message", And(ContainSubstring("ignored"), ContainSubstring("runner.wrapperScript")))))
 	})
 
 	It("reports neither on an on-demand environment without a pool", func() {

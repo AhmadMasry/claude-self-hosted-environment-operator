@@ -18,12 +18,14 @@ package controller
 
 import (
 	"context"
+	"strings"
 	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	selfhostedv1alpha1 "github.com/AhmadMasry/claude-self-hosted-environment-operator/api/v1alpha1"
@@ -79,6 +81,48 @@ var _ = Describe("ClaudeRunnerLock validation", func() {
 		err := k8sClient.Create(ctx, lock)
 		Expect(err).To(HaveOccurred())
 		Expect(err.Error()).To(ContainSubstring("spec"))
+	})
+
+	It("rejects a lock without checkedAt", func() {
+		typed := valid("prod-runner-abc")
+		typed.SetGroupVersionKind(selfhostedv1alpha1.GroupVersion.WithKind("ClaudeRunnerLock"))
+		obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(typed)
+		Expect(err).NotTo(HaveOccurred())
+		lock := &unstructured.Unstructured{Object: obj}
+		unstructured.RemoveNestedField(lock.Object, "spec", "checkedAt")
+		Expect(lock.Object["spec"]).To(HaveKey("podName"))
+		err = k8sClient.Create(ctx, lock)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("spec.checkedAt"))
+	})
+
+	// The limits are the markers of ClaudeRunnerLockSpec: podName and
+	// sessionID at most 253 characters, accountID "user_" and at most 128.
+	DescribeTable("rejects a field over its length limit",
+		func(field string, mutate func(*selfhostedv1alpha1.ClaudeRunnerLockSpec)) {
+			lock := valid("prod-runner-abc")
+			mutate(&lock.Spec)
+			err := k8sClient.Create(ctx, lock)
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(ContainSubstring(field))
+		},
+		Entry("podName", "spec.podName", func(s *selfhostedv1alpha1.ClaudeRunnerLockSpec) {
+			s.PodName = strings.Repeat("a", 254)
+		}),
+		Entry("accountID", "spec.accountID", func(s *selfhostedv1alpha1.ClaudeRunnerLockSpec) {
+			s.AccountID = "user_" + strings.Repeat("A", 129)
+		}),
+		Entry("sessionID", "spec.sessionID", func(s *selfhostedv1alpha1.ClaudeRunnerLockSpec) {
+			s.SessionID = "cse_" + strings.Repeat("0", 250)
+		}),
+	)
+
+	It("accepts each field at its length limit", func() {
+		lock := valid("prod-runner-abc")
+		lock.Spec.PodName = strings.Repeat("a", 253)
+		lock.Spec.AccountID = "user_" + strings.Repeat("A", 128)
+		lock.Spec.SessionID = "cse_" + strings.Repeat("0", 249)
+		Expect(k8sClient.Create(ctx, lock)).To(Succeed())
 	})
 
 	DescribeTable("rejects any change to spec",

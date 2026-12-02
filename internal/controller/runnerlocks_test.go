@@ -427,6 +427,23 @@ var _ = Describe("ClaudeEnvironment controller and the locks of fleet pods", fun
 		Expect(k8sClient.Get(ctx, client.ObjectKeyFromObject(other), &corev1.Pod{})).To(Succeed())
 	})
 
+	It("keeps a lock whose pod is alive with the lock's UID but is not one of the environment's runner pods", func() {
+		env := protectedFleet(newNamespace(ctx))
+		key := startFleet(env)
+		t := now()
+		other := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "platform-other-a", Namespace: env.Namespace},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: builders.RunnerContainerName, Image: runnerImage}}}}
+		Expect(k8sClient.Create(ctx, other)).To(Succeed())
+		lock := fleetLock(ctx, env, other, other.Name, bob, false, t)
+		poke(ctx, key, "1")
+
+		Consistently(func() error {
+			return k8sClient.Get(ctx, client.ObjectKeyFromObject(lock), &selfhostedv1alpha1.ClaudeRunnerLock{})
+		}, "2s", interval).Should(Succeed())
+		kept(other)
+		Expect(eventMessages(ctx, env.Namespace, selfhostedv1alpha1.ReasonUnauthorized)()).To(BeEmpty())
+	})
+
 	It("removes the locks left when the access list is removed", func() {
 		env := protectedFleet(newNamespace(ctx))
 		key := startFleet(env)

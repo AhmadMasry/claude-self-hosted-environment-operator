@@ -115,6 +115,13 @@ var _ = Describe("ClaudeRunner controller and the locks of standby runners", fun
 		Eventually(eventMessages(ctx, ns, selfhostedv1alpha1.ReasonUnauthorized), timeout, interval).
 			Should(ContainElement(ContainSubstring("account " + bob + " is not on")))
 		Expect(metricstest.RunnersTotal(ns, envName, metrics.OutcomeUnauthorized)).To(Equal(1.0))
+		events := &corev1.EventList{}
+		Expect(k8sClient.List(ctx, events, client.InNamespace(ns))).To(Succeed())
+		for _, e := range events.Items {
+			if e.Reason == selfhostedv1alpha1.ReasonUnauthorized {
+				Expect(e.Type).To(Equal(corev1.EventTypeWarning), "event %q", e.Message)
+			}
+		}
 	})
 
 	It("stops it when the account is taken off the list later", func() {
@@ -161,6 +168,44 @@ var _ = Describe("ClaudeRunner controller and the locks of standby runners", fun
 		By("keeping the finished pod, as for any finished runner")
 		pokeRunner(ctx, key, "after-refusal")
 		Consistently(func() error { return k8sClient.Get(ctx, key, &corev1.Pod{}) }, "2s", interval).Should(Succeed())
+	})
+
+	It("notes that the session may not show the refusal when the pod failed with a refusal lock", func() {
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, accessList(ns, alice))).To(Succeed())
+		env := protectedPool(ns)
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		key, pod := runningStandby(ctx, env, "order-refused-failed")
+		writeLock(ctx, pod, pod.Name, bob, true)
+
+		setPodPhase(ctx, key, corev1.PodFailed, &corev1.ContainerStateTerminated{ExitCode: 1, FinishedAt: metav1.Now()})
+		Eventually(runnerPhase(ctx, key), timeout, interval).Should(Equal(selfhostedv1alpha1.RunnerFailed))
+		got := &selfhostedv1alpha1.ClaudeRunner{}
+		Expect(k8sClient.Get(ctx, key, got)).To(Succeed())
+		Expect(got.Status.Reason).To(Equal(selfhostedv1alpha1.ReasonUnauthorized))
+		Expect(got.Status.Message).To(And(ContainSubstring(standbySession), ContainSubstring(bob),
+			ContainSubstring("so the session may not show the refusal")))
+		Expect(metricstest.RunnersTotal(ns, envName, metrics.OutcomeUnauthorized)).To(Equal(1.0))
+	})
+
+	It("stops nothing in Audit mode when a standby pod does not run the check", func() {
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, accessList(ns, alice))).To(Succeed())
+		env := auditPool(ns)
+		env.Spec.Authorization = nil
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		key, pod := runningStandby(ctx, env, "order-audit-unchecked")
+		Expect(pod.Labels).NotTo(HaveKey(selfhostedv1alpha1.LabelAccessCheck))
+
+		updateEnv(ctx, client.ObjectKeyFromObject(env), func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Authorization = accessListSpec(selfhostedv1alpha1.AuthorizationAudit)
+		})
+		// The manager's cache holds the list once the environment reports it.
+		Eventually(condition(ctx, client.ObjectKeyFromObject(env), selfhostedv1alpha1.ConditionAccessRestricted),
+			timeout, interval).ShouldNot(BeNil())
+		pokeRunner(ctx, key, "audit-unchecked")
+		stillRunning(key)
+		Expect(metricstest.RunnersTotal(ns, envName, metrics.OutcomeUnauthorized)).To(Equal(0.0))
 	})
 
 	It("stops a standby runner whose pod does not run the check", func() {

@@ -65,6 +65,11 @@ var _ = Describe("ClaudeEnvironment CEL validation", func() {
 			env := baseEnv("invalid")
 			mutate(env)
 			err := k8sClient.Create(ctx, env)
+			if err == nil {
+				// Every entry uses the name "invalid": remove an object accepted
+				// by mistake so that it does not fail the entries after this one.
+				Expect(k8sClient.Delete(ctx, env)).To(Succeed())
+			}
 			Expect(err).To(HaveOccurred())
 			Expect(err.Error()).To(ContainSubstring(substr))
 		},

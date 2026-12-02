@@ -535,7 +535,9 @@ func activeRunner(name string, refused bool) *selfhostedv1alpha1.ClaudeRunner {
 	}
 }
 
-func refusedRunner(t *testing.T, c client.Client) *selfhostedv1alpha1.ClaudeRunner {
+// orderRunner is the ClaudeRunner the hook created for the test order: a
+// refusal runner, a standby runner or an ordinary one.
+func orderRunner(t *testing.T, c client.Client) *selfhostedv1alpha1.ClaudeRunner {
 	t.Helper()
 	runner := &selfhostedv1alpha1.ClaudeRunner{}
 	if err := c.Get(context.Background(), types.NamespacedName{Name: builders.RunnerName(envObj(), testOrder), Namespace: testNS}, runner); err != nil {
@@ -584,7 +586,7 @@ func TestRunRefusesInSession(t *testing.T) {
 			if res.ExitCode != ExitSubmitted || res.Outcome != outcomeSubmitted || !res.Refused || res.Err != nil {
 				t.Fatalf("want a refusal runner: %+v", res)
 			}
-			if runner := refusedRunner(t, c); !runner.Spec.Refused || runner.Spec.AccountID != listedAccount {
+			if runner := orderRunner(t, c); !runner.Spec.Refused || runner.Spec.AccountID != listedAccount {
 				t.Fatalf("the runner must be marked refused and carry the account: %+v", runner.Spec)
 			}
 			if n := spawned(t, c); n != 2 {
@@ -602,7 +604,7 @@ func TestRunInSessionRefusalLeavesAllowedAndAuditedSessionsAlone(t *testing.T) {
 	if res := Run(context.Background(), c, in, []byte("j"), ""); res.ExitCode != ExitSubmitted || res.Refused || res.Authorization != AuthorizationAllowed {
 		t.Fatalf("a listed account gets an ordinary runner: %+v", res)
 	}
-	if refusedRunner(t, c).Spec.Refused {
+	if orderRunner(t, c).Spec.Refused {
 		t.Fatal("a listed account's runner must not be marked refused")
 	}
 
@@ -809,7 +811,7 @@ func TestRunLetsAPrewarmRequestOfAProtectedWarmPoolThrough(t *testing.T) {
 			if res.ExitCode != ExitSubmitted || res.Outcome != outcomeSubmitted || res.Authorization != "" || !res.Standby || res.Err != nil {
 				t.Fatalf("want a standby runner: %+v", res)
 			}
-			if runner := refusedRunner(t, c); !runner.Spec.Standby || runner.Spec.Refused || runner.Spec.AccountID != "" {
+			if runner := orderRunner(t, c); !runner.Spec.Standby || runner.Spec.Refused || runner.Spec.AccountID != "" {
 				t.Fatalf("the runner must be marked standby: %+v", runner.Spec)
 			}
 			res = Run(context.Background(), c, in, []byte("eyJ.fake.jwt"), "")
@@ -828,7 +830,7 @@ func TestRunMarksNothingStandbyWithoutAnAccessList(t *testing.T) {
 	if res.ExitCode != ExitSubmitted || res.Standby || res.Authorization != "" {
 		t.Fatalf("want an ordinary runner: %+v", res)
 	}
-	if refusedRunner(t, c).Spec.Standby {
+	if orderRunner(t, c).Spec.Standby {
 		t.Fatal("a pool without an access list needs no access check")
 	}
 }
@@ -853,6 +855,22 @@ func TestRunChecksAPrewarmRequestThatCarriesASessionUUID(t *testing.T) {
 	in := prewarmInput()
 	in.SessionUUID = "uuid-1"
 	res := Run(context.Background(), c, in, []byte("eyJ.fake.jwt"), "")
+	if res.ExitCode != ExitNonRetryable || res.Outcome != outcomeDenied || res.Authorization != AuthorizationDenied || res.Standby {
+		t.Fatalf("want a refusal in the hook: %+v", res)
+	}
+	if n := spawned(t, c); n != 0 {
+		t.Fatalf("a refused request must create nothing, found %d objects", n)
+	}
+}
+
+// A fixed fleet with an access list has no onDemand section: a pre-warm
+// request for it is checked against the list like any other, never taken for
+// a standby request.
+func TestRunChecksAPrewarmRequestOfAFixedFleet(t *testing.T) {
+	env := envWithAccessList(selfhostedv1alpha1.AuthorizationEnforce)
+	env.Spec.Fixed = &selfhostedv1alpha1.FixedFleetSpec{}
+	c := newClient(env, accessList(exampleAccount+"\n"))
+	res := Run(context.Background(), c, prewarmInput(), []byte("eyJ.fake.jwt"), "")
 	if res.ExitCode != ExitNonRetryable || res.Outcome != outcomeDenied || res.Authorization != AuthorizationDenied || res.Standby {
 		t.Fatalf("want a refusal in the hook: %+v", res)
 	}

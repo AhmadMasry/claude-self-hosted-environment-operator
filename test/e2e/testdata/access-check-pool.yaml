@@ -26,7 +26,7 @@ spec:
     capacity: 1
     env:
       - {name: STUB_SESSION_ACCOUNT, value: user_e2e}
-      - {name: STUB_SESSION_DELAY_SECONDS, value: "15"}  # the standby pod stays idle long enough to be seen
+      - {name: STUB_SESSION_DELAY_SECONDS, value: "15"}  # the stub takes its session 15 s after the runner starts
     podTemplate:
       resources:
         requests: {cpu: 10m, memory: 32Mi}
