@@ -36,14 +36,25 @@ import (
 )
 
 // runnerGone reports whether the runner that wrote lock has exited, from the
-// runner container's times, never from its state alone: it was started after
-// lock.Spec.CheckedAt, or it (or, while waiting, its last run) finished at or
-// after it. A status older than the lock, such as the back-off of a runner that
-// failed at start and has since taken a session, does not count. Both times
-// come from the node's clock with one-second precision. A missing time counts
-// as not gone: that only delays the replacement to the next status update,
-// while the check in the pod still holds it to one account, whereas a wrong
-// "gone" would interrupt a listed person's session.
+// runner container's times, never from its state alone. Both times come from
+// the node's clock with one-second precision. The runner is gone when:
+//   - it runs and was started after lock.Spec.CheckedAt, or its previous run
+//     (the last termination state) finished at or after it: a runner
+//     restarted within the lock's second, which the check in the pod already
+//     tells apart by the runner's start ticks;
+//   - it is terminated, and finished at or after it;
+//   - it waits, and its last run finished at or after it.
+//
+// A run that finished before the lock was written does not count, such as the
+// back-off of a runner that failed at start and has since taken a session. A
+// missing time counts as not gone: that only delays the replacement to the
+// next status update, while the check in the pod still holds it to one
+// account, whereas a wrong "gone" would interrupt a listed person's session.
+// The previous-run rule is wrong only for a lock written in the very second in
+// which the previous run ended, which needs the runner to restart, register,
+// take a session, clone and reach the check within that second, or when the
+// node's clock steps backwards between that end and the lock's write (an NTP
+// step, a VM resume), on which the started-after rule depends in the same way.
 func runnerGone(pod *corev1.Pod, lock *selfhostedv1alpha1.ClaudeRunnerLock) bool {
 	checkedAt := lock.Spec.CheckedAt.Time
 	endedSince := func(t *corev1.ContainerStateTerminated) bool {
@@ -56,7 +67,7 @@ func runnerGone(pod *corev1.Pod, lock *selfhostedv1alpha1.ClaudeRunnerLock) bool
 		}
 		switch {
 		case cs.State.Running != nil:
-			return cs.State.Running.StartedAt.After(checkedAt)
+			return cs.State.Running.StartedAt.After(checkedAt) || endedSince(cs.LastTerminationState.Terminated)
 		case cs.State.Terminated != nil:
 			return endedSince(cs.State.Terminated)
 		default:

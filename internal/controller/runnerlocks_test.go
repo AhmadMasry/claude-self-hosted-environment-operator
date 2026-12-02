@@ -66,11 +66,21 @@ func TestRunnerGone(t *testing.T) {
 			State:                corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: crashLoopBackOff}},
 			LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, FinishedAt: metav1.NewTime(finished)}}}}
 	}
+	// restarted is a runner running since at after a previous run that ended at finished.
+	restarted := func(at, finished time.Time) []corev1.ContainerStatus {
+		s := running(at, 1)
+		s[0].LastTerminationState = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 0, FinishedAt: metav1.NewTime(finished)}}
+		return s
+	}
 	cases := []struct {
 		name     string
 		statuses []corev1.ContainerStatus
 		want     bool
 	}{
+		{"running since the lock's second, after a run that ended in that second", restarted(checkedAt, checkedAt), true},
+		{"running since the lock's second, after a run that ended a second before", restarted(checkedAt, checkedAt.Add(-time.Second)), false},
+		{"running since the lock's second, no previous run", running(checkedAt, 0), false},
+		{"running since the lock's second, previous run with no finish time", restarted(checkedAt, time.Time{}), false},
 		{"running since before the lock", running(checkedAt.Add(-10*time.Second), 0), false},
 		{"restarted once before the lock, then served", running(checkedAt.Add(-10*time.Second), 1), false},
 		{"running since after the lock", running(checkedAt.Add(25*time.Second), 1), true},
@@ -488,6 +498,23 @@ var _ = Describe("ClaudeEnvironment controller and the locks of fleet pods", fun
 
 		By("restarting the runner after the lock was written")
 		setRunnerState(ctx, pod, runningSince(t.Add(25*time.Second)), 1)
+		Eventually(gone(pod), timeout, interval).Should(BeTrue())
+		Consistently(eventMessages(ctx, env.Namespace, selfhostedv1alpha1.ReasonUnauthorized), "2s", interval).Should(BeEmpty())
+		Expect(eventMessages(ctx, env.Namespace, selfhostedv1alpha1.ReasonUnauthorizedAudit)()).To(BeEmpty())
+		Expect(unauthorized(env.Namespace)).To(Equal(0.0))
+	})
+
+	It("replaces a pod whose runner restarted in the second its lock was written, once it is ready", func() {
+		env := protectedFleet(newNamespace(ctx))
+		startFleet(env)
+		t := now()
+		pod := servingPod(env, "platform-runner-a", t.Add(-10*time.Second))
+		fleetLock(ctx, env, pod, pod.Name, alice, false, t)
+		kept(pod)
+
+		By("restarting the runner within the lock's second")
+		cs := corev1.ContainerStatus{RestartCount: 1, State: runningSince(t), Ready: true, LastTerminationState: exitedAt(t)}
+		setRunnerStatus(ctx, pod, cs)
 		Eventually(gone(pod), timeout, interval).Should(BeTrue())
 		Consistently(eventMessages(ctx, env.Namespace, selfhostedv1alpha1.ReasonUnauthorized), "2s", interval).Should(BeEmpty())
 		Expect(eventMessages(ctx, env.Namespace, selfhostedv1alpha1.ReasonUnauthorizedAudit)()).To(BeEmpty())
