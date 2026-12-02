@@ -12,6 +12,13 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
+- On a fixed fleet with an access list, a session that waited in the queue while a pod was being replaced
+  failed once with `Access check failed: this runner is being replaced; the session is retried on another
+  runner`, or lost its runner, and then waited five minutes or more for Anthropic's retry. The operator
+  deleted the pod as soon as its runner had exited, and the stop signal reached the runner the kubelet had
+  just restarted before that runner could act on it, so the runner stayed registered and took the session.
+  The operator now deletes the pod once the restarted runner is ready, 5 to 15 seconds later: the runner
+  hands such a session back, and another runner starts it with no failure shown.
 - A warm pool switched from `Audit` to `Enforce` now stops each standby runner whose pod runs the access
   check in Audit mode and has no lock, as `Failed` with reason `Unauthorized`. Audit mode can start a
   session whose lock could not be written, and that session kept running under `Enforce` for an account

@@ -23,6 +23,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/event"
 
 	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/builders"
 	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/redact"
@@ -102,5 +103,24 @@ func TestDetectFailedStart(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A runner container that turns ready changes only its readiness; the update
+// must still reach the environment controller, which replaces a protected
+// fleet pod once its restarted runner is ready.
+func TestPodStatusChangedLetsReadinessThrough(t *testing.T) {
+	pod := func(ready bool) *corev1.Pod {
+		return &corev1.Pod{Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{
+			Name: builders.RunnerContainerName, RestartCount: 1, Ready: ready,
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(testNow)}},
+		}}}}
+	}
+	p := podStatusChanged()
+	if !p.Update(event.UpdateEvent{ObjectOld: pod(false), ObjectNew: pod(true)}) {
+		t.Error("a runner container turning ready was filtered out")
+	}
+	if p.Update(event.UpdateEvent{ObjectOld: pod(true), ObjectNew: pod(true)}) {
+		t.Error("an update that changes no container status was let through")
 	}
 }

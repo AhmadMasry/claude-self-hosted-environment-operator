@@ -65,6 +65,34 @@ func runnerGone(pod *corev1.Pod, lock *selfhostedv1alpha1.ClaudeRunnerLock) bool
 	return false
 }
 
+// runnerStoppable reports whether the runner container of pod would act on a
+// SIGTERM now, from its status: it runs and is ready, or it waits, so no
+// process runs. The runner is the first process of its container and installs
+// its SIGTERM handler when it registers, the moment its /healthz starts to
+// answer; the kernel drops a signal sent to a first process before that, and
+// a runner restarted after an exit would then stay registered, and could take
+// a queued session, for the pod's whole termination grace period. Readiness,
+// from the /healthz probe, says that the handler exists. A container that is
+// terminated now is about to be restarted by the kubelet, or held back, and
+// the next status update decides.
+func runnerStoppable(pod *corev1.Pod) bool {
+	for i := range pod.Status.ContainerStatuses {
+		cs := &pod.Status.ContainerStatuses[i]
+		if cs.Name != builders.RunnerContainerName {
+			continue
+		}
+		switch {
+		case cs.State.Running != nil:
+			return cs.Ready
+		case cs.State.Waiting != nil:
+			return true
+		default:
+			return false
+		}
+	}
+	return false
+}
+
 // reconcileLocks removes the environment's orphan locks and, on a fixed fleet,
 // deletes the pods the spec's table names.
 //
@@ -175,14 +203,20 @@ func (r *ClaudeEnvironmentReconciler) deleteLock(ctx context.Context, lock *self
 }
 
 // actOnFleetLock replaces a fleet pod whose runner has exited since its lock
-// was written, and deletes one whose lock records a started session for an
-// account the list refuses now. Nothing here comes from the cache but the pod
-// and its lock (see confirmRefusal); the report is made only by the pass whose
-// delete succeeded.
+// was written, once the restarted runner can be stopped (see runnerStoppable),
+// and deletes one whose lock records a started session for an account the
+// list refuses now. Until the restarted runner can be stopped nothing is done:
+// its readiness change is a container-status change, which reconciles the
+// environment again. Nothing here comes from the cache but the pod and its
+// lock (see confirmRefusal); the report is made only by the pass whose delete
+// succeeded.
 func (r *ClaudeEnvironmentReconciler) actOnFleetLock(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment,
 	pod *corev1.Pod, lock *selfhostedv1alpha1.ClaudeRunnerLock) error {
 	log := logf.FromContext(ctx).WithValues("pod", pod.Name, "accountID", redact.String(lock.Spec.AccountID))
 	if runnerGone(pod, lock) {
+		if !runnerStoppable(pod) {
+			return nil
+		}
 		rep, err := r.replacementReport(ctx, env, pod, lock)
 		if err != nil {
 			return err
