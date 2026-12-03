@@ -45,7 +45,9 @@ and your ClaudeEnvironments in place.
 
 In the release after 0.6.0 the ClaudeRunnerLock CRD gains a field, `spec.runnerStartTicks`, with which the
 access check tells one runner in a pod from the next. Until the CRDs are updated the API server drops that
-field from the locks the pods write, and the check falls back to comparing times, as in 0.6.0.
+field from the locks the pods write, and the check falls back to comparing times, as in 0.6.0. The operator
+of this release, unlike 0.6.0, counts a runner restarted within the second its lock was written as gone, so
+such a runner gets its session started and then its pod replaced (see [authorization](authorization.md)).
 
 Check `dist/chart/values.yaml` of the new version for new values before reusing old ones. The values the
 operator adds to the plugin's defaults are `admissionPolicy.enabled`, `watchNamespaces`,
@@ -163,9 +165,9 @@ seconds; a fleet without an access list keeps its probe and does not roll for it
   `runner.settings.lockToAccount`, `--lock-to-account` in `runner.extraArgs` and
   `SELF_HOSTED_RUNNER_LOCK_TO_ACCOUNT` in `runner.env`. Kubernetes does not re-validate a stored object, so
   such an environment keeps running. From Kubernetes 1.30, validation ratcheting lets the API server accept
-  an update that leaves the `spec` unchanged, except on 1.30 to 1.32 the operator's status updates, which
-  it refuses, so the environment's status and conditions stop updating; the object is refused at its next
-  `spec` edit with
+  an update that leaves the `spec` unchanged; on 1.30 to 1.32 it still refuses the operator's status updates,
+  so the environment's status and conditions stop updating. The object is refused at its next `spec` edit
+  with
   `authorization cannot be combined with --lock-to-account (...)`. On older clusters every update to it can
   be refused. Find them with:
 

@@ -54,7 +54,9 @@ import (
 // which the previous run ended, which needs the runner to restart, register,
 // take a session, clone and reach the check within that second, or when the
 // node's clock steps backwards between that end and the lock's write (an NTP
-// step, a VM resume), on which the started-after rule depends in the same way.
+// step, a VM resume), on which the started-after rule depends in the same way;
+// the check in the pod notices such a clock set back and then answers by the
+// times, so it does not hold sessions for a replacement that does not come.
 func runnerGone(pod *corev1.Pod, lock *selfhostedv1alpha1.ClaudeRunnerLock) bool {
 	checkedAt := lock.Spec.CheckedAt.Time
 	endedSince := func(t *corev1.ContainerStateTerminated) bool {

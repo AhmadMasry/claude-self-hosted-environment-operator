@@ -97,7 +97,7 @@ The check writes one line per decision to the runner container's log:
 | On a ClaudeRunner: Warning `Unauthorized`; Warning `UnauthorizedAudit` | The access list refused or stopped the runner; in Audit mode, it would have. The message carries the account ID |
 | On a ClaudeEnvironment (fixed fleet): Warning `Unauthorized`, `deleted runner pod <pod>, which served session <id>: <reason>`, `replaced runner pod <pod>, which served session <id>: <reason>` or `replaced runner pod <pod>: the access check refused session <id> (account <id>) on this self-hosted environment; ...` | The operator deleted a fleet pod whose account was taken off the list, or replaced one whose runner had exited after a refused session or a session of an account the list now refuses. Counted once in `claude_operator_runners_total{outcome="unauthorized"}` |
 | On a ClaudeEnvironment (fixed fleet): Warning `UnauthorizedAudit`, `runner pod <pod> served session <id>, which the access list would have refused; audit mode let it run: <reason>` | Audit mode, reported when the pod is replaced |
-| On a ClaudeRunner: Normal `PodCreated`, `RunnerSucceeded`; Warning `PodBuildFailed`; Warning with the failure reason | Runner lifecycle |
+| On a ClaudeRunner: Normal `PodCreated`, `RunnerSucceeded`; Warning with the failure reason | Runner lifecycle |
 | On a ClaudeRunner: Warning `PodBuildFailed`, `could not build the runner's pod: <error>` | The operator could not build the runner's pod. The runner stays `Pending` and the operator retries with backoff; the manager's log has the same error. No setting causes it: it is a defect in the operator, to report with the event's message |
 
 ## Admission and validation errors

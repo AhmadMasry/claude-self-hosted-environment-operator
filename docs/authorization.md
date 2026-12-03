@@ -239,13 +239,22 @@ Two rules hold on every pod that runs the check:
   the runner back instead of restarting it; the Deployment starts a fresh one.
   A session the restarted runner takes in the meantime, even one of the same, listed account, is handed
   back when the pod is deleted; if the check has already started for it, the check holds it until then.
-  Claude is never started for it in that pod, and another runner starts it with no failure shown. That
-  session is delayed; see [Limits](#limits). The operator
-  decides that the runner has exited from the runner container's start and exit times against the lock's
-  `checkedAt`: a runner that is running counts as exited when it started after `checkedAt`, or when its
-  previous run ended at or after `checkedAt`, which also covers a restart within the second in which the
-  lock was written. A runner that fails before any lock exists has served nobody and is left to the kubelet's
-  restart back-off, as without a list.
+  Claude is not started for it in that pod, except in the rare cases the first rule, the end of this one
+  and the `shareProcessNamespace` entry under [Limits](#limits) describe, and another runner starts it with
+  no failure shown. That session is delayed; see
+  [Limits](#limits). The operator decides that the runner has exited from the runner container's start and
+  exit times, on the node's clock in whole seconds, against the lock's `checkedAt`: a runner that is running
+  counts as exited when it started after `checkedAt`, or when its previous run ended at or after
+  `checkedAt`, which also covers a restart within the second in which the lock was written. A runner that
+  fails before any lock exists has served nobody and is left to the kubelet's restart back-off, as without
+  a list. The operator's decision can be wrong in two cases. If the lock was written in the very second in
+  which the runner's previous run ended, the pod is replaced while a session runs; the runner has to
+  register, take a session and clone its repository before the check writes the lock, so in practice this
+  cannot happen. If the node's clock was set back after the lock was written, the operator does not see the
+  restart. The check notices that the clock went back (its runner's start time is more than a second before
+  the lock's `checkedAt`) and lets the pod go on serving the lock's account, as before this release: a
+  session of that account starts, one of another account gets the busy-runner answer. Only when the clock
+  went back by about a second or less is a session held, and it fails after 60 seconds.
 
 When a lock's account is taken off the list, the operator stops the session: on a fixed fleet it deletes the
 pod; on a warm pool it ends the standby runner as `Failed` with reason `Unauthorized` and deletes its pod.
@@ -553,8 +562,9 @@ Run in Audit mode until the events stop naming people who should have access, th
   against a real environment with three sessions queued behind a one-pod fleet, each waiting person's
   session started 10 to 12 seconds after the previous person's runner had exited, with no failure. A
   session the restarted runner takes in the meantime is handed back when the pod is deleted; if the check
-  has already started for it, the check holds it until then. Claude is never started for it in that pod. A
-  warm pool is not affected: a standby pod is never restarted.
+  has already started for it, the check holds it until then. Claude is not started for it in that pod,
+  except in the rare cases listed under [the two rules](#fixed-fleets-and-warm-pools-the-access-check) of the
+  check. A warm pool is not affected: a standby pod is never restarted.
 - **On a fixed fleet or a warm pool a refusal comes after a pod has taken the session.** The pod exists and
   the session's repository is cloned into it before the check runs; none of the refused person's code runs.
 - **Retries cannot be cut off on a fixed fleet or a warm pool.** On-demand mode ends them with the hook's exit
