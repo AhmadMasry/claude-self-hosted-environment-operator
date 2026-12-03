@@ -21,6 +21,7 @@ package e2e
 import (
 	"fmt"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -85,6 +86,16 @@ func lockOf(g Gomega, uid string) (podName, account string, refused bool) {
 	f := strings.Split(strings.TrimSpace(out), "/")
 	g.Expect(f).To(HaveLen(3), out)
 	return f[0], f[1], f[2] == "true"
+}
+
+// expectLockTicks asserts that the lock named uid records its runner's start
+// in clock ticks, as the check reads them from the pod's /proc.
+func expectLockTicks(g Gomega, uid string) {
+	out, err := kubectlCheck("get", "crlock", uid, "-o", "jsonpath={.spec.runnerStartTicks}")
+	g.Expect(err).NotTo(HaveOccurred())
+	ticks, err := strconv.ParseInt(strings.TrimSpace(out), 10, 64)
+	g.Expect(err).NotTo(HaveOccurred(), "spec.runnerStartTicks %q", out)
+	g.Expect(ticks).To(BeNumerically(">=", 1))
 }
 
 func expectPodGone(g Gomega, name string) {
@@ -180,6 +191,7 @@ func accessCheckSpecs() {
 					g.Expect(podName).To(Equal(started.name))
 					g.Expect(account).To(Equal("user_e2e"))
 					g.Expect(refused).To(BeFalse())
+					expectLockTicks(g, started.uid)
 					// Read with the pod that was picked: the operator replaces it
 					// once its runner exits.
 					out, err := kubectlCheck("get", "pod", started.name, "-o",
@@ -333,6 +345,7 @@ func accessCheckSpecs() {
 					g.Expect(podName).To(Equal(allowedStandbyRunner))
 					g.Expect(account).To(Equal("user_e2e"))
 					g.Expect(refused).To(BeFalse())
+					expectLockTicks(g, strings.TrimSpace(uid))
 				}, 3*time.Minute, 2*time.Second).Should(Succeed())
 			})
 
