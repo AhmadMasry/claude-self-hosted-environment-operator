@@ -189,22 +189,24 @@ boot. The check reads it before it writes the lock and records it in the lock as
 it cannot read is left out. When both the stored lock and this check have the value, the lock is taken for
 this runner's when the two are equal; within one boot of the node two runners never share it, also when both
 started within one second, and no clock takes part. Different ticks are a later runner; the check then also
-reads its start time, and when that is more than a second before the lock's `checkedAt`, the node's clock was
-set back since the lock was written, the operator cannot see the restart, and the check answers as the times
-alone would. Otherwise the start is turned into a time with `btime`
-from `/proc/stat` and compared with the stored lock's `checkedAt` in whole seconds, as the lock stores them;
-the same second counts as the same life. A lock the check has just created carries the check's own time,
-which no runner start can be after, so the start is read only for a lock written in an earlier second. After
-a reboot that the pod survives, the tick count starts again and a restarted runner's value can, rarely,
-equal the stored one; a session of the lock's account then starts and the operator replaces the pod. The
-operator's rule (section 4.6) was extended to agree with the check: a running runner also counts as gone
-when its previous run ended at or after the lock's `checkedAt`, so a runner restarted within the lock's
-second, which the check holds, gets its pod replaced once it is ready. A cluster whose lock CRD predates the
-field stores the lock without it. The lock a check has just created still carries the ticks it sent, because
-the create response does not clear them, so it is judged by equal ticks; a lock read back later carries
-none, and the times decide. The outcome is that of the times either way, and the check compares only the
-account and the refusal of the lock stored with the lock it wanted, so the missing field never makes it
-someone else's lock. A refusal is still refused with its own line first.
+reads its start time, and when that is more than a second before the lock's `checkedAt`, the node's clock
+was set back since the lock was written, the operator cannot see the restart, and the check answers as the
+times alone would. A clock set back after a restart and before that runner's first check makes the check
+start one session of the lock's account, which the operator, having recorded the restart before the step,
+then cuts when it replaces the pod; the outcome is that of a repeated tick value. Otherwise the start is
+turned into a time with `btime` from `/proc/stat` and compared with the stored lock's `checkedAt` in whole
+seconds, as the lock stores them; the same second counts as the same life. A lock the check has just created
+carries the check's own time, which no runner start can be after, so the start is read only for a lock
+written in an earlier second. After a reboot that the pod survives, the tick count starts again and a
+restarted runner's value can, rarely, equal the stored one; a session of the lock's account then starts and
+the operator replaces the pod. The operator's rule (section 4.6) was extended to agree with the check: a
+running runner also counts as gone when its previous run ended at or after the lock's `checkedAt`, so a
+runner restarted within the lock's second, which the check holds, gets its pod replaced once it is ready. A
+cluster whose lock CRD predates the field stores the lock without it. The lock a check has just created
+still carries the ticks it sent, because the create response does not clear them, so it is judged by equal
+ticks; a lock read back later carries none, and the times decide. The outcome is that of the times either
+way, and the check compares only the account and the refusal of the lock stored with the lock it wanted, so
+the missing field never makes it someone else's lock. A refusal is still refused with its own line first.
 
 The check gives itself 30 seconds for steps 1 to 4.
 
@@ -402,14 +404,15 @@ the node's clock in whole seconds, which makes the decision wrong in two cases. 
 very second in which the runner's previous run ended makes the operator replace the pod while a session
 runs; the runner registers, takes a session and clones first, so in practice this cannot happen. A node
 clock set back after the lock was written hides the restart from the operator; the check notices it
-(section 4.1) and lets the pod go on serving the lock's account, except in a window of about a second,
-where a session is held and fails after 60 seconds.
+(section 4.1) and lets the pod go on serving the lock's account. Only when the restarted runner's start,
+by the set-back clock, falls in the second before the lock's `checkedAt` or in that second itself is a
+session held; it fails after 60 seconds, and the next restart falls outside that window.
 
-The kubelet restarts the container about a second after the runner exits, before the pod is gone.
-A session the restarted runner takes reaches the check, which finds the lock written by an earlier
-runner in the pod and holds the session, whatever its account, as described in section 4.1: no session
-starts in a pod whose runner has already served one, so the delete interrupts none. Anthropic then
-gives it to another runner; a session moved after a delete in 7 s in the spike.
+The kubelet restarts the container about a second after the runner exits, before the pod is gone. A
+session the restarted runner takes reaches the check, which finds the lock written by an earlier runner
+in the pod and holds the session, whatever its account, as described in section 4.1: apart from the
+cases above, no session starts in a pod whose runner has already served one, so the delete interrupts
+none. Anthropic then gives it to another runner; a session moved after a delete in 7 s in the spike.
 
 ### 4.7 API and validation
 

@@ -253,8 +253,10 @@ Two rules hold on every pod that runs the check:
   cannot happen. If the node's clock was set back after the lock was written, the operator does not see the
   restart. The check notices that the clock went back (its runner's start time is more than a second before
   the lock's `checkedAt`) and lets the pod go on serving the lock's account, as before this release: a
-  session of that account starts, one of another account gets the busy-runner answer. Only when the clock
-  went back by about a second or less is a session held, and it fails after 60 seconds.
+  session of that account starts, one of another account gets the busy-runner answer. Only when the
+  restarted runner's start, by the set-back clock, falls in the second before the lock's `checkedAt` or in
+  that second itself is a session held; it fails after 60 seconds, and the next restart falls outside that
+  window.
 
 When a lock's account is taken off the list, the operator stops the session: on a fixed fleet it deletes the
 pod; on a warm pool it ends the standby runner as `Failed` with reason `Unauthorized` and deletes its pod.
