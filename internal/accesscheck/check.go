@@ -197,21 +197,38 @@ func judgeOtherAccount(id Identity, stored, want selfhostedv1alpha1.ClaudeRunner
 
 // runnerWroteLock reports whether the runner that started this check is the
 // one that wrote the stored lock. When both the stored lock and the lock this
-// check wants carry the runner's start in clock ticks, it is that runner
-// exactly when the two are equal. Otherwise the times are compared in whole
-// seconds, as the lock stores them: the runner started in or before the
-// lock's second. A lock from this check's own second needs no runner start;
-// err is set when the start was needed and could not be read. Where the lock
+// check wants carry the runner's start in clock ticks, equal ticks are that
+// runner. Different ticks are a later runner, which started after the lock was
+// written, and the operator replaces its pod once it sees that restart in the
+// container's times, on the node's clock. It can see it only if the runner's
+// start by that clock is not more than one second before the lock's checkedAt
+// (the computed start can be up to a second early). A start more than a second
+// before it means the clock was set back since the lock was written: the
+// operator does not see the restart and leaves the pod serving, so this check
+// answers as the times alone would, as the same runner, rather than hold every
+// session for a replacement that does not come. A start that cannot be read
+// gives a later runner, as the ticks say. Without ticks on both sides the
+// times are compared in whole seconds, as the lock stores them: the runner
+// started in or before the lock's second. A lock from this check's own second
+// needs no runner start; err is set when the start was needed and could not
+// be read. Where the lock
 // CRD predates the field, the API server stores no ticks: a lock this check
 // has just created still carries the ticks it sent (the create response does
 // not clear them) and is judged by them, and a lock read back later carries
 // none and is judged by the times. Either way the outcome is that of the
 // times.
 func runnerWroteLock(stored, want selfhostedv1alpha1.ClaudeRunnerLockSpec, d Deps) (bool, error) {
-	if stored.RunnerStartTicks != nil && want.RunnerStartTicks != nil {
-		return *stored.RunnerStartTicks == *want.RunnerStartTicks, nil
-	}
 	lockedAt := stored.CheckedAt.Truncate(time.Second)
+	if stored.RunnerStartTicks != nil && want.RunnerStartTicks != nil {
+		if *stored.RunnerStartTicks == *want.RunnerStartTicks {
+			return true, nil
+		}
+		started, err := d.RunnerStart()
+		if err != nil {
+			return false, nil
+		}
+		return started.Truncate(time.Second).Before(lockedAt.Add(-time.Second)), nil
+	}
 	if !lockedAt.Before(want.CheckedAt.Truncate(time.Second)) {
 		return true, nil
 	}
