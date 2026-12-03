@@ -5,6 +5,8 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-03
+
 ### Added
 
 - `spec.fixed.accessCheckInstaller.resources` sets the resources of the `install-access-check` init container
@@ -187,6 +189,9 @@ All notable changes to this project are recorded here. The format follows
   2026-12-02; `docs/authorization.md` records what was seen. The run found the problem described under Fixed,
   a session queued while a fleet pod was being replaced that failed once or lost its runner, which this
   release fixes.
+- The fixed-fleet cases were run again on 2026-12-03 with this release's operator and two accounts of one
+  organization: the account that was not on the list was refused at each of Anthropic's attempts, and its
+  next session started once the account was on the list. `docs/authorization.md` records what was seen.
 - The `runner-locks` admission policy and the installation of the CRDs were run once against the API servers
   of Kubernetes 1.30 to 1.36 (envtest).
 - New limit in `docs/authorization.md`: keep `shareProcessNamespace` off on pods that run the access check.
@@ -504,7 +509,8 @@ section for what that promises.
 
 - The manager's `--zap-*` flags; use `--log-level` and `--log-format`.
 
-[Unreleased]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.4.0...v0.4.1

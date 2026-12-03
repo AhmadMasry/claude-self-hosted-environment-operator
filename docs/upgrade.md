@@ -43,10 +43,10 @@ Helm does not upgrade CRDs placed in a chart's `crds/` directory. This chart ren
 `helm.sh/resource-policy: keep` while `crd.keep` is `true` (the default), so `helm uninstall` leaves the CRDs
 and your ClaudeEnvironments in place.
 
-In the release after 0.6.0 the ClaudeRunnerLock CRD gains a field, `spec.runnerStartTicks`, with which the
+In 0.7.0 the ClaudeRunnerLock CRD gains a field, `spec.runnerStartTicks`, with which the
 access check tells one runner in a pod from the next. Until the CRDs are updated the API server drops that
 field from the locks the pods write, and the check falls back to comparing times, as in 0.6.0. The operator
-of this release, unlike 0.6.0, counts a runner restarted within the second its lock was written as gone, so
+of 0.7.0, unlike that of 0.6.0, counts a runner restarted within the second its lock was written as gone, so
 such a runner gets its session started and then its pod replaced (see [authorization](authorization.md)).
 
 Check `dist/chart/values.yaml` of the new version for new values before reusing old ones. The values the
@@ -66,13 +66,13 @@ touches it must satisfy the new rule. On Kubernetes 1.30 to 1.32 the API server 
 such an object, so its status and conditions stop updating until the field is fixed. Fix such objects at
 your next edit; `kubectl apply --dry-run=server` shows the CEL message without changing anything.
 
-**A missing `spec`.** The release after 0.6.0 makes `spec` required on a ClaudeEnvironment. Ratcheting does
+**A missing `spec`.** Release 0.7.0 makes `spec` required on a ClaudeEnvironment. Ratcheting does
 not cover a missing required field: an environment stored without `spec` keeps getting the operator's status
 updates and can be deleted, but any edit that does not add `spec`, such as a label or an annotation, is
 refused with `spec: Required value`. Such an environment never worked (the operator reported a missing
 Secret); delete it, or give it a complete `spec`.
 
-**ConfigMap references.** The release after 0.6.0 refuses a
+**ConfigMap references.** Release 0.7.0 refuses a
 `spec.authorization.allowedAccountsFrom.configMapKeyRef` or `spec.runner.wrapperScript` whose `name` cannot
 be a ConfigMap's name (lower-case letters, digits, `-` and `.`, each part between dots starting and ending
 with a letter or digit, at most 253 characters) or whose `key` cannot be a key in a ConfigMap (letters,
@@ -97,7 +97,7 @@ updates again. List the affected environments before upgrading:
             (.name | name_ok | not) or (.key | key_ok | not)))
         | "\(.metadata.namespace)/\(.metadata.name)"'
 
-**The exception: the name rules of the release after 0.6.0.** That release limits an environment's name to
+**The exception: the name rules of 0.7.0.** That release limits an environment's name to
 63 characters, and with `spec.fixed.persistentWorkspace` to 45 characters without a dot. These rules look
 at the whole object, so ratcheting never applies to them: from the moment the CRD is upgraded, every write to
 an environment with such a name is refused, the operator's own status updates included. The operator keeps
@@ -129,7 +129,7 @@ releases its leader lease on shutdown, so the new manager pod takes over without
 ClaudeRunners created during the handover get their pods as soon as it is in.
 
 A fixed fleet with an access list rolls whenever an upgrade changes the operator image, because the
-`install-access-check` init container of its pods runs that image. From the release after 0.6.0 that roll
+`install-access-check` init container of its pods runs that image. From 0.7.0 that roll
 also gives its runner container a readiness probe that starts one second after the runner and runs every two
 seconds; a fleet without an access list keeps its probe and does not roll for it.
 

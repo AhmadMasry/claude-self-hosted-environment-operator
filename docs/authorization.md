@@ -181,6 +181,15 @@ chart's `rbac.namespaced=true`. What that run showed:
   runner, failed, and was retried by Anthropic five minutes or more later. The operator has since been
   changed to wait for the restarted runner to be ready before it deletes the pod; see the first entry
   under [Limits](#limits).
+
+On 2026-12-03 the fixed-fleet cases were run again with the 0.7.0 operator and two accounts of one
+organization, on a one-pod fleet in Enforce mode. The sessions had no repository. What that run showed:
+
+- The account that was not on the list was refused at each of Anthropic's attempts: four in three minutes,
+  after waits of about 25, 45 and 90 seconds. Each refusal carried the `Access denied: ...` line, and the
+  operator replaced the pod about 20 seconds later with a Warning event `Unauthorized`. On claude.ai the
+  person saw the line and a notice that the session was waiting to try again.
+- After the account was added to the list, that person's next session started and Claude answered.
 - With that change, and with the runner's readiness probe on these pods starting one second after the
   runner and running every two seconds, a one-pod fleet in Enforce mode served three sessions queued behind
   each other, and none failed or showed `this runner is being replaced`. Each time, the kubelet restarted
@@ -252,7 +261,7 @@ Two rules hold on every pod that runs the check:
   register, take a session and clone its repository before the check writes the lock, so in practice this
   cannot happen. If the node's clock was set back after the lock was written, the operator does not see the
   restart. The check notices that the clock went back (its runner's start time is more than a second before
-  the lock's `checkedAt`) and lets the pod go on serving the lock's account, as before this release: a
+  the lock's `checkedAt`) and lets the pod go on serving the lock's account, as in 0.6.0: a
   session of that account starts, one of another account gets the busy-runner answer. Only when the
   restarted runner's start, by the set-back clock, falls in the second before the lock's `checkedAt` or in
   that second itself is a session held; it fails after 60 seconds, and the next restart falls outside that
@@ -483,7 +492,7 @@ that reach the hook because no standby runner was idle.
 
 | Case | What happens |
 | :- | :- |
-| Not on the list, new session or message | The client stops and shows the `Access denied: ...` line. In the spike for this feature, where a script stood in for the check, Claude Desktop showed "Claude Code stopped or couldn't start in this self-hosted environment" with the line under "View details" |
+| Not on the list, new session or message | The client stops and shows the `Access denied: ...` line. In the spike for this feature, where a script stood in for the check, Claude Desktop showed "Claude Code stopped or couldn't start in this self-hosted environment" with the line under "View details". On claude.ai, in the run with a second account, the person saw the line and a notice that the session was waiting to try again |
 | After that | Anthropic keeps offering the session to further runners, with growing waits. Each attempt is refused the same way and takes a runner for a while; see [Limits](#limits) |
 | Removed from the list during a session | The session is interrupted when the pod is deleted, then fails with the `Access denied: ...` line on the next runner |
 | On the list | No difference, apart from the check's time at each start: one call to Anthropic's key endpoint and two or three to the Kubernetes API |
