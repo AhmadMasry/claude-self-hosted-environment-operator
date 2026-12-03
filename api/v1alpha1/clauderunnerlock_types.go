@@ -42,6 +42,13 @@ type ClaudeRunnerLockSpec struct {
 	Refused bool `json:"refused,omitempty"`
 	// CheckedAt is the pod's own clock when the check wrote the lock.
 	CheckedAt metav1.Time `json:"checkedAt"`
+	// RunnerStartTicks is when the container's first process, the runner
+	// that wrote the lock, was started: clock ticks since the node booted,
+	// field 22 of /proc/1/stat. The check compares it to tell a runner life
+	// from the next. Absent when the check could not read it.
+	// +kubebuilder:validation:Minimum=1
+	// +optional
+	RunnerStartTicks *int64 `json:"runnerStartTicks,omitempty"`
 }
 
 // +kubebuilder:object:root=true

@@ -5,9 +5,7 @@
 #    policy is lost). Every ValidatingAdmissionPolicy and binding in
 #    dist/install.yaml is re-emitted here behind admissionPolicy.enabled (needs
 #    Kubernetes 1.30), selected by kind, so a policy added later needs no change
-#    here: orchestrator-secrets and orchestrator-runners confine each on-demand
-#    orchestrator to its own work orders, and runner-locks lets a runner pod
-#    that runs the access check create only its own ClaudeRunnerLock,
+#    here (config/admission describes each policy),
 #  - the runner/orchestrator PodMonitor behind prometheus.enabled,
 #  - the manager flags surfaced as values (and --hook-image,
 #    --apiserver-endpoints), the chart-specific

@@ -259,6 +259,20 @@ func TestRunnerPodTemplateInitContainers(t *testing.T) {
 	}
 }
 
+// The API server copies serviceAccountName into its deprecated alias, which
+// an apply then does not own: the template carries both, so that removing the
+// name from the environment removes both.
+func TestRunnerPodTemplateSetsTheServiceAccountAlias(t *testing.T) {
+	for _, name := range []string{"", "fleet-sa"} {
+		env := testEnv()
+		env.Spec.Runner.PodTemplate.ServiceAccountName = name
+		spec := RunnerPodTemplate(secretInput(env)).Spec
+		if spec.ServiceAccountName != name || spec.DeprecatedServiceAccount != name { //nolint:staticcheck // the alias is what is tested
+			t.Errorf("%q: serviceAccountName %q, serviceAccount %q", name, spec.ServiceAccountName, spec.DeprecatedServiceAccount) //nolint:staticcheck // as above
+		}
+	}
+}
+
 func TestRunnerPodTemplateUserOverrides(t *testing.T) {
 	env := testEnv()
 	env.Spec.Runner.PodTemplate = selfhostedv1alpha1.PodTemplate{

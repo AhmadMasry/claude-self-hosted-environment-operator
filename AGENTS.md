@@ -8,7 +8,8 @@ Guidance for AI agents and humans working in this repository.
   commit the result.
 - Keep the kubebuilder layout: `api/v1alpha1`, `internal/controller`,
   `internal/builders` (pure functions that turn CRs into objects),
-  `internal/hook` (the spawn-runner hook), `cmd/` (manager) and
+  `internal/hook` (the spawn-runner hook), `internal/accesscheck` (the
+  access check that runs in runner pods), `cmd/` (manager) and
   `cmd/spawn-runner`.
 - Do not remove `// +kubebuilder:scaffold:*` markers.
 - Tests: unit (`go test ./internal/...`), envtest (`make test`), kind e2e

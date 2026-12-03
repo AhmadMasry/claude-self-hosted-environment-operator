@@ -14,11 +14,13 @@ For an environment named `<env>` it creates a ServiceAccount, Role, RoleBinding 
 Because the manager can only grant what it holds, the manager itself needs `create, patch, delete` on Secrets.
 
 Each work order becomes one ClaudeRunner and one pod, both named `<prefix>-<orderID>`, where the prefix
-is `onDemand.runnerNamePrefix` or, when unset, the environment name: `platform-a00da0f1-e514-5935-917c-e9a94c1930d4`.
+is `onDemand.runnerNamePrefix` or, when unset, the environment name: `platform-00000000-0000-5000-8000-000000000001`.
 The pod name is also the runner's hostname and so its default `--client-label` in the claude.ai Activity tab
 and the runner metrics. Names stay within the 63 characters a hostname allows: the prefix is cut to fit next
-to the order ID, with no trailing dash, and an order ID that leaves no room stands alone. The work-order
-Secret is `<orderID>-work-order` whatever the prefix. Change the prefix only while no order is in flight: a
+to the order ID, with no trailing dash or dot, and an order ID that leaves no room stands alone. The environment's
+own name is at most 63 characters (see
+[troubleshooting](../TROUBLESHOOTING.md#admission-and-validation-errors)). The work-order Secret is
+`<orderID>-work-order` whatever the prefix. Change the prefix only while no order is in flight: a
 work order redelivered after the change is not recognised under its old name, so a second runner starts and
 fails on the already-used token while the first one continues.
 
@@ -200,8 +202,8 @@ the orchestrator reach the API server addresses listed in the `default/kubernete
 
 ## Environment status
 
-Conditions: `FleetAvailable` has reasons `WorkloadAvailable`, `OrchestratorUnavailable`, `HookImageUnset`
-and `WorkloadApplyFailed`. Status fields: `onDemand.orchestratorReadyReplicas`, `pendingRunners`,
+Conditions: `FleetAvailable` has reasons `WorkloadAvailable`, `OrchestratorUnavailable`, `HookImageUnset`,
+`WorkloadApplyFailed` and `WorkloadDeleteFailed`. Status fields: `onDemand.orchestratorReadyReplicas`, `pendingRunners`,
 `runningRunners`.
 
 ## Metrics

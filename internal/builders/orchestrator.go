@@ -18,6 +18,7 @@ package builders
 
 import (
 	"maps"
+	"slices"
 	"strconv"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -230,6 +231,23 @@ func hookInstallerResources(hi *selfhostedv1alpha1.HookInstallerSpec) corev1.Res
 		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10m"), corev1.ResourceMemory: resource.MustParse("16Mi")},
 		Limits:   corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("50m"), corev1.ResourceMemory: resource.MustParse("32Mi")},
 	}
+}
+
+// orchestratorInstaller prepares spec for an installer init container that
+// runs from the operator's image, which the orchestrator pulls with its own
+// pull secrets: it adds those to spec and returns the resources of the
+// orchestrator's hookInstaller. An environment without an orchestrator adds
+// none and gets the defaults.
+func orchestratorInstaller(env *selfhostedv1alpha1.ClaudeEnvironment, spec *corev1.PodSpec) corev1.ResourceRequirements {
+	if env.Spec.OnDemand == nil {
+		return hookInstallerResources(nil)
+	}
+	for _, ref := range env.Spec.OnDemand.Orchestrator.PodTemplate.ImagePullSecrets {
+		if !slices.Contains(spec.ImagePullSecrets, ref) {
+			spec.ImagePullSecrets = append(spec.ImagePullSecrets, ref)
+		}
+	}
+	return hookInstallerResources(env.Spec.OnDemand.Orchestrator.HookInstaller)
 }
 
 func orchestratorInitContainers(hookImage string, hi *selfhostedv1alpha1.HookInstallerSpec) []corev1.Container {

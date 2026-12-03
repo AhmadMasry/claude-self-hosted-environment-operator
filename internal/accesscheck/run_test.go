@@ -188,6 +188,9 @@ func environ(dir string) []string {
 	return []string{"PATH=" + os.Getenv("PATH"), "CLAUDE_RUNNER_CLAUDE_BIN=" + filepath.Join(dir, "claude")}
 }
 
+// sessionArgs are the arguments the runner passes in the tests: --print hello.
+func sessionArgs() []string { return []string{"--print", "hello"} }
+
 // runIn runs the check inside the test. Only for scenes that do not hand
 // over: a hand-over would replace the test binary.
 func runIn(t *testing.T, dir string, adjust func(*runner)) (int, string) {
@@ -200,15 +203,36 @@ func runIn(t *testing.T, dir string, adjust func(*runner)) (int, string) {
 		adjust(&r)
 	}
 	var stderr bytes.Buffer
-	code := r.run([]string{"--print", "hello"}, environ(dir), &stderr)
+	code := r.run(sessionArgs(), environ(dir), &stderr)
 	return code, stderr.String()
+}
+
+// runInBackground runs the check of runIn in a goroutine and sends its
+// stderr when it returns. The runner is built on the test's goroutine, where
+// a setup failure may end the test.
+func runInBackground(t *testing.T, dir string, adjust func(*runner)) <-chan string {
+	t.Helper()
+	r, err := sceneRunner(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adjust != nil {
+		adjust(&r)
+	}
+	done := make(chan string, 1)
+	go func() {
+		var stderr bytes.Buffer
+		r.run(sessionArgs(), environ(dir), &stderr)
+		done <- stderr.String()
+	}()
+	return done
 }
 
 // runOut runs the check as its own process, the test binary re-executed,
 // with the arguments --print hello.
 func runOut(t *testing.T, dir string, setup func(*exec.Cmd)) (code int, stdout, stderr string) {
 	t.Helper()
-	cmd := exec.Command(os.Args[0], "--print", "hello")
+	cmd := exec.Command(os.Args[0], sessionArgs()...)
 	cmd.Env = append(environ(dir), helperEnv+"="+dir)
 	var out, errOut bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errOut
@@ -307,6 +331,72 @@ func TestRunHandsOver(t *testing.T) {
 	})
 }
 
+// TestRunResolvesClaude runs the check with $CLAUDE_RUNNER_CLAUDE_BIN as an
+// absolute path and as a bare name, which is looked up in the inherited PATH
+// once for both the verifier and the hand-over.
+func TestRunResolvesClaude(t *testing.T) {
+	const (
+		// bareName is unlikely to name anything on the machine's own PATH.
+		bareName   = "accesscheck-test-claude"
+		handedOver = "claude --print hello\n"
+	)
+	cases := []struct {
+		name       string
+		bin        string
+		pathHasBin bool
+		wantCode   int
+		wantStdout string
+		wantStderr string
+		wantResult string
+	}{
+		{name: "an absolute path", wantStdout: handedOver, wantResult: "allowed"},
+		{name: "a bare name found through PATH", bin: bareName, pathHasBin: true,
+			wantStdout: handedOver, wantResult: "allowed"},
+		{name: "a bare name not in PATH", bin: bareName,
+			wantCode: 1, wantStderr: lineIdentity + "\n", wantResult: "identity_failed"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := scene{claims: userClaims(alice), list: onList}.build(t)
+			binDir := filepath.Join(dir, "bin")
+			if err := os.Mkdir(binDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(filepath.Join(dir, "claude"), filepath.Join(binDir, bareName)); err != nil {
+				t.Fatal(err)
+			}
+			env := environ(dir)
+			if tc.bin != "" {
+				path := os.Getenv("PATH")
+				if tc.pathHasBin {
+					path = binDir + string(os.PathListSeparator) + path
+				}
+				env = []string{"PATH=" + path, "CLAUDE_RUNNER_CLAUDE_BIN=" + tc.bin}
+			}
+			var code int
+			var stdout, stderr string
+			if tc.wantCode == 0 {
+				// A hand-over replaces the process: run it as its own.
+				code, stdout, stderr = runOut(t, dir, func(cmd *exec.Cmd) { cmd.Env = append(env, helperEnv+"="+dir) })
+			} else {
+				r, err := sceneRunner(dir)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var errOut bytes.Buffer
+				code = r.run(sessionArgs(), env, &errOut)
+				stderr = errOut.String()
+			}
+			if code != tc.wantCode || stdout != tc.wantStdout || stderr != tc.wantStderr {
+				t.Fatalf("exit %d, stdout %q, stderr %q", code, stdout, stderr)
+			}
+			if log := readContainerLog(t, dir); !strings.HasSuffix(log, " result="+tc.wantResult+"\n") {
+				t.Fatalf("diagnostic line %q, want result=%s", log, tc.wantResult)
+			}
+		})
+	}
+}
+
 func TestRunDoesNotStart(t *testing.T) {
 	t.Run("refuses with the line on stderr and exit code 1", func(t *testing.T) {
 		dir := scene{claims: userClaims(bob), list: onList}.build(t)
@@ -364,7 +454,7 @@ func TestRunDoesNotStart(t *testing.T) {
 
 func TestRunHold(t *testing.T) {
 	t.Run("holds, then fails with the replaced line", func(t *testing.T) {
-		dir := scene{claims: userClaims(alice), list: bothOn, stored: bob}.build(t)
+		dir := scene{claims: userClaims(alice), list: bothOn, stored: bob, restarted: true}.build(t)
 		code, stderr := runIn(t, dir, nil)
 		if code != 1 || stderr != LineReplaced+"\n" {
 			t.Fatalf("exit %d, stderr %q", code, stderr)
@@ -388,7 +478,7 @@ func TestRunHold(t *testing.T) {
 	})
 
 	t.Run("ends the hold quietly on SIGTERM", func(t *testing.T) {
-		dir := scene{claims: userClaims(alice), list: bothOn, stored: bob}.build(t)
+		dir := scene{claims: userClaims(alice), list: bothOn, stored: bob, restarted: true}.build(t)
 		code, stderr := runIn(t, dir, func(r *runner) {
 			r.hold = time.Hour
 			r.notify = func(c chan<- os.Signal, sig ...os.Signal) {
@@ -406,6 +496,42 @@ func TestRunHold(t *testing.T) {
 	})
 }
 
+// TestRunBusy runs a session of another account in the runner life that wrote
+// the pod's lock: the check answers at once, without the hold, and starts
+// nothing.
+func TestRunBusy(t *testing.T) {
+	dir := scene{claims: userClaims(alice), list: bothOn, stored: bob}.build(t)
+	type result struct {
+		code   int
+		stderr string
+	}
+	r, err := sceneRunner(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A hold would last the hour; a start would replace the test binary.
+	r.hold = time.Hour
+	done := make(chan result, 1)
+	go func() {
+		var stderr bytes.Buffer
+		code := r.run(sessionArgs(), environ(dir), &stderr)
+		done <- result{code, stderr.String()}
+	}()
+	select {
+	case got := <-done:
+		if got.code != 1 || got.stderr != lineBusy+"\n" {
+			t.Fatalf("exit %d, stderr %q", got.code, got.stderr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the check held a session of another account in the runner that wrote the lock")
+	}
+	sum := sha256.Sum256([]byte(alice))
+	want := "access-check session=" + session + " account=" + hex.EncodeToString(sum[:])[:8] + " result=runner_busy\n"
+	if log := readContainerLog(t, dir); log != want {
+		t.Fatalf("diagnostic line %q, want %q", log, want)
+	}
+}
+
 func TestRunDiagnostic(t *testing.T) {
 	t.Run("writes one diagnostic line", func(t *testing.T) {
 		dir := scene{claims: userClaims(bob), list: onList}.build(t)
@@ -420,6 +546,31 @@ func TestRunDiagnostic(t *testing.T) {
 		}
 		if strings.Contains(log, bob) || strings.Contains(log, "@") || strings.Contains(log, listName) {
 			t.Fatalf("the diagnostic line carries the account ID, an email or the ConfigMap's name: %q", log)
+		}
+	})
+
+	t.Run("writes a second line when Claude could not be started", func(t *testing.T) {
+		dir := scene{claims: userClaims(alice), list: onList}.build(t)
+		s := settings
+		s.NextProgram = filepath.Join(dir, "no-such-wrapper")
+		b, err := json.Marshal(s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(dir, builders.AccessCheckSettingsName), string(b), 0o600)
+		if code, stderr := runIn(t, dir, nil); code != 1 || stderr != lineNoStart+"\n" {
+			t.Fatalf("exit %d, stderr %q", code, stderr)
+		}
+		sum := sha256.Sum256([]byte(alice))
+		prefix := "access-check session=" + session + " account=" + hex.EncodeToString(sum[:])[:8]
+		want := prefix + " result=allowed\n" +
+			prefix + " result=start_failed error=\"no such file or directory\"\n"
+		log := readContainerLog(t, dir)
+		if log != want {
+			t.Fatalf("diagnostic lines %q, want %q", log, want)
+		}
+		if strings.Contains(log, dir) || strings.Contains(log, "no-such-wrapper") {
+			t.Fatalf("the diagnostic lines carry a path: %q", log)
 		}
 	})
 
@@ -454,17 +605,85 @@ func TestDiagnosticLine(t *testing.T) {
 	}
 }
 
+// TestStartFailedLine proves the start_failed line carries the text of an
+// errno only: an error that wraps one with a path, or any other error, never
+// puts that path in the line.
+func TestStartFailedLine(t *testing.T) {
+	const path = "/opt/claude/no-such-claude"
+	prefix := "access-check session=" + session + " account=- result=start_failed"
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"a bare errno", syscall.ENOENT, prefix + " error=\"no such file or directory\"\n"},
+		{"an errno wrapped with a path", &os.PathError{Op: "exec", Path: path, Err: syscall.ENOENT},
+			prefix + " error=\"no such file or directory\"\n"},
+		{"another error with a path", errors.New("cannot run " + path), prefix + " error=\"unknown\"\n"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := startFailedLine(Outcome{Result: resultAllowed, Identity: Identity{SessionID: session}}, c.err)
+			if got != c.want {
+				t.Fatalf("startFailedLine = %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// TestLookPath covers the edge cases of resolving $CLAUDE_RUNNER_CLAUDE_BIN:
+// each that is not a plain hit fails rather than names a file.
+func TestLookPath(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	for _, d := range []string{"abs", "rel", "dirs/claude-x"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeFile(t, filepath.Join(dir, "abs", "claude-x"), "#!/bin/sh\n", 0o700)
+	writeFile(t, filepath.Join(dir, "abs", "claude-noexec"), "#!/bin/sh\n", 0o600)
+	writeFile(t, filepath.Join(dir, "rel", "claude-rel"), "#!/bin/sh\n", 0o700)
+	writeFile(t, filepath.Join(dir, "claude-dot"), "#!/bin/sh\n", 0o700)
+	abs := filepath.Join(dir, "abs")
+	cases := []struct {
+		name, bin, path, want string
+	}{
+		{name: "a bare name found in PATH", bin: "claude-x", path: abs, want: filepath.Join(abs, "claude-x")},
+		{name: "a value with a path separator is used as it is", bin: "./claude-x", path: abs, want: "./claude-x"},
+		{name: "an empty value", bin: "", path: abs},
+		{name: "a match in a relative PATH entry", bin: "claude-rel", path: "rel" + string(os.PathListSeparator) + abs},
+		{name: "a match in an empty PATH entry", bin: "claude-dot", path: string(os.PathListSeparator) + abs},
+		{name: "a directory under the name", bin: "claude-x", path: filepath.Join(dir, "dirs")},
+		{name: "a file without an execute bit", bin: "claude-noexec", path: abs},
+		{name: "a bare name not in PATH", bin: "claude-missing", path: abs},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got, err := lookPath(c.bin, []string{"PATH=" + c.path})
+			if c.want == "" {
+				if err == nil {
+					t.Fatalf("want an error, got %q", got)
+				}
+				if got != "" || strings.Contains(err.Error(), dir) {
+					t.Fatalf("got %q, error %q: a failure names no file", got, err)
+				}
+				return
+			}
+			if err != nil || got != c.want {
+				t.Fatalf("got %q, %v; want %q", got, err, c.want)
+			}
+		})
+	}
+}
+
 func TestRunDoesNotWaitOnTheContainerLog(t *testing.T) {
 	dir := scene{claims: userClaims(bob), list: onList}.build(t)
 	fifo := filepath.Join(dir, "stalled-log")
 	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
 		t.Skipf("no FIFO here: %v", err)
 	}
-	done := make(chan string, 1)
-	go func() {
-		_, stderr := runIn(t, dir, func(r *runner) { r.logPath = fifo })
-		done <- stderr
-	}()
+	done := runInBackground(t, dir, func(r *runner) { r.logPath = fifo })
 	select {
 	case stderr := <-done:
 		if stderr != lineBobNotOn+"\n" {
@@ -482,7 +701,7 @@ func TestDecodeTokenEndsWithinItsBudget(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	if _, err := decodeToken(ctx, environ(dir)); err == nil {
+	if _, err := decodeToken(ctx, filepath.Join(dir, "claude"), environ(dir)); err == nil {
 		t.Fatal("want an error")
 	}
 	if took := time.Since(start); took > decodeWaitDelay+5*time.Second {
@@ -514,11 +733,7 @@ func TestRunDoesNotWaitOnAFullContainerLog(t *testing.T) {
 	}
 	_ = syscall.Close(wfd)
 
-	done := make(chan string, 1)
-	go func() {
-		_, stderr := runIn(t, dir, func(r *runner) { r.logPath = fifo })
-		done <- stderr
-	}()
+	done := runInBackground(t, dir, func(r *runner) { r.logPath = fifo })
 	select {
 	case stderr := <-done:
 		if stderr != lineBobNotOn+"\n" {

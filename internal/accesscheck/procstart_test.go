@@ -105,6 +105,35 @@ func TestRunnerStart(t *testing.T) {
 			t.Fatal("want an error")
 		}
 	})
+	t.Run("ticks: the start of PID 1 in clock ticks, without the boot time", func(t *testing.T) {
+		got, err := runnerStartTicks(dir)
+		if err != nil || got != 12345 {
+			t.Fatalf("runnerStartTicks = %d, %v; want 12345", got, err)
+		}
+		noBoot := t.TempDir()
+		if err := os.Mkdir(filepath.Join(noBoot, "1"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeFile(t, filepath.Join(noBoot, "1", "stat"), procStat("runner", "777"), 0o600)
+		if got, err := runnerStartTicks(noBoot); err != nil || got != 777 {
+			t.Fatalf("runnerStartTicks without /proc/stat = %d, %v; want 777", got, err)
+		}
+	})
+	t.Run("ticks: fails without the file, on a malformed stat and at tick 0", func(t *testing.T) {
+		if _, err := runnerStartTicks(filepath.Join(dir, "missing")); err == nil {
+			t.Fatal("want an error")
+		}
+		bad := t.TempDir()
+		if err := os.Mkdir(filepath.Join(bad, "1"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		for _, s := range []string{"", "1 (runner) S 0 1", procStat("runner", "-5"), procStat("runner", "0")} {
+			writeFile(t, filepath.Join(bad, "1", "stat"), s, 0o600)
+			if got, err := runnerStartTicks(bad); err == nil {
+				t.Fatalf("stat %q: got %d, want an error", s, got)
+			}
+		}
+	})
 	t.Run("fails on a malformed stat, without panicking", func(t *testing.T) {
 		bad := t.TempDir()
 		if err := os.Mkdir(filepath.Join(bad, "1"), 0o700); err != nil {

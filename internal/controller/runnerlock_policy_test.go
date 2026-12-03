@@ -152,6 +152,28 @@ var _ = Describe("Admission policy runner-locks", Ordered, func() {
 		}))
 	})
 
+	// envtest runs no namespace controller, so the namespaces stay; delete
+	// what the specs created in them. Runs before the policy is removed.
+	AfterAll(func(ctx context.Context) {
+		for _, n := range []string{ns, "lock-policy-other"} {
+			Expect(k8sClient.DeleteAllOf(ctx, &selfhostedv1alpha1.ClaudeRunnerLock{}, client.InNamespace(n))).To(Succeed())
+			Expect(k8sClient.DeleteAllOf(ctx, &corev1.Pod{}, client.InNamespace(n), client.GracePeriodSeconds(0))).To(Succeed())
+			Expect(k8sClient.DeleteAllOf(ctx, &rbacv1.RoleBinding{}, client.InNamespace(n))).To(Succeed())
+			Expect(k8sClient.DeleteAllOf(ctx, &rbacv1.Role{}, client.InNamespace(n))).To(Succeed())
+			Expect(k8sClient.DeleteAllOf(ctx, &corev1.ServiceAccount{}, client.InNamespace(n))).To(Succeed())
+		}
+		Eventually(func(g Gomega) {
+			for _, n := range []string{ns, "lock-policy-other"} {
+				locks := &selfhostedv1alpha1.ClaudeRunnerLockList{}
+				g.Expect(k8sClient.List(ctx, locks, client.InNamespace(n))).To(Succeed())
+				g.Expect(locks.Items).To(BeEmpty())
+				pods := &corev1.PodList{}
+				g.Expect(k8sClient.List(ctx, pods, client.InNamespace(n))).To(Succeed())
+				g.Expect(pods.Items).To(BeEmpty())
+			}
+		}, timeout, interval).Should(Succeed())
+	})
+
 	It("takes effect", func() {
 		// The policy becomes active some seconds after it is created; until
 		// then the create succeeds, so each attempt uses a fresh name.
@@ -166,6 +188,21 @@ var _ = Describe("Admission policy runner-locks", Ordered, func() {
 
 	It("lets a pod create its own lock", func() {
 		Expect(podClient.Create(ctx, lock(string(pod.UID), pod.Name, ownerOf(pod.Name, pod.UID)))).To(Succeed())
+	})
+
+	It("lets a pod create its own lock with its runner's start in clock ticks", func() {
+		own := lock(string(pod.UID), pod.Name, ownerOf(pod.Name, pod.UID))
+		By("removing the lock the spec before created, as the pod has one name for a lock")
+		Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, own))).To(Succeed())
+		Eventually(func() bool {
+			return apierrors.IsNotFound(k8sClient.Get(ctx, client.ObjectKeyFromObject(own), &selfhostedv1alpha1.ClaudeRunnerLock{}))
+		}, timeout, interval).Should(BeTrue())
+
+		own.Spec.RunnerStartTicks = ptr.To[int64](4242)
+		Expect(podClient.Create(ctx, own)).To(Succeed())
+		stored := &selfhostedv1alpha1.ClaudeRunnerLock{}
+		Expect(podClient.Get(ctx, client.ObjectKeyFromObject(own), stored)).To(Succeed())
+		Expect(stored.Spec.RunnerStartTicks).To(HaveValue(Equal(int64(4242))))
 	})
 
 	It("rejects another name", func() {
@@ -247,7 +284,18 @@ var _ = Describe("Admission policy runner-locks", Ordered, func() {
 		Expect(k8sClient.SubResource("token").Create(ctx, otherSA, req)).To(Succeed())
 		Expect(req.Status.Token).NotTo(BeEmpty(), "the TokenRequest returned no token")
 
-		expectDenied(clientFor(req.Status.Token).Create(ctx, lock(string(otherPod.UID), otherPod.Name, ownerOf(otherPod.Name, otherPod.UID))))
+		otherClient := clientFor(req.Status.Token)
+		By("waiting until the API server authenticates the token and authorizes it by the new RoleBinding")
+		// RBAC is decided from the API server's cache of RoleBindings, which
+		// can lag the create; until then a create is refused by RBAC, not by
+		// the policy. A get of an absent lock answers NotFound only once the
+		// token is accepted and the Role's rights apply.
+		Eventually(func(g Gomega) {
+			err := otherClient.Get(ctx, types.NamespacedName{Namespace: ns, Name: "absent"}, &selfhostedv1alpha1.ClaudeRunnerLock{})
+			g.Expect(apierrors.IsNotFound(err)).To(BeTrue(), "expected NotFound, got %v", err)
+		}, timeout, interval).Should(Succeed())
+
+		expectDenied(otherClient.Create(ctx, lock(string(otherPod.UID), otherPod.Name, ownerOf(otherPod.Name, otherPod.UID))))
 	})
 
 	It("does not apply to a user that is not a ServiceAccount", func() {

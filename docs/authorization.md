@@ -68,9 +68,16 @@ from selecting it: that part belongs to Anthropic.
    `status: "True"`, reason `AccessListEnforced` and the message `2 accounts allowed by ConfigMap
    "prod-access" key "accounts"` mean the list is read and enforced. On a fixed fleet the message ends with
    `; the check runs in the runner pods`, on a warm pool with `; the check runs in standby runner pods`.
+   When the operator has no hook image of its own (`--hook-image`), both end with `; no new pod starts with
+   the check until the operator's hook image is set`: the check is installed from that image, so a fixed
+   fleet does not run and a warm pool starts no new standby pod, while standby pods already running keep
+   their check.
    In Enforce mode, while a fixed fleet rolls out the check, the condition is `False` with reason
    `AccessCheckPending` and the message `<n> of <total> runner pods do not run the access check yet`; those
-   pods still serve every account. In Audit mode it stays `AccessListAudited`.
+   pods still serve every account. In Audit mode it stays `AccessListAudited`. On a warm pool, a runner that
+   was pre-warmed before the list applied does not run the check either: in Enforce mode it is stopped, as
+   `Failed` with reason `Unauthorized` and a message that says so, and replaced by a standby runner that
+   runs the check.
 
 Without `spec.authorization` nothing changes: every member of the organization can use the environment.
 
@@ -158,8 +165,42 @@ and takes whatever session is queued next. Neither tells the operator whose sess
 has taken it. So the check runs in the runner pod, in the runner pods of a protected fixed fleet and in the
 standby runner pods of a protected warm pool.
 
-As of 0.6.0 the check is tested on envtest and on kind with a stand-in runner. It has not been run against a
-real Anthropic environment yet.
+The check is tested on envtest and on kind with a stand-in runner, and it was run against a real Anthropic
+environment on 2026-12-02: a fixed fleet and a warm pool, each with an account off the list, on the list and
+removed during its session, with `runner.networkPolicy` enabled, under a cluster-wide install and under the
+chart's `rbac.namespaced=true`. What that run showed:
+
+- Anthropic's runner is the first process of its container, and it exits by itself when the sessions of its
+  account are over (`account workload drained`). That exit is what lets the operator replace a fleet pod.
+- A refused session failed with the `Access denied: ...` line as its reason, and the operator replaced the
+  fleet pod 16 seconds later. On a warm pool the standby runner ended `Failed` with reason `Unauthorized`.
+- Taking an account off the list marked the pod of its running session for deletion within the same second,
+  and the pod was gone four seconds later, on a fleet and on a pool. The next runner refused Anthropic's
+  retry of that session.
+- A session that waited in the queue while a fleet pod was being replaced was taken by the restarted
+  runner, failed, and was retried by Anthropic five minutes or more later. The operator has since been
+  changed to wait for the restarted runner to be ready before it deletes the pod; see the first entry
+  under [Limits](#limits).
+
+On 2026-12-03 the fixed-fleet cases were run again with the 0.7.0 operator and two accounts of one
+organization, on a one-pod fleet in Enforce mode. The sessions had no repository. What that run showed:
+
+- The account that was not on the list was refused at each of Anthropic's attempts: four in three minutes,
+  after waits of about 25, 45 and 90 seconds. Each refusal carried the `Access denied: ...` line, and the
+  operator replaced the pod about 20 seconds later with a Warning event `Unauthorized`. On claude.ai the
+  person saw the line and a notice that the session was waiting to try again.
+- After the account was added to the list, that person's next session started and Claude answered.
+- With that change, and with the runner's readiness probe on these pods starting one second after the
+  runner and running every two seconds, a one-pod fleet in Enforce mode served three sessions queued behind
+  each other, and none failed or showed `this runner is being replaced`. Each time, the kubelet restarted
+  the runner after its session, and the restarted runner took the next waiting session about half a second
+  after it registered. The operator deleted the pod 2 to 4 seconds after the runner had restarted; the
+  runner acted on the stop signal and handed the session back (where the logs show it, before the session's
+  repository was cloned), and a fresh pod's runner took the session about one second later. Each waiting
+  person's session started 10 to 12 seconds after the previous person's runner had exited; before the
+  probe was made faster, the same run gave about 21 seconds. In one start the runner needed about 1.8
+  seconds before it could act on a stop signal; the operator's delete, which waits for the readiness probe,
+  still came after that.
 
 How a session goes:
 
@@ -185,22 +226,57 @@ Two rules hold on every pod that runs the check:
 
 - **A pod runs Claude only for the account in its lock, never after it has refused a session, and only in
   the runner that wrote the lock.** A second session of the same account in that runner starts (with
-  `runner.capacity` above 1, for example); a session of another account, or any session that reaches a
-  runner started after the lock was written, waits without starting Claude for the pod to be replaced. The
-  check compares the start time of the container's first process (from `/proc`) with the lock's
-  `checkedAt`, in whole seconds.
+  `runner.capacity` above 1, for example). A session of another account is never started: while the
+  runner that wrote the lock still runs, it fails at once with `this runner is busy with another person's
+  session`, and Anthropic retries it on another runner; when it reaches a runner started after the lock was
+  written, or the check cannot tell which runner wrote the lock, it waits, as any session there does, for
+  the pod to be replaced. The lock records when the runner that wrote it started: the start of the
+  container's first process, in clock ticks since the node booted (`runnerStartTicks`, from `/proc`). The
+  check reads the same value for its own runner and takes equal values for the same runner: within one boot
+  of the node, two runners never share the value, also when both started within one second. The count starts
+  again when the node reboots; if the pod survives a short reboot, a restarted runner's value can, rarely,
+  equal the stored one, and a session of the lock's account then starts and is interrupted when the operator
+  replaces the pod. A lock without the value (the check that wrote it could not read it, or the cluster's
+  lock CRD is older than the field), or a check that cannot read its own, falls back to comparing the start
+  time of the container's first process with the lock's `checkedAt`, in whole seconds; a runner restarted
+  within the second in which the lock was written then counts as the one that wrote it, so a session of the
+  lock's account starts there and is interrupted when the operator replaces the pod.
 - **A fixed-fleet pod serves one account for its whole life.** After its runner has served or refused a
-  session it exits. The kubelet restarts the runner in the same pod about a second later, and the operator
-  then deletes the pod; the Deployment starts a fresh one. A session the restarted runner takes in the
-  meantime, even one of the same, listed account, is held by the check until the pod is gone, and Anthropic
-  then gives it to another runner; it is not started and then interrupted. The operator decides that the
-  runner has exited from the runner container's start and exit times against the lock's `checkedAt`. A
-  runner that fails before any lock exists has served nobody and is left to the kubelet's restart back-off,
-  as without a list.
+  session it exits. The kubelet restarts the runner in the same pod. These pods probe the runner's
+  readiness one second after it starts and every two seconds after that, and the operator deletes the pod
+  once that probe has passed, so that the runner acts on the stop signal, or at once when the kubelet holds
+  the runner back instead of restarting it; the Deployment starts a fresh one.
+  A session the restarted runner takes in the meantime, even one of the same, listed account, is handed
+  back when the pod is deleted; if the check has already started for it, the check holds it until then.
+  Claude is not started for it in that pod, except in the rare cases the first rule, the end of this one
+  and the `shareProcessNamespace` entry under [Limits](#limits) describe, and another runner starts it with
+  no failure shown. That session is delayed; see
+  [Limits](#limits). The operator decides that the runner has exited from the runner container's start and
+  exit times, on the node's clock in whole seconds, against the lock's `checkedAt`: a runner that is running
+  counts as exited when it started after `checkedAt`, or when its previous run ended at or after
+  `checkedAt`, which also covers a restart within the second in which the lock was written. A runner that
+  fails before any lock exists has served nobody and is left to the kubelet's restart back-off, as without
+  a list. The operator's decision can be wrong in two cases. If the lock was written in the very second in
+  which the runner's previous run ended, the pod is replaced while a session runs; the runner has to
+  register, take a session and clone its repository before the check writes the lock, so in practice this
+  cannot happen. If the node's clock was set back after the lock was written, the operator does not see the
+  restart. The check notices that the clock went back (its runner's start time is more than a second before
+  the lock's `checkedAt`) and lets the pod go on serving the lock's account, as in 0.6.0: a
+  session of that account starts, one of another account gets the busy-runner answer. Only when the
+  restarted runner's start, by the set-back clock, falls in the second before the lock's `checkedAt` or in
+  that second itself is a session held; it fails after 60 seconds, and the next restart falls outside that
+  window.
 
 When a lock's account is taken off the list, the operator stops the session: on a fixed fleet it deletes the
 pod; on a warm pool it ends the standby runner as `Failed` with reason `Unauthorized` and deletes its pod.
-Anthropic hands the session to another runner, whose check refuses it with the reason.
+Anthropic hands the session to another runner, whose check refuses it with the reason. How long the deleted
+pod can keep running is under [Removing access](#removing-access).
+In Enforce mode, if the session ends before the operator sees the change, a standby runner whose pod has
+finished ends with its pod's outcome, `Succeeded` after a session that ended normally or `Failed` if the
+pod failed, with no event, as in on-demand mode. A fixed fleet still reports that pod with an
+`Unauthorized` event on the environment when it replaces it. In Audit mode nothing is stopped; once the
+pod has finished, a standby runner whose account the list refuses gets an `UnauthorizedAudit` event, and a
+fixed fleet reports the replaced pod with an `UnauthorizedAudit` event on the environment.
 
 ### What the check prints
 
@@ -214,18 +290,28 @@ The person sees the check's last line under the failed session. "Access denied" 
 | The ConfigMap or the key does not exist | Refused | Starts | `Access denied: this self-hosted environment's access list is unavailable, so every session is refused; ask the environment's administrators` |
 | The token could not be verified, or a claim is wrong | Not started | Not started | `Access check failed: this session's identity could not be verified on this self-hosted environment` |
 | The list could not be read, or the lock could not be read or written | Not started | Starts | `Access check failed: this self-hosted environment could not check its access list just now; try again` |
-| The pod's lock names another account, or records a refusal, or was written before this runner started | Held, then not started | The same | `Access check failed: this runner is being replaced; the session is retried on another runner` |
-| The pod has a lock from an earlier session and the runner's start time cannot be read | Not started | Starts | `Access check failed: this self-hosted environment could not check its access list just now; try again` |
+| The pod's lock records a refusal, or was written by an earlier runner in this pod, or names another account and the check cannot tell which runner wrote it | Held, then not started | The same | `Access check failed: this runner is being replaced; the session is retried on another runner` |
+| The pod's lock names another account, and the runner that wrote it is still running | Not started | Not started | `Access check failed: this runner is busy with another person's session; your session is retried on another runner` |
+| The pod has a lock of the same account from an earlier session and the check cannot tell which runner wrote it | Not started | Starts | `Access check failed: this self-hosted environment could not check its access list just now; try again` |
 
-The `being_replaced` row is a pod the operator is about to replace. The check waits up to 60 seconds for the pod to be
-deleted, without starting Claude. If the pod goes, the runner hands the session back and Anthropic gives it
-to another runner with no failure shown; if it is still there, the session fails with that line. The check
-never prints the token, an email address or the name of the list's ConfigMap.
+In the `being_replaced` row the check waits up to 60 seconds for the pod to be deleted, without starting
+Claude. If the pod goes, the runner hands the session back and Anthropic gives it to another runner with no
+failure shown; if it is still there, the session fails with that line. When the session reached a runner the
+kubelet restarted after the lock was written, also within the same second, the operator deletes the pod once
+that runner is ready, so the pod is gone within those 60 seconds unless the operator is not running, or
+cannot delete the pod, for that long. A session of another account that reaches a runner still serving its
+lock's account (with `runner.capacity` above 1) is not held: it fails at once with its own line, the
+`runner_busy` row, unless the check cannot tell which runner wrote the lock; then it is held, as the table
+says. The check cannot tell when the lock is from an earlier second than the check's own, the lock or the
+check lacks the runner's start in clock ticks, and the start time of the container's first process cannot be
+read either. The check never prints the token, an email address or the name of the list's ConfigMap.
 
 It also writes one line per decision to the runner container's log, with the session ID, the first eight
 hex digits of the SHA-256 of the account ID, and the result (`allowed`, `audit`, `refused`,
-`identity_failed`, `check_failed` or `being_replaced`). The line ends with `unrecorded=true` when Audit mode
-started a session without a lock:
+`identity_failed`, `check_failed`, `being_replaced`, `runner_busy` or `start_failed`). The line ends with
+`unrecorded=true` when Audit mode started a session without a lock. A second line for the same session, with `start_failed` and the operating
+system's error text (`error="no such file or directory"`), means the check let the session start but Claude,
+or the wrapper script, could not be started, and the session failed:
 
     kubectl -n claude-prod logs <pod> -c runner | grep access-check
 
@@ -247,16 +333,27 @@ Only the pods that run the check change. On-demand pods, and the pods a warm poo
 reach the hook, stay as they are.
 
 - **An init container, `install-access-check`**, which copies the check from the operator's image
-  (`--hook-image`) into a volume the runner mounts read-only. On a fixed fleet it has fixed resources,
-  requests of 10m CPU and 16Mi memory and limits of 50m and 32Mi, which cannot be set: a namespace
-  `LimitRange` with higher minimums rejects the pod. A warm pool uses
-  `onDemand.orchestrator.hookInstaller.resources`, and its standby pods also get the orchestrator's image
-  pull secrets, to pull the operator's image.
+  (`--hook-image`) into a volume the runner mounts read-only. Its resources default to requests of 10m CPU
+  and 16Mi memory and limits of 50m and 32Mi, which a namespace `LimitRange` with higher minimums rejects.
+  A fixed fleet replaces them with `fixed.accessCheckInstaller.resources` (the whole block replaces the
+  defaults); setting or changing it replaces the fleet's pods, as any change to the pod template does. A
+  warm pool uses `onDemand.orchestrator.hookInstaller.resources`, and its standby pods also get the
+  orchestrator's image pull secrets, to pull the operator's image.
+
+  ```yaml
+  spec:
+    fixed:
+      accessCheckInstaller:
+        resources:
+          requests: {cpu: 100m, memory: 64Mi}
+          limits: {cpu: 200m, memory: 128Mi}
+  ```
 - **A Kubernetes API token**, in a projected volume: bound to the pod, valid for 600 seconds and rotated by
   the kubelet, with the cluster CA and the pod's name and UID. It is mounted whatever
   `automountServiceAccountToken` says, which stays as the environment sets it for the default mount.
 - **The ServiceAccount `<env>-runner`**, which the operator creates, unless `podTemplate.serviceAccountName`
-  names another. A template that names `default` counts as naming none. Image pull secrets or
+  names another; it sets `automountServiceAccountToken: false`, so another pod that names it gets no token
+  unless that pod asks for one. A template that names `default` counts as naming none. Image pull secrets or
   workload-identity annotations attached to the namespace's `default` ServiceAccount therefore no longer
   apply to these pods: set `podTemplate.imagePullSecrets`, or name a ServiceAccount of your own, which the
   operator then binds the Role to without creating one. A ServiceAccount you name keeps every other right
@@ -395,7 +492,7 @@ that reach the hook because no standby runner was idle.
 
 | Case | What happens |
 | :- | :- |
-| Not on the list, new session or message | The client stops and shows the `Access denied: ...` line. In the spike for this feature, where a script stood in for the check, Claude Desktop showed "Claude Code stopped or couldn't start in this self-hosted environment" with the line under "View details" |
+| Not on the list, new session or message | The client stops and shows the `Access denied: ...` line. In the spike for this feature, where a script stood in for the check, Claude Desktop showed "Claude Code stopped or couldn't start in this self-hosted environment" with the line under "View details". On claude.ai, in the run with a second account, the person saw the line and a notice that the session was waiting to try again |
 | After that | Anthropic keeps offering the session to further runners, with growing waits. Each attempt is refused the same way and takes a runner for a while; see [Limits](#limits) |
 | Removed from the list during a session | The session is interrupted when the pod is deleted, then fails with the `Access denied: ...` line on the next runner |
 | On the list | No difference, apart from the check's time at each start: one call to Anthropic's key endpoint and two or three to the Kubernetes API |
@@ -421,6 +518,17 @@ On a fixed fleet or a warm pool the operator finds the session from the pod's lo
 or ends the standby runner as `Failed` with reason `Unauthorized` and deletes its pod. The runner that
 Anthropic hands the session to next refuses it with the `Access denied: ...` line.
 
+**How long stopping a session can take.** The operator stops a session by deleting its pod, and the pod
+then has its whole termination grace period: the runner's drain budget, which the environment shows in
+`status.computedDrainBudgetSeconds`, or `runner.terminationGracePeriodSeconds` when that is set. With the
+default settings the budget is 80 seconds, but the runner stops Claude at once: in the run against a real
+environment on 2026-12-02 the pod was gone four seconds after the account was removed.
+`runner.settings.drainWaitSeconds` and `runner.settings.deferShutdownMaxMinutes` set the runner's
+`--drain-wait-sec` and `--defer-shutdown-max-min` flags, and the operator adds them to the budget:
+`drainWaitSeconds` as it is, `deferShutdownMaxMinutes` as minutes plus at least 75 seconds. With either of
+them set, a removed person's session can go on for up to the budget after the removal. On-demand runners
+are stopped the same way, and have been since access lists were added in 0.4.0.
+
 **Rotate a fixed fleet's environment key after removing someone.** Every runner pod of a fixed fleet holds the
 environment key (`SecretOnRunners=True`), so any session that ran there could have copied it and could run a
 runner of its own elsewhere. Taking the account off the list does not undo that. Create a new key from the
@@ -431,7 +539,10 @@ Deleting the ConfigMap refuses everyone and stops every running session of the e
 by editing it, not by deleting and recreating it (`kubectl replace --force` does the latter).
 
 Switching `mode` from `Audit` to `Enforce` applies the list to the sessions that are running at that moment
-too.
+too. On a warm pool, a standby pod that still runs the check in Audit mode and has recorded no session is
+stopped and replaced at the switch: it is either idle or serves a session that Audit mode started without a
+record. A session that is being started on such a pod at that very moment can be interrupted once; it is
+retried on a new runner.
 
 ## Rolling it out with Audit mode
 
@@ -455,6 +566,16 @@ Run in Audit mode until the events stop naming people who should have access, th
 
 ## Limits
 
+- **A session queued behind a busy protected fleet starts later than on a free pod.** The pod that just
+  finished a session is replaced first: the operator waits until its restarted runner's readiness probe
+  has passed (the probe runs one second after the runner starts and every two seconds after that), deletes
+  the pod, and the session then starts on a fresh pod after Anthropic gives it to another runner. In a run
+  against a real environment with three sessions queued behind a one-pod fleet, each waiting person's
+  session started 10 to 12 seconds after the previous person's runner had exited, with no failure. A
+  session the restarted runner takes in the meantime is handed back when the pod is deleted; if the check
+  has already started for it, the check holds it until then. Claude is not started for it in that pod,
+  except in the rare cases listed under [the two rules](#fixed-fleets-and-warm-pools-the-access-check) of the
+  check. A warm pool is not affected: a standby pod is never restarted.
 - **On a fixed fleet or a warm pool a refusal comes after a pod has taken the session.** The pod exists and
   the session's repository is cloned into it before the check runs; none of the refused person's code runs.
 - **Retries cannot be cut off on a fixed fleet or a warm pool.** On-demand mode ends them with the hook's exit
@@ -493,6 +614,25 @@ Run in Audit mode until the events stop naming people who should have access, th
   runner ignores a `command` hook and `SELF_HOSTED_RUNNER_EXEC_PATH` once that flag is set. The check still
   runs, and the environment is `Degraded` with reason `AccessCheckBypassed`. Use `runner.wrapperScript` to
   run a program around Claude: the check hands over to it.
+- **Keep `shareProcessNamespace` off on pods that run the check.** A pod's lock serves one runner life. When
+  the runner of a fixed-fleet pod exits and the kubelet restarts it in the same pod, the check of the next
+  session reads the start of the container's first process (PID 1 in `/proc`) and holds the session (`this
+  runner is being replaced`) when it differs from the start the lock records, or, when either lacks that
+  value, when that process started after the lock's `checkedAt`. With `shareProcessNamespace: true` on the
+  pod, PID 1 is the pod's pause process, which started before the lock and never restarts, so a session of
+  the lock's own account would start on the restarted runner instead of being held. The operator's API
+  cannot set the field, but a mutating webhook of the cluster could. The operator still replaces the pod
+  once its runner has exited and the restarted runner is ready.
+- **Keep the runner container's readiness probe on pods that run the check.** The operator learns from it
+  that a restarted runner can be stopped. The operator's API cannot remove the probe, but a mutating
+  webhook of the cluster could; without it the kubelet reports a restarted runner ready at once, and the
+  runner ignores the stop signal, stays registered for the pod's termination grace period and can take a
+  waiting session, which the check holds and which then fails once.
+- **With `runner.capacity` above 1, a pod that runs the check serves one person at a time.** The free slots
+  serve only further sessions of the account the pod already serves. A session of anyone else that reaches
+  such a runner fails at once with `this runner is busy with another person's session; your session is
+  retried on another runner`, and Anthropic retries it. If people see that line, give the fleet more
+  `fixed.replicas`, or keep `runner.capacity` at 1.
 - **A failed read is a retry, never a verdict.** When the request for the list or the environment fails (a
   timeout, a server error, throttling), an Enforce-mode fleet deletes no pod on that pass, and the check in
   the pods starts no session (`could not check its access list just now; try again`). Running sessions
@@ -543,11 +683,11 @@ Run in Audit mode until the events stop naming people who should have access, th
   own token.
 - **Session code in a runner pod that runs the check.** It runs as the same user as the check and can read
   the pod's API token. With the operator's `<env>-runner` ServiceAccount that token can read the list, read a
-  lock whose name it knows, and create one lock, and nothing else; a ServiceAccount named in
-  `podTemplate.serviceAccountName` adds every right bound to it, so give it none. The lock is written before Claude starts and cannot be changed or
-  deleted with the `<env>-runner` token. With the `runner-locks` admission policy the token can
-  create no lock but its own pod's; without it, RBAC alone lets it create a lock under any name (see
-  [hardening](hardening.md#admission-policy)).
+  lock whose name it knows, and create locks, and nothing else; a ServiceAccount named in
+  `podTemplate.serviceAccountName` adds every right bound to it, so give it none. The lock is written
+  before Claude starts and cannot be changed or deleted with the `<env>-runner` token. With the
+  `runner-locks` admission policy the token can create no lock but its own pod's; without it, RBAC alone
+  lets it create a lock under any name (see [hardening](hardening.md#admission-policy)).
 - **The people who are not on the list, with `refusal: InSession`.** Each of their attempts starts a
   refusal pod. It runs nothing they control, and about five run at a time for an environment, but they
   can keep those five busy, each with the resources of a runner pod. With `AtSpawn` they can start nothing.

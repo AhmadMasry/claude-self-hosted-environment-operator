@@ -21,7 +21,7 @@ Go (version in `go.mod`), Docker, kind, kubectl, Helm 3, kubebuilder v4.
 
 ## Test tiers
 
-- Unit: pure functions in `internal/builders`, `internal/hook`, `internal/metrics`, `internal/telemetry`.
+- Unit: pure functions, and code whose I/O sits behind test seams, in `internal/builders`, `internal/hook`, `internal/accesscheck` (the access check that runs in runner pods), `internal/authz` (the access-list decision), `internal/redact` (removes credential-shaped text), `internal/metrics`, `internal/telemetry`.
 - envtest: both controllers against a real API server, `internal/controller`.
 - e2e: kind cluster with stub runner and orchestrator images, `test/e2e`.
 - Real environment: manual workflow, see `docs/testing.md`.

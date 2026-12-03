@@ -32,7 +32,15 @@ spec:
     name: v1alpha1
     schema:
       openAPIV3Schema:
-        description: ClaudeEnvironment is the Schema for the claudeenvironments API.
+        description: |-
+          ClaudeEnvironment is the Schema for the claudeenvironments API. Its name is
+          at most 63 characters, the longest label value, because every object the
+          operator creates carries it in the label claude.cloudeng.ps/environment; with
+          fixed.persistentWorkspace it is at most 45, because Kubernetes labels each
+          pod of the StatefulSet <name>-runner with <name>-runner-<revision hash>, and
+          the hash has up to 10 characters. With fixed.persistentWorkspace it has no
+          dot either, because Kubernetes refuses a dot in a StatefulSet's name: its
+          pods take their host names from it.
         properties:
           apiVersion:
             description: |-
@@ -74,11 +82,24 @@ spec:
                           ConfigMap or key allows nobody.
                         properties:
                           key:
+                            maxLength: 253
                             minLength: 1
                             type: string
+                            x-kubernetes-validations:
+                            - message: 'key must be a ConfigMap key: letters, digits,
+                                ''-'', ''_'' and ''.''; it must not be ''.'' and must
+                                not start with ''..'''
+                              rule: self.matches('^[-._a-zA-Z0-9]+$') && self != '.'
+                                && !self.startsWith('..')
                           name:
+                            maxLength: 253
                             minLength: 1
                             type: string
+                            x-kubernetes-validations:
+                            - message: 'name must be a ConfigMap name: lower-case
+                                letters, digits, ''-'' and ''.'', each part between
+                                dots starting and ending with a letter or digit'
+                              rule: self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')
                         required:
                         - key
                         - name
@@ -133,6 +154,77 @@ spec:
               fixed:
                 description: FixedFleetSpec runs a static set of runners.
                 properties:
+                  accessCheckInstaller:
+                    description: |-
+                      AccessCheckInstaller configures the install-access-check init container
+                      that a fleet with spec.authorization gets in every runner pod. Without
+                      spec.authorization the fleet's pods have no such container and the field
+                      has no effect. Setting or changing it changes the pod template, so the
+                      fleet's pods are replaced as for any other change to it.
+                    properties:
+                      resources:
+                        description: |-
+                          Resources replaces the operator's defaults (requests 10m CPU and 16Mi
+                          memory, limits 50m and 32Mi), for example to satisfy a namespace
+                          LimitRange whose minimums are above them.
+                        properties:
+                          claims:
+                            description: |-
+                              Claims lists the names of resources, defined in spec.resourceClaims,
+                              that are used by this container.
+
+                              This field depends on the
+                              DynamicResourceAllocation feature gate.
+
+                              This field is immutable. It can only be set for containers.
+                            items:
+                              description: ResourceClaim references one entry in PodSpec.ResourceClaims.
+                              properties:
+                                name:
+                                  description: |-
+                                    Name must match the name of one entry in pod.spec.resourceClaims of
+                                    the Pod where this field is used. It makes that resource available
+                                    inside a container.
+                                  type: string
+                                request:
+                                  description: |-
+                                    Request is the name chosen for a request in the referenced claim.
+                                    If empty, everything from the claim is made available, otherwise
+                                    only the result of this request.
+                                  type: string
+                              required:
+                              - name
+                              type: object
+                            type: array
+                            x-kubernetes-list-map-keys:
+                            - name
+                            x-kubernetes-list-type: map
+                          limits:
+                            additionalProperties:
+                              anyOf:
+                              - type: integer
+                              - type: string
+                              pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                              x-kubernetes-int-or-string: true
+                            description: |-
+                              Limits describes the maximum amount of compute resources allowed.
+                              More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                            type: object
+                          requests:
+                            additionalProperties:
+                              anyOf:
+                              - type: integer
+                              - type: string
+                              pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                              x-kubernetes-int-or-string: true
+                            description: |-
+                              Requests describes the minimum amount of compute resources required.
+                              If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
+                              otherwise to an implementation-defined value. Requests cannot exceed Limits.
+                              More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                            type: object
+                        type: object
+                    type: object
                   persistentWorkspace:
                     description: PersistentWorkspaceSpec switches the fleet to a StatefulSet
                       with a PVC per runner.
@@ -538,7 +630,8 @@ spec:
                           adds to the orchestrator pod. Its resources also apply to the
                           install-refusal init container of a refusal pod and to the
                           install-access-check init container of a warm pool's standby runner
-                          pods; a fixed fleet's install-access-check uses the defaults.
+                          pods. A fixed fleet sets its install-access-check through
+                          fixed.accessCheckInstaller.
                         properties:
                           resources:
                             description: |-
@@ -6977,15 +7070,30 @@ spec:
                     minimum: 1
                     type: integer
                   wrapperScript:
-                    description: ConfigMapKeyRef names a ConfigMap and a key within
-                      it.
+                    description: |-
+                      ConfigMapKeyRef names a ConfigMap and a key within it. The rules are the
+                      ones Kubernetes applies to a ConfigMap's name and keys, so that a reference
+                      no ConfigMap could satisfy is refused when it is written.
                     properties:
                       key:
+                        maxLength: 253
                         minLength: 1
                         type: string
+                        x-kubernetes-validations:
+                        - message: 'key must be a ConfigMap key: letters, digits,
+                            ''-'', ''_'' and ''.''; it must not be ''.'' and must
+                            not start with ''..'''
+                          rule: self.matches('^[-._a-zA-Z0-9]+$') && self != '.' &&
+                            !self.startsWith('..')
                       name:
+                        maxLength: 253
                         minLength: 1
                         type: string
+                        x-kubernetes-validations:
+                        - message: 'name must be a ConfigMap name: lower-case letters,
+                            digits, ''-'' and ''.'', each part between dots starting
+                            and ending with a letter or digit'
+                          rule: self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')
                     required:
                     - key
                     - name
@@ -7137,7 +7245,26 @@ spec:
                 - runningRunners
                 type: object
             type: object
+        required:
+        - spec
         type: object
+        x-kubernetes-validations:
+        - message: 'metadata.name must be at most 63 characters: the operator labels
+            every object it creates with claude.cloudeng.ps/environment=<name>, and
+            a label value is at most 63 characters'
+          rule: size(self.metadata.name) <= 63
+        - message: 'metadata.name must be at most 45 characters with fixed.persistentWorkspace:
+            the operator names the StatefulSet <name>-runner, and Kubernetes labels
+            its pods with <name>-runner-<revision hash of up to 10 characters>, which
+            must fit in 63 characters'
+          rule: '!has(self.spec) || !has(self.spec.fixed) || !has(self.spec.fixed.persistentWorkspace)
+            || size(self.metadata.name) <= 45'
+        - message: 'metadata.name must not contain a dot with fixed.persistentWorkspace:
+            the operator names the StatefulSet <name>-runner, and Kubernetes refuses
+            a dot in a StatefulSet''s name because its pods take their host names
+            from it'
+          rule: '!has(self.spec) || !has(self.spec.fixed) || !has(self.spec.fixed.persistentWorkspace)
+            || !self.metadata.name.contains(''.'')'
     served: true
     storage: true
     subresources:

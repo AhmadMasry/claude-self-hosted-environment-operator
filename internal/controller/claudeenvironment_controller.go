@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/netip"
@@ -38,6 +39,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
@@ -47,6 +49,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/handler"
+	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 
@@ -191,7 +194,7 @@ func (r *ClaudeEnvironmentReconciler) Reconcile(ctx context.Context, req ctrl.Re
 // apply. Its error and the rest of the pass's are returned together.
 func (r *ClaudeEnvironmentReconciler) reconcile(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass) (ctrl.Result, error) {
 	accessErr := r.reportAccessList(ctx, env, pass)
-	lockErr := r.reconcileLocks(ctx, env, pass)
+	lockErr := r.reconcileLocks(ctx, env)
 	if accessErr != nil {
 		return ctrl.Result{}, errors.Join(accessErr, lockErr)
 	}
@@ -267,13 +270,13 @@ func (r *ClaudeEnvironmentReconciler) reconcileNetworkPolicy(ctx context.Context
 	check := &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: builders.AccessCheckNetworkPolicyName(env), Namespace: env.Namespace}}
 	if np == nil || !np.Enabled {
 		if err := r.deleteIfOwned(ctx, env, &networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: egress.Name, Namespace: egress.Namespace}}); err != nil {
-			return r.applyFailed(env, pass, "NetworkPolicy", err)
+			return r.deleteFailed(env, pass, "NetworkPolicy", err)
 		}
 		if err := r.deleteIfOwned(ctx, env, apiServer); err != nil {
-			return r.applyFailed(env, pass, "NetworkPolicy", err)
+			return r.deleteFailed(env, pass, "NetworkPolicy", err)
 		}
 		if err := r.deleteIfOwned(ctx, env, check); err != nil {
-			return r.applyFailed(env, pass, "NetworkPolicy", err)
+			return r.deleteFailed(env, pass, "NetworkPolicy", err)
 		}
 		return nil
 	}
@@ -300,10 +303,10 @@ func (r *ClaudeEnvironmentReconciler) reconcileNetworkPolicy(ctx context.Context
 				return r.applyFailed(env, pass, "NetworkPolicy", err)
 			}
 		} else if err := r.deleteIfOwned(ctx, env, check); err != nil {
-			return r.applyFailed(env, pass, "NetworkPolicy", err)
+			return r.deleteFailed(env, pass, "NetworkPolicy", err)
 		}
 		if err := r.deleteIfOwned(ctx, env, apiServer); err != nil {
-			return r.applyFailed(env, pass, "NetworkPolicy", err)
+			return r.deleteFailed(env, pass, "NetworkPolicy", err)
 		}
 		return nil
 	}
@@ -321,12 +324,11 @@ func (r *ClaudeEnvironmentReconciler) reconcileNetworkPolicy(ctx context.Context
 		return r.applyFailed(env, pass, "NetworkPolicy", err)
 	}
 	if keep {
-		err = r.apply(ctx, env, builders.AccessCheckNetworkPolicy(env, obj))
-	} else {
-		err = r.deleteIfOwned(ctx, env, check)
-	}
-	if err != nil {
-		return r.applyFailed(env, pass, "NetworkPolicy", err)
+		if err := r.apply(ctx, env, builders.AccessCheckNetworkPolicy(env, obj)); err != nil {
+			return r.applyFailed(env, pass, "NetworkPolicy", err)
+		}
+	} else if err := r.deleteIfOwned(ctx, env, check); err != nil {
+		return r.deleteFailed(env, pass, "NetworkPolicy", err)
 	}
 	if err := r.apply(ctx, env, egress); err != nil {
 		return r.applyFailed(env, pass, "NetworkPolicy", err)
@@ -447,6 +449,10 @@ func (r *ClaudeEnvironmentReconciler) reportAccessList(ctx context.Context, env 
 		msg += "; refusals are shown in the session"
 	}
 	switch {
+	case builders.RunsAccessCheck(env) && r.hookImage() == "":
+		// The check is installed from the operator's image (see reconcileFixed
+		// and the ClaudeRunner controller's standby pods).
+		msg += "; no new pod starts with the check until the operator's hook image is set"
 	case builders.RunsAccessCheck(env) && env.Spec.Fixed != nil:
 		msg += "; the check runs in the runner pods"
 	case builders.RunsAccessCheck(env):
@@ -655,10 +661,16 @@ func (r *ClaudeEnvironmentReconciler) reconcileFixed(ctx context.Context, env *s
 				return ctrl.Result{}, err
 			}
 		}
+		env.Status.Fixed = nil
+		// The runner RBAC still follows the environment, so nothing it no
+		// longer needs waits for the image. It comes first, so that a failure
+		// is what the condition shows and the image is otherwise.
+		if err := r.reconcileRunnerRBAC(ctx, env, pass); err != nil {
+			return ctrl.Result{}, err
+		}
 		msg := hookImageUnsetMessage + "; a fixed fleet with an access list does not run without it"
 		pass.set(selfhostedv1alpha1.ConditionFleetAvailable, metav1.ConditionFalse, selfhostedv1alpha1.ReasonHookImageUnset, msg)
 		pass.degradeOnce(r.Recorder, env, selfhostedv1alpha1.ReasonHookImageUnset, msg)
-		env.Status.Fixed = nil
 		return ctrl.Result{RequeueAfter: requeueAfterUserFix}, nil
 	}
 	if err := r.reconcileRunnerRBAC(ctx, env, pass); err != nil {
@@ -669,7 +681,12 @@ func (r *ClaudeEnvironmentReconciler) reconcileFixed(ctx context.Context, env *s
 	var available bool
 	if env.Spec.Fixed.PersistentWorkspace != nil {
 		sts := builders.FixedStatefulSet(env, hash, builders.HostConfigKeys(env, configMaps))
-		if err := r.apply(ctx, env, sts); err != nil {
+		want := sts.Spec.Template.Spec.ServiceAccountName
+		err := r.apply(ctx, env, sts)
+		if err == nil {
+			err = r.clearLeftoverServiceAccount(ctx, sts, want, &sts.Spec.Template.Spec)
+		}
+		if err != nil {
 			env.Status.Fixed = nil
 			return ctrl.Result{}, r.applyFailed(env, pass, "StatefulSet", err)
 		}
@@ -682,14 +699,17 @@ func (r *ClaudeEnvironmentReconciler) reconcileFixed(ctx context.Context, env *s
 		dep := builders.FixedDeployment(env, hash, builders.HostConfigKeys(env, configMaps))
 		if protected {
 			tpl := &dep.Spec.Template
-			builders.WithAccessCheck(&tpl.ObjectMeta, &tpl.Spec, env, r.hookImage())
-			// The API server copies serviceAccountName into its deprecated
-			// alias, which no apply then owns: left there, it would keep the
-			// runner ServiceAccount on the pods after the list is removed.
-			// Applying the alias too lets the next apply remove both.
-			tpl.Spec.DeprecatedServiceAccount = tpl.Spec.ServiceAccountName //nolint:staticcheck // see above
+			if err := builders.WithAccessCheck(&tpl.ObjectMeta, &tpl.Spec, env, r.hookImage()); err != nil {
+				env.Status.Fixed = nil
+				return ctrl.Result{}, r.applyFailed(env, pass, "Deployment", err)
+			}
 		}
-		if err := r.apply(ctx, env, dep); err != nil {
+		want := dep.Spec.Template.Spec.ServiceAccountName
+		err := r.apply(ctx, env, dep)
+		if err == nil {
+			err = r.clearLeftoverServiceAccount(ctx, dep, want, &dep.Spec.Template.Spec)
+		}
+		if err != nil {
 			env.Status.Fixed = nil
 			return ctrl.Result{}, r.applyFailed(env, pass, "Deployment", err)
 		}
@@ -716,18 +736,79 @@ func (r *ClaudeEnvironmentReconciler) reconcileFixed(ctx context.Context, env *s
 	return ctrl.Result{RequeueAfter: resyncPeriod}, nil
 }
 
-// uncheckedRunnerPods counts the environment's runner pods that are not being
+// leftoverServiceAccountPatch removes both the pod template's
+// serviceAccountName and its deprecated alias serviceAccount.
+var leftoverServiceAccountPatch = []byte(`{"spec":{"template":{"spec":{"serviceAccountName":null,"serviceAccount":null}}}}`)
+
+// clearLeftoverServiceAccount removes the ServiceAccount that a fleet
+// workload's pod template still names after an apply whose template, want,
+// names none. Earlier versions applied serviceAccountName without its
+// deprecated alias serviceAccount, which the API server fills in and no apply
+// owns. When the name was then removed from the environment, the alias stayed
+// and the API server read it back as the name, so the pods kept running as
+// that ServiceAccount. That state is told apart by its ownership: no field
+// manager other than the operator's own owns either field. A name another
+// manager set, kubectl or a GitOps tool, is left alone. obj holds the apply's
+// response and spec the spec of its pod template.
+func (r *ClaudeEnvironmentReconciler) clearLeftoverServiceAccount(ctx context.Context, obj client.Object, want string, spec *corev1.PodSpec) error {
+	if want != "" || spec.ServiceAccountName == "" || templateServiceAccountOwned(obj.GetManagedFields()) {
+		return nil
+	}
+	left := spec.ServiceAccountName
+	if err := r.Patch(ctx, obj, client.RawPatch(types.MergePatchType, leftoverServiceAccountPatch),
+		client.FieldOwner(selfhostedv1alpha1.FieldOwner)); err != nil {
+		return fmt.Errorf("remove the ServiceAccount left in the pod template: %w", err)
+	}
+	logf.FromContext(ctx).Info("Removed a ServiceAccount the environment no longer names from the runner pod template",
+		"workload", obj.GetName(), "serviceAccount", left)
+	return nil
+}
+
+// templateServiceAccountOwned reports whether a field manager other than the
+// operator's own owns the pod template's serviceAccountName or serviceAccount
+// in a workload's managed fields. The operator's own entries do not count,
+// whatever their operation: the apply that comes before this check names no
+// ServiceAccount, so a field the operator's manager still owns is a leftover
+// by definition. An entry of another manager that cannot be read counts as
+// owning them, so nothing is removed on a guess.
+func templateServiceAccountOwned(entries []metav1.ManagedFieldsEntry) bool {
+	for _, e := range entries {
+		if e.FieldsV1 == nil || e.Manager == selfhostedv1alpha1.FieldOwner {
+			continue
+		}
+		var fields struct {
+			Spec struct {
+				Template struct {
+					Spec map[string]json.RawMessage `json:"f:spec"`
+				} `json:"f:template"`
+			} `json:"f:spec"`
+		}
+		if err := json.Unmarshal(e.FieldsV1.GetRawBytes(), &fields); err != nil {
+			return true
+		}
+		spec := fields.Spec.Template.Spec
+		if _, ok := spec["f:serviceAccountName"]; ok {
+			return true
+		}
+		if _, ok := spec["f:serviceAccount"]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// uncheckedRunnerPods counts the environment's fleet pods that are not being
 // deleted, and those of them that do not run the access check with the
 // environment's current settings: for instance the pods of a rollout still
 // under way, which serve every account, or run the check in Audit mode or
-// against another list.
+// against another list. The pod of a ClaudeRunner is not a fleet pod.
 func (r *ClaudeEnvironmentReconciler) uncheckedRunnerPods(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment) (unchecked, total int, err error) {
 	pods := &corev1.PodList{}
 	if err := r.List(ctx, pods, client.InNamespace(env.Namespace), client.MatchingLabels(builders.RunnerSelectorLabels(env))); err != nil {
 		return 0, 0, err
 	}
 	for i := range pods.Items {
-		if !pods.Items[i].DeletionTimestamp.IsZero() {
+		if !pods.Items[i].DeletionTimestamp.IsZero() || controlledByRunner(&pods.Items[i]) {
 			continue
 		}
 		total++
@@ -736,6 +817,16 @@ func (r *ClaudeEnvironmentReconciler) uncheckedRunnerPods(ctx context.Context, e
 		}
 	}
 	return unchecked, total, nil
+}
+
+// controlledByRunner reports whether a ClaudeRunner controls pod. Such a pod
+// carries the same runner labels as a fleet pod, for instance the standby pod
+// a warm pool leaves when its environment becomes a fixed fleet, but it is
+// that runner's pod: the ClaudeRunner controller handles it.
+func controlledByRunner(pod *corev1.Pod) bool {
+	owner := metav1.GetControllerOf(pod)
+	return owner != nil && owner.Kind == "ClaudeRunner" &&
+		schema.FromAPIVersionAndKind(owner.APIVersion, owner.Kind).Group == selfhostedv1alpha1.GroupVersion.Group
 }
 
 func (r *ClaudeEnvironmentReconciler) reconcileOnDemand(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass, secret *corev1.Secret) (ctrl.Result, error) {
@@ -753,10 +844,16 @@ func (r *ClaudeEnvironmentReconciler) reconcileOnDemand(ctx context.Context, env
 	}
 
 	if r.hookImage() == "" {
+		env.Status.OnDemand = nil
+		// The runner RBAC still follows the environment, so nothing it no
+		// longer needs waits for the image. It comes first, so that a failure
+		// is what the condition shows and the image is otherwise.
+		if err := r.reconcileRunnerRBAC(ctx, env, pass); err != nil {
+			return ctrl.Result{}, err
+		}
 		msg := hookImageUnsetMessage
 		pass.set(selfhostedv1alpha1.ConditionFleetAvailable, metav1.ConditionFalse, selfhostedv1alpha1.ReasonHookImageUnset, msg)
 		pass.degradeOnce(r.Recorder, env, selfhostedv1alpha1.ReasonHookImageUnset, msg)
-		env.Status.OnDemand = nil
 		return ctrl.Result{RequeueAfter: requeueAfterUserFix}, nil
 	}
 
@@ -914,9 +1011,12 @@ func (r *ClaudeEnvironmentReconciler) reconcileRunnerRBAC(ctx context.Context, e
 		return err
 	}
 	if !keep {
-		for _, obj := range []client.Object{&rbacv1.RoleBinding{ObjectMeta: om}, &rbacv1.Role{ObjectMeta: om}, &corev1.ServiceAccount{ObjectMeta: om}} {
-			if err := r.deleteIfOwned(ctx, env, obj); err != nil {
-				return err
+		for _, o := range []struct {
+			kind string
+			obj  client.Object
+		}{{"RoleBinding", &rbacv1.RoleBinding{ObjectMeta: om}}, {"Role", &rbacv1.Role{ObjectMeta: om}}, {"ServiceAccount", &corev1.ServiceAccount{ObjectMeta: om}}} {
+			if err := r.deleteIfOwned(ctx, env, o.obj); err != nil {
+				return r.deleteFailed(env, pass, o.kind, err)
 			}
 		}
 		return nil
@@ -925,7 +1025,7 @@ func (r *ClaudeEnvironmentReconciler) reconcileRunnerRBAC(ctx context.Context, e
 	if sa := builders.RunnerServiceAccount(env); sa != nil {
 		objs = append([]client.Object{sa}, objs...)
 	} else if err := r.deleteIfOwned(ctx, env, &corev1.ServiceAccount{ObjectMeta: om}); err != nil {
-		return err
+		return r.deleteFailed(env, pass, "ServiceAccount", err)
 	}
 	for _, obj := range objs {
 		if err := r.apply(ctx, env, obj); err != nil {
@@ -996,12 +1096,25 @@ func (r *ClaudeEnvironmentReconciler) deleteOrchestratorObjects(ctx context.Cont
 // API error only: the workload objects reference the Secret by name and never
 // hold its value.
 func (r *ClaudeEnvironmentReconciler) applyFailed(env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass, kind string, err error) error {
-	msg := fmt.Sprintf("could not apply %s: %s", kind, err.Error())
-	if reason := apierrors.ReasonForError(err); reason != metav1.StatusReasonUnknown {
-		msg = fmt.Sprintf("could not apply %s (%s): %s", kind, reason, err.Error())
+	return r.workloadFailed(env, pass, selfhostedv1alpha1.ReasonWorkloadApplyFailed, "apply", kind, err)
+}
+
+// deleteFailed is applyFailed for an object of kind the environment no longer
+// needs and could not delete, with its own reason.
+func (r *ClaudeEnvironmentReconciler) deleteFailed(env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass, kind string, err error) error {
+	return r.workloadFailed(env, pass, selfhostedv1alpha1.ReasonWorkloadDeleteFailed, "delete", kind, err)
+}
+
+// workloadFailed reports that the operator could not verb an object of kind,
+// on the FleetAvailable condition and in a Warning event with reason, and
+// returns err.
+func (r *ClaudeEnvironmentReconciler) workloadFailed(env *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass, reason, verb, kind string, err error) error {
+	msg := fmt.Sprintf("could not %s %s: %s", verb, kind, err.Error())
+	if apiReason := apierrors.ReasonForError(err); apiReason != metav1.StatusReasonUnknown {
+		msg = fmt.Sprintf("could not %s %s (%s): %s", verb, kind, apiReason, err.Error())
 	}
-	pass.set(selfhostedv1alpha1.ConditionFleetAvailable, metav1.ConditionFalse, selfhostedv1alpha1.ReasonWorkloadApplyFailed, msg)
-	r.Recorder.Event(env, corev1.EventTypeWarning, selfhostedv1alpha1.ReasonWorkloadApplyFailed, msg)
+	pass.set(selfhostedv1alpha1.ConditionFleetAvailable, metav1.ConditionFalse, reason, msg)
+	r.Recorder.Event(env, corev1.EventTypeWarning, reason, msg)
 	return err
 }
 

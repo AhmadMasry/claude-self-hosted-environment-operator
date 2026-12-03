@@ -46,11 +46,7 @@ const (
 // <procDir>/1/stat. The boot time has whole seconds, so the result can be up
 // to a second early.
 func runnerStart(procDir string) (time.Time, error) {
-	stat, err := os.ReadFile(filepath.Join(procDir, "1", "stat"))
-	if err != nil {
-		return time.Time{}, err
-	}
-	ticks, err := parseStartTicks(string(stat))
+	ticks, err := readStartTicks(procDir)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -63,6 +59,31 @@ func runnerStart(procDir string) (time.Time, error) {
 		return time.Time{}, err
 	}
 	return time.Unix(boot, 0).Add(time.Duration(ticks) * (time.Second / clockTicksPerSecond)), nil
+}
+
+// runnerStartTicks returns when the container's first process was started, in
+// clock ticks since the node booted, as the lock records it. It does not
+// depend on the node's clock, and within one boot of the node two runner
+// lives never share it; after a reboot the count starts again. A start at
+// tick 0, which no container's process has, is an error.
+func runnerStartTicks(procDir string) (int64, error) {
+	ticks, err := readStartTicks(procDir)
+	if err != nil {
+		return 0, err
+	}
+	if ticks == 0 {
+		return 0, errors.New("process stat: start time 0")
+	}
+	return int64(ticks), nil
+}
+
+// readStartTicks reads the start time of <procDir>/1/stat in clock ticks.
+func readStartTicks(procDir string) (uint64, error) {
+	stat, err := os.ReadFile(filepath.Join(procDir, "1", "stat"))
+	if err != nil {
+		return 0, err
+	}
+	return parseStartTicks(string(stat))
 }
 
 // parseStartTicks reads field 22 of a /proc/<pid>/stat line. The command

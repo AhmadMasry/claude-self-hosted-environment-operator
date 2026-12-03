@@ -125,6 +125,104 @@ func TestParseClaims(t *testing.T) {
 	}
 }
 
+// The errors TestParseClaimsExactKeys expects.
+const (
+	errRepeatedClaim = "the token repeats a claim the access check reads"
+	errNotObject     = "the token's claims are not a JSON object"
+)
+
+// TestParseClaimsExactKeys proves the check reads each claim by its exact
+// name, once: a key in another case is another key, and a claim the check
+// reads that appears twice at its level is rejected.
+func TestParseClaimsExactKeys(t *testing.T) {
+	const (
+		role    = `"ccr:role":"session_worker"`
+		sess    = `"ccr:session_id":"` + session + `"`
+		account = `"ccr:account_id":"` + alice + `"`
+		act     = `"act":{"sub":"user:` + alice + `"}`
+	)
+	obj := func(parts ...string) []byte { return []byte("{" + strings.Join(parts, ",") + "}") }
+	user := Identity{AccountID: alice, SessionID: session}
+	cases := []struct {
+		name    string
+		data    []byte
+		want    Identity
+		wantErr string
+	}{
+		{name: "user token",
+			data: obj(`"iss":"ccr"`, role, account, sess, act),
+			want: user},
+		{name: "agent token",
+			data: obj(`"iss":"ccr"`, role, sess, `"act":{"sub":"agent:svc_1"}`),
+			want: Identity{SessionID: session}},
+		{name: "ISS in place of iss",
+			data:    obj(`"ISS":"ccr"`, role, account, sess, act),
+			wantErr: "the token's issuer is not ccr"},
+		{name: "iss twice, ccr first",
+			data:    obj(`"iss":"ccr"`, `"iss":"other"`, role, account, sess, act),
+			wantErr: errRepeatedClaim},
+		{name: "iss twice, ccr last",
+			data:    obj(`"iss":"other"`, `"iss":"ccr"`, role, account, sess, act),
+			wantErr: errRepeatedClaim},
+		{name: "iss twice, the escaped one first",
+			data:    obj(`"\u0069ss":"ccr"`, `"iss":"other"`, role, account, sess, act),
+			wantErr: errRepeatedClaim},
+		{name: "iss twice, the escaped one last",
+			data:    obj(`"iss":"other"`, `"\u0069ss":"ccr"`, role, account, sess, act),
+			wantErr: errRepeatedClaim},
+		{name: "iss written with an escape alone",
+			data: obj(`"\u0069ss":"ccr"`, role, account, sess, act),
+			want: user},
+		{name: "ccr:account_id twice",
+			data:    obj(`"iss":"ccr"`, role, account, `"ccr:account_id":"`+bob+`"`, sess, act),
+			wantErr: errRepeatedClaim},
+		{name: "act twice",
+			data:    obj(`"iss":"ccr"`, role, account, sess, `"act":{"sub":"user:`+bob+`"}`, act),
+			wantErr: errRepeatedClaim},
+		{name: "sub twice inside act",
+			data:    obj(`"iss":"ccr"`, role, account, sess, `"act":{"sub":"user:`+alice+`","sub":"user:`+bob+`"}`),
+			wantErr: errRepeatedClaim},
+		{name: "Act beside a valid act is ignored",
+			data: obj(`"iss":"ccr"`, role, account, sess, `"Act":{"sub":"user:`+bob+`"}`, act),
+			want: user},
+		{name: "an unknown key repeated is ignored",
+			data: obj(`"iss":"ccr"`, role, account, sess, `"aud":"env_x"`, `"aud":"env_y"`, act),
+			want: user},
+		{name: "iss of the wrong type",
+			data:    obj(`"iss":1`, role, account, sess, act),
+			wantErr: errNotObject},
+		{name: "act of the wrong type",
+			data:    obj(`"iss":"ccr"`, role, account, sess, `"act":"user:`+alice+`"`),
+			wantErr: errNotObject},
+		{name: "act null",
+			data:    obj(`"iss":"ccr"`, role, account, sess, `"act":null`),
+			wantErr: "the token has no act claim"},
+		{name: "trailing data",
+			data:    append(obj(`"iss":"ccr"`, role, account, sess, act), `{}`...),
+			wantErr: errNotObject},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := ParseClaims(tc.data)
+			if tc.wantErr != "" {
+				if err == nil || err.Error() != tc.wantErr {
+					t.Fatalf("error %v, want %q (identity %+v)", err, tc.wantErr, got)
+				}
+				if got != (Identity{}) {
+					t.Fatalf("an error must come with a zero Identity, got %+v", got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if got != tc.want {
+				t.Fatalf("got %+v want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestClaimsHaveNoEmailField proves the decoded claims cannot hold an email:
 // no field of the struct ParseClaims decodes into, at any depth, is one.
 func TestClaimsHaveNoEmailField(t *testing.T) {

@@ -18,7 +18,7 @@ package builders
 
 import (
 	"encoding/json"
-	"fmt"
+	"errors"
 	"path"
 	"slices"
 
@@ -84,11 +84,19 @@ const (
 	// identityTokenSeconds is the life of the projected token; the kubelet
 	// rotates it well before then.
 	identityTokenSeconds = int64(600)
+	// The readiness probe of a protected fleet's runner. The operator replaces
+	// such a pod once its restarted runner is ready, so the probe starts one
+	// second after the runner and runs every two seconds; fifteen failures
+	// keep the time a failing runner takes to be reported not ready at about
+	// 30 seconds, as with the default probe's three failures ten seconds apart.
+	fleetReadinessDelaySeconds     = int32(1)
+	fleetReadinessPeriodSeconds    = int32(2)
+	fleetReadinessFailureThreshold = int32(15)
 	// clusterCAConfigMap is published in every namespace by the API server.
 	clusterCAConfigMap = "kube-root-ca.crt"
 	clusterCAKey       = "ca.crt"
 
-	labelTrue         = "true"
+	labelTrue         = selfhostedv1alpha1.LabelAccessCheckValue
 	rbacVerbCreate    = "create"
 	kindRole          = "Role"
 	kindSA            = "ServiceAccount"
@@ -148,6 +156,23 @@ func RunsCurrentAccessCheck(pod *corev1.Pod, env *selfhostedv1alpha1.ClaudeEnvir
 	return false
 }
 
+// RunsAccessCheckInAuditMode reports whether pod's install-access-check init
+// container installs the check in Audit mode, which starts every session. A
+// pod without that container, or whose settings do not parse, does not.
+func RunsAccessCheckInAuditMode(pod *corev1.Pod) bool {
+	for _, c := range pod.Spec.InitContainers {
+		if c.Name != AccessCheckInitContainerName || len(c.Args) == 0 {
+			continue
+		}
+		var s AccessCheckSettings
+		if err := json.Unmarshal([]byte(c.Args[len(c.Args)-1]), &s); err != nil {
+			return false
+		}
+		return s.Audit
+	}
+	return false
+}
+
 // identityVolume projects what the check needs to prove which pod it runs
 // in: a token bound to the pod, the cluster CA, and the pod's name, UID and
 // namespace.
@@ -179,24 +204,30 @@ func identityVolume() corev1.Volume {
 // wrapper's, before the environment's extraArgs, and the wrapper becomes the
 // program the check hands over to. The pod runs as the runner ServiceAccount
 // and gets a projected identity; automountServiceAccountToken is left as the
-// environment sets it. The environment must have spec.authorization.
-func WithAccessCheck(meta *metav1.ObjectMeta, spec *corev1.PodSpec, env *selfhostedv1alpha1.ClaudeEnvironment, hookImage string) {
+// environment sets it. On a fixed fleet the runner's readiness probe starts
+// after one second and runs every two, so a pod the operator replaces once
+// its restarted runner is ready goes sooner. The environment must have
+// spec.authorization.
+//
+// It returns an error when the runner's arguments do not end the way
+// RunnerArgs builds them; meta and spec are then partly changed and must not
+// be used. The error does not include the arguments, which may hold a secret.
+func WithAccessCheck(meta *metav1.ObjectMeta, spec *corev1.PodSpec, env *selfhostedv1alpha1.ClaudeEnvironment, hookImage string) error {
 	meta.Labels[selfhostedv1alpha1.LabelAccessCheck] = labelTrue
 	spec.ServiceAccountName = RunnerServiceAccountName(env)
+	spec.DeprecatedServiceAccount = spec.ServiceAccountName // see RunnerPodTemplate
 	spec.Volumes = append(spec.Volumes,
 		corev1.Volume{Name: volAccessCheck, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 		identityVolume())
 
 	// The installer comes from the operator's image, which a pool's
-	// orchestrator pulls with its own pull secrets: the runner pod gets those too.
-	var installer *selfhostedv1alpha1.HookInstallerSpec
-	if env.Spec.OnDemand != nil {
-		installer = env.Spec.OnDemand.Orchestrator.HookInstaller
-		for _, ref := range env.Spec.OnDemand.Orchestrator.PodTemplate.ImagePullSecrets {
-			if !slices.Contains(spec.ImagePullSecrets, ref) {
-				spec.ImagePullSecrets = append(spec.ImagePullSecrets, ref)
-			}
-		}
+	// orchestrator pulls with its own pull secrets: the runner pod gets those
+	// too. A fixed fleet has no orchestrator and sets its own resources.
+	var resources corev1.ResourceRequirements
+	if env.Spec.Fixed != nil {
+		resources = hookInstallerResources(env.Spec.Fixed.AccessCheckInstaller)
+	} else {
+		resources = orchestratorInstaller(env, spec)
 	}
 	spec.InitContainers = append([]corev1.Container{{
 		Name:            AccessCheckInitContainerName,
@@ -204,7 +235,7 @@ func WithAccessCheck(meta *metav1.ObjectMeta, spec *corev1.PodSpec, env *selfhos
 		Command:         []string{HookBinaryPath},
 		Args:            accessCheckInstallerArgs(env),
 		VolumeMounts:    []corev1.VolumeMount{{Name: volAccessCheck, MountPath: AccessCheckInstallDir}},
-		Resources:       hookInstallerResources(installer),
+		Resources:       resources,
 		SecurityContext: restrictedContainerSecurityContext(),
 	}}, spec.InitContainers...)
 
@@ -212,6 +243,11 @@ func WithAccessCheck(meta *metav1.ObjectMeta, spec *corev1.PodSpec, env *selfhos
 		c := &spec.Containers[i]
 		if c.Name != RunnerContainerName {
 			continue
+		}
+		if env.Spec.Fixed != nil {
+			c.ReadinessProbe.InitialDelaySeconds = fleetReadinessDelaySeconds
+			c.ReadinessProbe.PeriodSeconds = fleetReadinessPeriodSeconds
+			c.ReadinessProbe.FailureThreshold = fleetReadinessFailureThreshold
 		}
 		c.VolumeMounts = append(c.VolumeMounts,
 			corev1.VolumeMount{Name: volAccessCheck, MountPath: AccessCheckMountPath, ReadOnly: true},
@@ -226,12 +262,13 @@ func WithAccessCheck(meta *metav1.ObjectMeta, spec *corev1.PodSpec, env *selfhos
 		if len(c.Args) < len(tail) || !slices.Equal(c.Args[len(c.Args)-len(tail):], tail) {
 			// A runner whose wrapper's --exec-path survived next to the
 			// check's might start the wrapper instead of the check.
-			panic(fmt.Sprintf("builders: the runner's arguments do not end with the wrapper's --exec-path and the extraArgs: %q", c.Args))
+			return errors.New("builders: the runner's arguments do not end with the wrapper's --exec-path and the extraArgs")
 		}
 		args := slices.Clone(c.Args[:len(c.Args)-len(tail)])
 		args = append(args, "--exec-path", path.Join(AccessCheckMountPath, AccessCheckName))
 		c.Args = append(args, env.Spec.Runner.ExtraArgs...)
 	}
+	return nil
 }
 
 // RunnerRBACName names the Role and RoleBinding of the pods that run the
@@ -270,14 +307,18 @@ func runnerRBACMeta(env *selfhostedv1alpha1.ClaudeEnvironment) metav1.ObjectMeta
 
 // RunnerServiceAccount is the ServiceAccount the operator creates for the pods
 // that run the check, or nil when the pod template names its own (other than
-// default; see RunnerServiceAccountName).
+// default; see RunnerServiceAccountName). It mounts no token by itself: the
+// operator's pods set automountServiceAccountToken and get the check's token
+// from a projected volume, and any other pod that names it gets none unless it
+// asks.
 func RunnerServiceAccount(env *selfhostedv1alpha1.ClaudeEnvironment) *corev1.ServiceAccount {
 	if _, ok := namedServiceAccount(env); ok {
 		return nil
 	}
 	return &corev1.ServiceAccount{
-		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: kindSA},
-		ObjectMeta: runnerRBACMeta(env),
+		TypeMeta:                     metav1.TypeMeta{APIVersion: "v1", Kind: kindSA},
+		ObjectMeta:                   runnerRBACMeta(env),
+		AutomountServiceAccountToken: new(false),
 	}
 }
 

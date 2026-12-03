@@ -84,6 +84,33 @@ func derivePhase(pod *corev1.Pod, now time.Time) phaseResult {
 	return res
 }
 
+// deletedBeforeFinished reports whether pod is being deleted and its runner
+// container had not finished when the deletion was requested. Anthropic's
+// runner hands its session back on SIGTERM and exits 0, so a pod deleted
+// during a session would otherwise end Succeeded. The deletion was requested
+// at deletionTimestamp minus deletionGracePeriodSeconds; a runner that
+// terminated at or before then finished by itself. A runner with no
+// termination time had not finished.
+func deletedBeforeFinished(pod *corev1.Pod) bool {
+	if pod.DeletionTimestamp == nil {
+		return false
+	}
+	requested := pod.DeletionTimestamp.Time
+	if g := pod.DeletionGracePeriodSeconds; g != nil {
+		requested = requested.Add(-time.Duration(*g) * time.Second)
+	}
+	for i := range pod.Status.ContainerStatuses {
+		cs := &pod.Status.ContainerStatuses[i]
+		if cs.Name != builders.RunnerContainerName {
+			continue
+		}
+		if t := cs.State.Terminated; t != nil && !t.FinishedAt.IsZero() && !t.FinishedAt.After(requested) {
+			return false
+		}
+	}
+	return true
+}
+
 // failedInitContainer names the init container that failed, with how, or ""
 // when none did: a pod whose init container fails never starts its runner.
 func failedInitContainer(pod *corev1.Pod) string {

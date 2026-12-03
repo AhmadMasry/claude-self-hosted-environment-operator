@@ -227,16 +227,21 @@ func RunnerPodTemplate(in RunnerPodInput) corev1.PodTemplateSpec {
 			RestartPolicy:                 in.RestartPolicy,
 			TerminationGracePeriodSeconds: new(grace),
 			ServiceAccountName:            pt.ServiceAccountName,
-			AutomountServiceAccountToken:  new(automount),
-			ImagePullSecrets:              pt.ImagePullSecrets,
-			NodeSelector:                  pt.NodeSelector,
-			Tolerations:                   pt.Tolerations,
-			Affinity:                      pt.Affinity,
-			TopologySpreadConstraints:     pt.TopologySpreadConstraints,
-			PriorityClassName:             pt.PriorityClassName,
-			RuntimeClassName:              pt.RuntimeClassName,
-			SchedulerName:                 pt.SchedulerName,
-			SecurityContext:               podSC,
+			// The API server copies serviceAccountName into this deprecated
+			// alias, which no apply then owns: left there, it keeps the
+			// ServiceAccount on a workload's pods after the name is removed.
+			// Setting it too lets the next apply remove both.
+			DeprecatedServiceAccount:     pt.ServiceAccountName,
+			AutomountServiceAccountToken: new(automount),
+			ImagePullSecrets:             pt.ImagePullSecrets,
+			NodeSelector:                 pt.NodeSelector,
+			Tolerations:                  pt.Tolerations,
+			Affinity:                     pt.Affinity,
+			TopologySpreadConstraints:    pt.TopologySpreadConstraints,
+			PriorityClassName:            pt.PriorityClassName,
+			RuntimeClassName:             pt.RuntimeClassName,
+			SchedulerName:                pt.SchedulerName,
+			SecurityContext:              podSC,
 		},
 	}
 }

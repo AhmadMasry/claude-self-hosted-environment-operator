@@ -297,6 +297,9 @@ func TestChartShipsRunnerLockKind(t *testing.T) {
 	if !grants("claude.cloudeng.ps", "clauderunnerlocks", "get", "list", "watch", "create", "delete") {
 		t.Fatalf("manager ClusterRole must grant get, list, watch, create and delete on clauderunnerlocks: %v", role.Rules)
 	}
+	// A regression guard only: the manager's role granted delete on pods
+	// before the access-check work too. Replacing and stopping fleet pods
+	// depends on it.
 	if !grants("", "pods", "delete") {
 		t.Fatalf("manager ClusterRole must grant delete on pods: %v", role.Rules)
 	}

@@ -61,7 +61,7 @@ func TestWorkOrderSecretName(t *testing.T) {
 }
 
 func TestRunnerName(t *testing.T) {
-	uuid := "a00da0f1-e514-5935-917c-e9a94c1930d4"
+	uuid := "00000000-0000-5000-8000-000000000001"
 	env := func(name, prefix string) *selfhostedv1alpha1.ClaudeEnvironment {
 		return &selfhostedv1alpha1.ClaudeEnvironment{
 			ObjectMeta: metav1.ObjectMeta{Name: name},
@@ -79,6 +79,9 @@ func TestRunnerName(t *testing.T) {
 		{"fixed mode has no prefix field", &selfhostedv1alpha1.ClaudeEnvironment{ObjectMeta: metav1.ObjectMeta{Name: "fleet"}}, uuid, "fleet-" + uuid},
 		{"long environment name is cut to 63 in all", env(strings.Repeat("e", 40), ""), uuid, strings.Repeat("e", 26) + "-" + uuid},
 		{"a cut never leaves a trailing dash", env(strings.Repeat("e", 25)+"-x", ""), uuid, strings.Repeat("e", 25) + "-" + uuid},
+		{"a cut never leaves a trailing dot", env(strings.Repeat("e", 25)+".x", ""), uuid, strings.Repeat("e", 25) + "-" + uuid},
+		{"a cut after a dash and a dot drops both", env(strings.Repeat("e", 24)+"-.x", ""), uuid, strings.Repeat("e", 24) + "-" + uuid},
+		{"a cut after a dot and a dash drops both", env(strings.Repeat("e", 24)+".-x", ""), uuid, strings.Repeat("e", 24) + "-" + uuid},
 		{"an order ID with no room stands alone", env("platform", ""), strings.Repeat("o", 62), strings.Repeat("o", 62)},
 		{"an order ID over the limit is left as is", env("platform", ""), strings.Repeat("o", 70), strings.Repeat("o", 70)},
 	}

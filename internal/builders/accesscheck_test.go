@@ -34,14 +34,14 @@ import (
 )
 
 const (
-	testListConfigMap = "platform-access"
-	testListKey       = "accounts"
-	testRunnerSA      = testEnvName + "-runner"
-	testInitContainer = "fetch-ca"
-	testOperatorPull  = "operator-regcred"
-	testInstallerCPU  = "100m"
-	defaultInstallCPU = "10m"
-	defaultInstallMem = "32Mi"
+	testListConfigMap      = "platform-access"
+	testListKey            = "accounts"
+	testRunnerSA           = testEnvName + "-runner"
+	testInitContainer      = "fetch-ca"
+	testOperatorPull       = "operator-regcred"
+	testInstallerCPU       = "100m"
+	defaultInstallCPU      = "10m"
+	defaultInstallMemLimit = "32Mi"
 )
 
 func protect(env *selfhostedv1alpha1.ClaudeEnvironment, mode selfhostedv1alpha1.AuthorizationMode) *selfhostedv1alpha1.ClaudeEnvironment {
@@ -68,15 +68,21 @@ func protectedPool() *selfhostedv1alpha1.ClaudeEnvironment {
 }
 
 // checkedFleetPod is the fleet's Deployment pod template after WithAccessCheck.
-func checkedFleetPod(env *selfhostedv1alpha1.ClaudeEnvironment) (metav1.ObjectMeta, corev1.PodSpec) {
+func checkedFleetPod(t *testing.T, env *selfhostedv1alpha1.ClaudeEnvironment) (metav1.ObjectMeta, corev1.PodSpec) {
+	t.Helper()
 	tmpl := FixedDeployment(env, "hash", nil).Spec.Template
-	WithAccessCheck(&tmpl.ObjectMeta, &tmpl.Spec, env, testOperatorImage)
+	if err := WithAccessCheck(&tmpl.ObjectMeta, &tmpl.Spec, env, testOperatorImage); err != nil {
+		t.Fatalf("WithAccessCheck: %v", err)
+	}
 	return tmpl.ObjectMeta, tmpl.Spec
 }
 
-func checkedPoolPod(env *selfhostedv1alpha1.ClaudeEnvironment) (metav1.ObjectMeta, corev1.PodSpec) {
+func checkedPoolPod(t *testing.T, env *selfhostedv1alpha1.ClaudeEnvironment) (metav1.ObjectMeta, corev1.PodSpec) {
+	t.Helper()
 	pod := OnDemandRunnerPod(env, testRunner(), "hash", nil)
-	WithAccessCheck(&pod.ObjectMeta, &pod.Spec, env, testOperatorImage)
+	if err := WithAccessCheck(&pod.ObjectMeta, &pod.Spec, env, testOperatorImage); err != nil {
+		t.Fatalf("WithAccessCheck: %v", err)
+	}
 	return pod.ObjectMeta, pod.Spec
 }
 
@@ -85,12 +91,12 @@ func both(t *testing.T, fn func(t *testing.T, env *selfhostedv1alpha1.ClaudeEnvi
 	t.Helper()
 	t.Run("fleet", func(t *testing.T) {
 		env := protectedFleet()
-		meta, spec := checkedFleetPod(env)
+		meta, spec := checkedFleetPod(t, env)
 		fn(t, env, meta, spec)
 	})
 	t.Run("pool", func(t *testing.T) {
 		env := protectedPool()
-		meta, spec := checkedPoolPod(env)
+		meta, spec := checkedPoolPod(t, env)
 		fn(t, env, meta, spec)
 	})
 }
@@ -152,7 +158,7 @@ func TestWithAccessCheckAddsTheLabel(t *testing.T) {
 
 func TestWithAccessCheckPutsInstallAccessCheckFirst(t *testing.T) {
 	t.Run("fleet", func(t *testing.T) {
-		_, spec := checkedFleetPod(protectedFleet())
+		_, spec := checkedFleetPod(t, protectedFleet())
 		names := make([]string, 0, len(spec.InitContainers))
 		for _, c := range spec.InitContainers {
 			names = append(names, c.Name)
@@ -181,18 +187,18 @@ func TestWithAccessCheckPassesTheSettings(t *testing.T) {
 		}
 	})
 	audit := protect(protectedFleet(), selfhostedv1alpha1.AuthorizationAudit)
-	_, spec := checkedFleetPod(audit)
+	_, spec := checkedFleetPod(t, audit)
 	if s := settingsOf(t, spec); !s.Audit || s.APIServer != "" {
 		t.Errorf("Audit mode must reach the check, and the API server is the installer's to fill: %+v", s)
 	}
 	defaulted := protect(protectedFleet(), "")
-	_, spec = checkedFleetPod(defaulted)
+	_, spec = checkedFleetPod(t, defaulted)
 	if settingsOf(t, spec).Audit {
 		t.Error("an unset mode is Enforce")
 	}
 	// The settings are part of the Deployment's pod template: the same
 	// environment must give the same string, or the fleet rolls for nothing.
-	_, again := checkedFleetPod(defaulted)
+	_, again := checkedFleetPod(t, defaulted)
 	if spec.InitContainers[0].Args[2] != again.InitContainers[0].Args[2] {
 		t.Error("the settings must be stable")
 	}
@@ -217,14 +223,42 @@ func TestWithAccessCheckKeepsTheInstallerUnderTheRestrictedProfile(t *testing.T)
 }
 
 func TestWithAccessCheckInstallerResources(t *testing.T) {
-	_, spec := checkedPoolPod(protectedPool())
+	_, spec := checkedPoolPod(t, protectedPool())
 	if got := spec.InitContainers[0].Resources.Requests.Cpu().String(); got != testInstallerCPU {
 		t.Errorf("a pool's installer uses onDemand.orchestrator.hookInstaller.resources: %s", got)
 	}
-	_, spec = checkedFleetPod(protectedFleet())
+	_, spec = checkedFleetPod(t, protectedFleet())
 	r := spec.InitContainers[0].Resources
-	if r.Requests.Cpu().String() != defaultInstallCPU || r.Requests.Memory().String() != "16Mi" || r.Limits.Cpu().String() != "50m" || r.Limits.Memory().String() != defaultInstallMem {
+	if r.Requests.Cpu().String() != defaultInstallCPU || r.Requests.Memory().String() != "16Mi" || r.Limits.Cpu().String() != "50m" || r.Limits.Memory().String() != defaultInstallMemLimit {
 		t.Errorf("a fleet's installer uses the defaults: %+v", r)
+	}
+}
+
+// withFleetInstaller sets fixed.accessCheckInstaller's CPU request on env.
+func withFleetInstaller(env *selfhostedv1alpha1.ClaudeEnvironment) *selfhostedv1alpha1.ClaudeEnvironment {
+	env.Spec.Fixed.AccessCheckInstaller = &selfhostedv1alpha1.HookInstallerSpec{Resources: corev1.ResourceRequirements{
+		Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse(testInstallerCPU)}}}
+	return env
+}
+
+func TestWithAccessCheckUsesTheFleetsInstallerResources(t *testing.T) {
+	_, spec := checkedFleetPod(t, withFleetInstaller(protectedFleet()))
+	r := spec.InitContainers[0].Resources
+	if r.Requests.Cpu().String() != testInstallerCPU || len(r.Requests) != 1 || len(r.Limits) != 0 {
+		t.Errorf("a fleet's installer uses fixed.accessCheckInstaller.resources in place of the defaults: %+v", r)
+	}
+
+	// A fleet without the access check has no installer: the field changes nothing.
+	plain := FixedDeployment(testEnv(), "hash", nil).Spec.Template
+	set := FixedDeployment(withFleetInstaller(testEnv()), "hash", nil).Spec.Template
+	if !reflect.DeepEqual(plain, set) {
+		t.Errorf("an unprotected fleet's pod template must not change:\n%+v\n%+v", plain, set)
+	}
+
+	// A warm pool keeps the orchestrator's hookInstaller.
+	_, spec = checkedPoolPod(t, protectedPool())
+	if got := spec.InitContainers[0].Resources.Requests.Cpu().String(); got != testInstallerCPU || len(spec.InitContainers[0].Resources.Limits) != 0 {
+		t.Errorf("a pool's installer: %+v", spec.InitContainers[0].Resources)
 	}
 }
 
@@ -296,7 +330,7 @@ func TestWithAccessCheckLeavesAutomountAsTheEnvironmentSetsIt(t *testing.T) {
 	})
 	env := protectedFleet()
 	env.Spec.Runner.PodTemplate.AutomountServiceAccountToken = new(true)
-	if _, spec := checkedFleetPod(env); !*spec.AutomountServiceAccountToken {
+	if _, spec := checkedFleetPod(t, env); !*spec.AutomountServiceAccountToken {
 		t.Error("automount stays on when the environment turns it on")
 	}
 }
@@ -318,7 +352,7 @@ func TestWithAccessCheckSetsExecPathBeforeExtraArgs(t *testing.T) {
 func TestWithAccessCheckReplacesTheWrapper(t *testing.T) {
 	env := protectedFleet()
 	env.Spec.Runner.WrapperScript = &selfhostedv1alpha1.ConfigMapKeyRef{Name: "env-wrapper", Key: "wrapper.sh"}
-	_, spec := checkedFleetPod(env)
+	_, spec := checkedFleetPod(t, env)
 	c := runnerContainer(t, spec)
 	joined := strings.Join(c.Args, " ")
 	if strings.Count(joined, "--exec-path") != 1 || strings.Contains(joined, WrapperMountPath) ||
@@ -342,20 +376,23 @@ func TestWithAccessCheckUsesTheRunnerServiceAccount(t *testing.T) {
 		if spec.ServiceAccountName != testRunnerSA {
 			t.Errorf("service account: %q", spec.ServiceAccountName)
 		}
+		if spec.DeprecatedServiceAccount != testRunnerSA { //nolint:staticcheck // the alias must follow the name
+			t.Errorf("service account alias: %q", spec.DeprecatedServiceAccount) //nolint:staticcheck // as above
+		}
 	})
 	env := protectedFleet()
 	env.Spec.Runner.PodTemplate.ServiceAccountName = testRefusalSA
-	if _, spec := checkedFleetPod(env); spec.ServiceAccountName != testRefusalSA {
+	if _, spec := checkedFleetPod(t, env); spec.ServiceAccountName != testRefusalSA {
 		t.Errorf("the pod template's ServiceAccount stays: %q", spec.ServiceAccountName)
 	}
 }
 
 func TestWithAccessCheckAddsTheOrchestratorsPullSecretsOnAPool(t *testing.T) {
-	_, spec := checkedPoolPod(protectedPool())
+	_, spec := checkedPoolPod(t, protectedPool())
 	if want := []corev1.LocalObjectReference{{Name: testRunnerPullSecret}, {Name: testOperatorPull}}; !slices.Equal(spec.ImagePullSecrets, want) {
 		t.Errorf("image pull secrets: got %v want %v", spec.ImagePullSecrets, want)
 	}
-	_, spec = checkedFleetPod(protectedFleet())
+	_, spec = checkedFleetPod(t, protectedFleet())
 	if len(spec.ImagePullSecrets) != 0 {
 		t.Errorf("a fleet has no orchestrator: %v", spec.ImagePullSecrets)
 	}
@@ -364,7 +401,7 @@ func TestWithAccessCheckAddsTheOrchestratorsPullSecretsOnAPool(t *testing.T) {
 func TestWithAccessCheckDoesNotChangeTheEnvironment(t *testing.T) {
 	env := protectedFleet()
 	before := env.DeepCopy()
-	checkedFleetPod(env)
+	checkedFleetPod(t, env)
 	if !reflect.DeepEqual(env, before) {
 		t.Error("the environment passed in must not be changed")
 	}
@@ -460,7 +497,7 @@ func TestRunnerRBACTreatsATemplateThatNamesDefaultAsNamingNone(t *testing.T) {
 		if want := []rbacv1.Subject{{Kind: kindSA, Name: testRunnerSA, Namespace: testNamespace}}; !slices.Equal(RunnerRoleBinding(env).Subjects, want) {
 			t.Errorf("%q: subjects %+v", name, RunnerRoleBinding(env).Subjects)
 		}
-		if _, spec := checkedFleetPod(env); spec.ServiceAccountName != testRunnerSA {
+		if _, spec := checkedFleetPod(t, env); spec.ServiceAccountName != testRunnerSA {
 			t.Errorf("%q: the pod runs as %q", name, spec.ServiceAccountName)
 		}
 	}
@@ -515,6 +552,28 @@ func TestRunsCurrentAccessCheck(t *testing.T) {
 	})
 }
 
+func TestRunsAccessCheckInAuditMode(t *testing.T) {
+	_, audit := checkedPoolPod(t, protect(protectedPool(), selfhostedv1alpha1.AuthorizationAudit))
+	if !RunsAccessCheckInAuditMode(&corev1.Pod{Spec: audit}) {
+		t.Error("a pod built for an Audit environment runs the check in Audit mode")
+	}
+	_, enforce := checkedPoolPod(t, protectedPool())
+	if RunsAccessCheckInAuditMode(&corev1.Pod{Spec: enforce}) {
+		t.Error("a pod built for an Enforce environment does not run the check in Audit mode")
+	}
+	noInstaller := audit.DeepCopy()
+	noInstaller.InitContainers = noInstaller.InitContainers[1:]
+	if RunsAccessCheckInAuditMode(&corev1.Pod{Spec: *noInstaller}) {
+		t.Error("a pod without the installer does not run the check in Audit mode")
+	}
+	notJSON := audit.DeepCopy()
+	args := notJSON.InitContainers[0].Args
+	args[len(args)-1] = "audit"
+	if RunsAccessCheckInAuditMode(&corev1.Pod{Spec: *notJSON}) {
+		t.Error("a pod whose settings are not JSON does not run the check in Audit mode")
+	}
+}
+
 // withWrapper gives env a wrapper script.
 func withWrapper(env *selfhostedv1alpha1.ClaudeEnvironment) *selfhostedv1alpha1.ClaudeEnvironment {
 	env.Spec.Runner.WrapperScript = &selfhostedv1alpha1.ConfigMapKeyRef{Name: "check-wrapper", Key: "around-claude.sh"}
@@ -524,7 +583,7 @@ func withWrapper(env *selfhostedv1alpha1.ClaudeEnvironment) *selfhostedv1alpha1.
 func TestWithAccessCheckReplacesTheWrapperOnAPoolWithExtraArgs(t *testing.T) {
 	env := withWrapper(protectedPool())
 	env.Spec.Runner.ExtraArgs = protectedFleet().Spec.Runner.ExtraArgs
-	_, spec := checkedPoolPod(env)
+	_, spec := checkedPoolPod(t, env)
 	joined := strings.Join(runnerContainer(t, spec).Args, " ")
 	if strings.Count(joined, "--exec-path") != 1 || strings.Contains(joined, WrapperMountPath) ||
 		!strings.HasSuffix(joined, "--exec-path "+AccessCheckMountPath+"/"+AccessCheckName+" --some-flag --") {
@@ -535,27 +594,56 @@ func TestWithAccessCheckReplacesTheWrapperOnAPoolWithExtraArgs(t *testing.T) {
 	}
 }
 
-func TestWithAccessCheckFailsLoudlyOnArgsItDoesNotExpect(t *testing.T) {
+func TestWithAccessCheckRefusesArgsItDoesNotExpect(t *testing.T) {
+	const secretArg = "--token=s3cr3t-value"
 	for name, edit := range map[string]func(c *corev1.Container){
 		"no wrapper --exec-path before the extraArgs": func(c *corev1.Container) {
-			c.Args = slices.Delete(c.Args, len(c.Args)-4, len(c.Args)-2)
+			c.Args = slices.Delete(c.Args, len(c.Args)-5, len(c.Args)-3)
 		},
 		"extraArgs not at the end": func(c *corev1.Container) { c.Args = append(c.Args, "--late") },
 	} {
 		t.Run(name, func(t *testing.T) {
 			env := withWrapper(protectedFleet())
+			env.Spec.Runner.ExtraArgs = append(env.Spec.Runner.ExtraArgs, secretArg)
 			tmpl := FixedDeployment(env, "hash", nil).Spec.Template
 			for i := range tmpl.Spec.Containers {
 				if tmpl.Spec.Containers[i].Name == RunnerContainerName {
 					edit(&tmpl.Spec.Containers[i])
 				}
 			}
-			defer func() {
-				if recover() == nil {
-					t.Errorf("want a panic, got args %v", runnerContainer(t, tmpl.Spec).Args)
-				}
-			}()
-			WithAccessCheck(&tmpl.ObjectMeta, &tmpl.Spec, env, testOperatorImage)
+			err := WithAccessCheck(&tmpl.ObjectMeta, &tmpl.Spec, env, testOperatorImage)
+			if err == nil {
+				t.Fatalf("want an error, got args %v", runnerContainer(t, tmpl.Spec).Args)
+			}
+			if !strings.Contains(err.Error(), "do not end with the wrapper's --exec-path and the extraArgs") {
+				t.Errorf("the error must say why: %v", err)
+			}
+			if strings.Contains(err.Error(), secretArg) || strings.Contains(err.Error(), "--some-flag") {
+				t.Errorf("the error must not include the runner's arguments: %v", err)
+			}
+		})
+	}
+}
+
+func TestWithAccessCheckReturnsNoErrorForTheArgsRunnerArgsBuilds(t *testing.T) {
+	for name, env := range map[string]*selfhostedv1alpha1.ClaudeEnvironment{
+		"protected fleet":              protectedFleet(),
+		"protected fleet with wrapper": withWrapper(protectedFleet()),
+		"protected pool":               protectedPool(),
+		"protected pool with wrapper":  withWrapper(protectedPool()),
+	} {
+		t.Run(name, func(t *testing.T) {
+			// checkedFleetPod and checkedPoolPod fail the test on an error.
+			var spec corev1.PodSpec
+			if env.Spec.OnDemand != nil {
+				_, spec = checkedPoolPod(t, env)
+			} else {
+				_, spec = checkedFleetPod(t, env)
+			}
+			want := append([]string{AccessCheckMountPath + "/" + AccessCheckName}, env.Spec.Runner.ExtraArgs...)
+			if args := runnerContainer(t, spec).Args; len(args) <= len(want) || !slices.Equal(args[len(args)-len(want):], want) {
+				t.Errorf("the check's path, then the extraArgs: %v", args)
+			}
 		})
 	}
 }
@@ -568,6 +656,56 @@ func TestRunnerServiceAccountAndItsNameAgree(t *testing.T) {
 		name := RunnerServiceAccountName(env)
 		if (created != nil) != (name == RunnerRBACName(env)) || (created != nil && created.Name != name) {
 			t.Errorf("template %q: the operator creates %v and the pods run as %q", sa, created, name)
+		}
+	}
+}
+
+func TestRunnerServiceAccountMountsNoTokenByItself(t *testing.T) {
+	sa := RunnerServiceAccount(protectedFleet())
+	if a := sa.AutomountServiceAccountToken; a == nil || *a {
+		t.Errorf("a pod that names the runner ServiceAccount must get no token unless it asks: %v", a)
+	}
+	// The pods the operator builds with it set the field themselves, so the
+	// ServiceAccount's setting does not change them.
+	both(t, func(t *testing.T, _ *selfhostedv1alpha1.ClaudeEnvironment, _ metav1.ObjectMeta, spec corev1.PodSpec) {
+		if spec.ServiceAccountName != sa.Name || spec.AutomountServiceAccountToken == nil {
+			t.Errorf("pod: service account %q, automount %v", spec.ServiceAccountName, spec.AutomountServiceAccountToken)
+		}
+	})
+}
+
+// probeTiming is the timing of a probe: initial delay, period, failure threshold.
+func probeTiming(p *corev1.Probe) [3]int32 {
+	return [3]int32{p.InitialDelaySeconds, p.PeriodSeconds, p.FailureThreshold}
+}
+
+func TestWithAccessCheckProbesAFleetRunnersReadinessSooner(t *testing.T) {
+	plain := runnerContainer(t, FixedDeployment(testEnv(), "hash", nil).Spec.Template.Spec)
+	_, spec := checkedFleetPod(t, protectedFleet())
+	c := runnerContainer(t, spec)
+	if got, want := probeTiming(c.ReadinessProbe), [3]int32{1, 2, 15}; got != want {
+		t.Errorf("readiness timing: got %v want %v", got, want)
+	}
+	// Only the timing changes: path, port, timeout and success threshold stay.
+	ready := c.ReadinessProbe.DeepCopy()
+	ready.InitialDelaySeconds, ready.PeriodSeconds, ready.FailureThreshold = plain.ReadinessProbe.InitialDelaySeconds, plain.ReadinessProbe.PeriodSeconds, plain.ReadinessProbe.FailureThreshold
+	if !reflect.DeepEqual(ready, plain.ReadinessProbe) {
+		t.Errorf("readiness probe: got %+v want %+v apart from its timing", c.ReadinessProbe, plain.ReadinessProbe)
+	}
+	if !reflect.DeepEqual(c.LivenessProbe, plain.LivenessProbe) {
+		t.Errorf("liveness probe: got %+v want %+v", c.LivenessProbe, plain.LivenessProbe)
+	}
+
+	// Every other runner pod keeps 5 and 10 and the default threshold.
+	unchanged := [3]int32{5, 10, 0}
+	_, standby := checkedPoolPod(t, protectedPool())
+	for name, s := range map[string]corev1.PodSpec{
+		"unprotected fleet": FixedDeployment(testEnv(), "hash", nil).Spec.Template.Spec,
+		"on-demand runner":  OnDemandRunnerPod(onDemandEnv(), testRunner(), "hash", nil).Spec,
+		"warm pool standby": standby,
+	} {
+		if got := probeTiming(runnerContainer(t, s).ReadinessProbe); got != unchanged {
+			t.Errorf("%s: readiness timing %v want %v", name, got, unchanged)
 		}
 	}
 }

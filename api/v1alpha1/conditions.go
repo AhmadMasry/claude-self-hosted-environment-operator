@@ -43,6 +43,10 @@ const (
 	ReasonAccessListAudited     = "AccessListAudited"
 	ReasonAccessListMissing     = "AccessListMissing"
 	ReasonAccessListInvalid     = "AccessListInvalid"
+	// ReasonWorkloadDeleteFailed reports an object the environment no longer
+	// needs that the operator could not delete; ReasonWorkloadApplyFailed
+	// reports one it could not apply.
+	ReasonWorkloadDeleteFailed = "WorkloadDeleteFailed"
 	// ReasonEnvironmentKeyShared degrades an environment with an access list
 	// whose environment key another environment in the namespace also uses.
 	ReasonEnvironmentKeyShared = "EnvironmentKeyShared"
@@ -90,6 +94,9 @@ const (
 	// ReasonUnauthorizedAudit is the event on a runner the access list would
 	// refuse, started because the mode is Audit.
 	ReasonUnauthorizedAudit = "UnauthorizedAudit"
+	// ReasonPodBuildFailed is the Warning event on a runner whose pod the
+	// operator could not build: a defect in the operator, retried with backoff.
+	ReasonPodBuildFailed = "PodBuildFailed"
 
 	LabelOrderID = "claude.cloudeng.ps/order-id"
 	// LabelRefusal marks the pod of a refused ClaudeRunner: it reports the
@@ -98,6 +105,8 @@ const (
 	// LabelAccessCheck marks a fixed-fleet or warm-pool runner pod that checks
 	// each session against the access list before Claude starts.
 	LabelAccessCheck = "claude.cloudeng.ps/access-check"
+	// LabelAccessCheckValue is the value of LabelAccessCheck on such a pod.
+	LabelAccessCheckValue = "true"
 	// AnnotationRefusalMessage carries the reason a refusal pod reports.
 	AnnotationRefusalMessage = "claude.cloudeng.ps/refusal-message"
 	LabelSessionID           = "claude.cloudeng.ps/session-id"

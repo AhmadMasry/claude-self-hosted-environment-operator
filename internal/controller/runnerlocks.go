@@ -18,6 +18,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	corev1 "k8s.io/api/core/v1"
@@ -35,14 +36,28 @@ import (
 )
 
 // runnerGone reports whether the runner that wrote lock has exited, from the
-// runner container's times, never from its state alone: it was started after
-// lock.Spec.CheckedAt, or it (or, while waiting, its last run) finished at or
-// after it. A status older than the lock, such as the back-off of a runner that
-// failed at start and has since taken a session, does not count. Both times
-// come from the node's clock with one-second precision. A missing time counts
-// as not gone: that only delays the replacement to the next status update,
-// while the check in the pod still holds it to one account, whereas a wrong
-// "gone" would interrupt a listed person's session.
+// runner container's times, never from its state alone. Both times come from
+// the node's clock with one-second precision. The runner is gone when:
+//   - it runs and was started after lock.Spec.CheckedAt, or its previous run
+//     (the last termination state) finished at or after it: a runner
+//     restarted within the lock's second, which the check in the pod already
+//     tells apart by the runner's start ticks;
+//   - it is terminated, and finished at or after it;
+//   - it waits, and its last run finished at or after it.
+//
+// A run that finished before the lock was written does not count, such as the
+// back-off of a runner that failed at start and has since taken a session. A
+// missing time counts as not gone: that only delays the replacement to the
+// next status update, while the check in the pod still holds it to one
+// account, whereas a wrong "gone" would interrupt a listed person's session.
+// The previous-run rule is wrong only for a lock written in the very second in
+// which the previous run ended, which needs the runner to restart, register,
+// take a session, clone and reach the check within that second, or when the
+// node's clock steps backwards between that end and the lock's write (an NTP
+// step, a VM resume): the pod is then replaced while the runner that wrote the
+// lock serves it. A clock set back after the lock was written hides a restart
+// from both rules instead; the check in the pod notices that and answers by the
+// times, so it does not hold sessions for a replacement that does not come.
 func runnerGone(pod *corev1.Pod, lock *selfhostedv1alpha1.ClaudeRunnerLock) bool {
 	checkedAt := lock.Spec.CheckedAt.Time
 	endedSince := func(t *corev1.ContainerStateTerminated) bool {
@@ -55,11 +70,39 @@ func runnerGone(pod *corev1.Pod, lock *selfhostedv1alpha1.ClaudeRunnerLock) bool
 		}
 		switch {
 		case cs.State.Running != nil:
-			return cs.State.Running.StartedAt.After(checkedAt)
+			return cs.State.Running.StartedAt.After(checkedAt) || endedSince(cs.LastTerminationState.Terminated)
 		case cs.State.Terminated != nil:
 			return endedSince(cs.State.Terminated)
 		default:
 			return endedSince(cs.LastTerminationState.Terminated)
+		}
+	}
+	return false
+}
+
+// runnerStoppable reports whether the runner container of pod would act on a
+// SIGTERM now, from its status: it runs and is ready, or it waits, so no
+// process runs. The runner is the first process of its container and installs
+// its SIGTERM handler when it registers, the moment its /healthz starts to
+// answer; the kernel drops a signal sent to a first process before that, and
+// a runner restarted after an exit would then stay registered, and could take
+// a queued session, for the pod's whole termination grace period. Readiness,
+// from the /healthz probe, says that the handler exists. A container that is
+// terminated now is about to be restarted by the kubelet, or held back, and
+// the next status update decides.
+func runnerStoppable(pod *corev1.Pod) bool {
+	for i := range pod.Status.ContainerStatuses {
+		cs := &pod.Status.ContainerStatuses[i]
+		if cs.Name != builders.RunnerContainerName {
+			continue
+		}
+		switch {
+		case cs.State.Running != nil:
+			return cs.Ready
+		case cs.State.Waiting != nil:
+			return true
+		default:
+			return false
 		}
 	}
 	return false
@@ -75,8 +118,13 @@ func runnerGone(pod *corev1.Pod, lock *selfhostedv1alpha1.ClaudeRunnerLock) bool
 // exited since its lock was written is replaced, and a pod whose lock records
 // a started session for an account the list now refuses is deleted. A pod with
 // a refusal lock is left until its runner exits: the runner reports the
-// refusal to the session first.
-func (r *ClaudeEnvironmentReconciler) reconcileLocks(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment, _ *statusPass) error {
+// refusal to the session first. A pod a ClaudeRunner controls is left to the
+// ClaudeRunner controller, and its lock is kept while the pod lives.
+//
+// A failure that concerns one lock or its pod does not hold back the others:
+// the pass goes on and returns every such failure, so it is retried. A failed
+// read of what all locks share (see sharedReadError) ends the pass at once.
+func (r *ClaudeEnvironmentReconciler) reconcileLocks(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment) error {
 	locks := &selfhostedv1alpha1.ClaudeRunnerLockList{}
 	if err := r.List(ctx, locks, client.InNamespace(env.Namespace),
 		client.MatchingLabels{selfhostedv1alpha1.LabelEnvironment: env.Name}); err != nil {
@@ -97,22 +145,26 @@ func (r *ClaudeEnvironmentReconciler) reconcileLocks(ctx context.Context, env *s
 		byUID[pods.Items[i].UID] = &pods.Items[i]
 	}
 	fleet := env.Spec.Fixed != nil && builders.RunsAccessCheck(env)
+	var errs []error
 	for i := range locks.Items {
 		lock := &locks.Items[i]
 		pod := byUID[types.UID(lock.Name)]
-		if pod == nil || pod.Name != lock.Spec.PodName {
-			if err := r.removeOrphanLock(ctx, lock); err != nil {
-				return err
-			}
+		var err error
+		switch {
+		case pod == nil || pod.Name != lock.Spec.PodName:
+			err = r.removeOrphanLock(ctx, lock)
+		case fleet && pod.DeletionTimestamp.IsZero() && !controlledByRunner(pod):
+			err = r.actOnFleetLock(ctx, env, pod, lock)
+		}
+		if err == nil {
 			continue
 		}
-		if fleet && pod.DeletionTimestamp.IsZero() {
-			if err := r.actOnFleetLock(ctx, env, pod, lock); err != nil {
-				return err
-			}
+		errs = append(errs, err)
+		if isSharedRead(err) {
+			break
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // removeUnlistedLocks removes the locks an environment without an access list
@@ -127,12 +179,13 @@ func (r *ClaudeEnvironmentReconciler) removeUnlistedLocks(ctx context.Context, e
 	if fresh.Spec.Authorization != nil {
 		return nil
 	}
+	var errs []error
 	for i := range locks {
 		if err := r.deleteLock(ctx, &locks[i], lockListRemoved); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 // removeOrphanLock removes a lock that matches no runner pod of the
@@ -174,14 +227,20 @@ func (r *ClaudeEnvironmentReconciler) deleteLock(ctx context.Context, lock *self
 }
 
 // actOnFleetLock replaces a fleet pod whose runner has exited since its lock
-// was written, and deletes one whose lock records a started session for an
-// account the list refuses now. Nothing here comes from the cache but the pod
-// and its lock (see confirmRefusal); the report is made only by the pass whose
-// delete succeeded.
+// was written, once the restarted runner can be stopped (see runnerStoppable),
+// and deletes one whose lock records a started session for an account the
+// list refuses now. Until the restarted runner can be stopped nothing is done:
+// its readiness change is a container-status change, which reconciles the
+// environment again. Nothing here comes from the cache but the pod and its
+// lock (see confirmRefusal); the report is made only by the pass whose delete
+// succeeded.
 func (r *ClaudeEnvironmentReconciler) actOnFleetLock(ctx context.Context, env *selfhostedv1alpha1.ClaudeEnvironment,
 	pod *corev1.Pod, lock *selfhostedv1alpha1.ClaudeRunnerLock) error {
 	log := logf.FromContext(ctx).WithValues("pod", pod.Name, "accountID", redact.String(lock.Spec.AccountID))
 	if runnerGone(pod, lock) {
+		if !runnerStoppable(pod) {
+			return nil
+		}
 		rep, err := r.replacementReport(ctx, env, pod, lock)
 		if err != nil {
 			return err
@@ -279,7 +338,8 @@ func (r *ClaudeEnvironmentReconciler) deleteRunnerPod(ctx context.Context, pod *
 	}
 }
 
-// sessionOf names the first session a lock records.
+// sessionOf names the first session a lock records, or "unknown" when it
+// records none.
 func sessionOf(lock *selfhostedv1alpha1.ClaudeRunnerLock) string {
 	if lock.Spec.SessionID == "" {
 		return "unknown"

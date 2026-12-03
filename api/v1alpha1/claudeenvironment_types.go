@@ -38,11 +38,17 @@ type ConfigMapRef struct {
 	Name string `json:"name"`
 }
 
-// ConfigMapKeyRef names a ConfigMap and a key within it.
+// ConfigMapKeyRef names a ConfigMap and a key within it. The rules are the
+// ones Kubernetes applies to a ConfigMap's name and keys, so that a reference
+// no ConfigMap could satisfy is refused when it is written.
 type ConfigMapKeyRef struct {
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:XValidation:rule="self.matches('^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$')",message="name must be a ConfigMap name: lower-case letters, digits, '-' and '.', each part between dots starting and ending with a letter or digit"
 	Name string `json:"name"`
 	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:XValidation:rule="self.matches('^[-._a-zA-Z0-9]+$') && self != '.' && !self.startsWith('..')",message="key must be a ConfigMap key: letters, digits, '-', '_' and '.'; it must not be '.' and must not start with '..'"
 	Key string `json:"key"`
 }
 
@@ -188,6 +194,13 @@ type FixedFleetSpec struct {
 	Replicas *int32 `json:"replicas,omitempty"`
 	// +optional
 	PersistentWorkspace *PersistentWorkspaceSpec `json:"persistentWorkspace,omitempty"`
+	// AccessCheckInstaller configures the install-access-check init container
+	// that a fleet with spec.authorization gets in every runner pod. Without
+	// spec.authorization the fleet's pods have no such container and the field
+	// has no effect. Setting or changing it changes the pod template, so the
+	// fleet's pods are replaced as for any other change to it.
+	// +optional
+	AccessCheckInstaller *HookInstallerSpec `json:"accessCheckInstaller,omitempty"`
 }
 
 // PersistentWorkspaceSpec switches the fleet to a StatefulSet with a PVC per runner.
@@ -240,15 +253,18 @@ type OrchestratorSpec struct {
 	// adds to the orchestrator pod. Its resources also apply to the
 	// install-refusal init container of a refusal pod and to the
 	// install-access-check init container of a warm pool's standby runner
-	// pods; a fixed fleet's install-access-check uses the defaults.
+	// pods. A fixed fleet sets its install-access-check through
+	// fixed.accessCheckInstaller.
 	// +optional
 	HookInstaller *HookInstallerSpec `json:"hookInstaller,omitempty"`
 }
 
-// HookInstallerSpec configures the install-hook init container, which copies
-// the spawn-runner hook from the operator image and exits. A refusal pod's
-// install-refusal init container, which copies the same binary, uses the same
-// resources.
+// HookInstallerSpec configures an init container that copies a binary from
+// the operator image and exits. Under onDemand.orchestrator.hookInstaller it
+// governs the orchestrator pod's install-hook, a refusal pod's
+// install-refusal and a warm pool's standby runners' install-access-check;
+// under fixed.accessCheckInstaller it governs a fixed fleet's
+// install-access-check.
 type HookInstallerSpec struct {
 	// Resources replaces the operator's defaults (requests 10m CPU and 16Mi
 	// memory, limits 50m and 32Mi), for example to satisfy a namespace
@@ -409,12 +425,23 @@ type ClaudeEnvironmentStatus struct {
 // +kubebuilder:printcolumn:name="Replicas",type=integer,JSONPath=`.status.fixed.readyReplicas`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
-// ClaudeEnvironment is the Schema for the claudeenvironments API.
+// ClaudeEnvironment is the Schema for the claudeenvironments API. Its name is
+// at most 63 characters, the longest label value, because every object the
+// operator creates carries it in the label claude.cloudeng.ps/environment; with
+// fixed.persistentWorkspace it is at most 45, because Kubernetes labels each
+// pod of the StatefulSet <name>-runner with <name>-runner-<revision hash>, and
+// the hash has up to 10 characters. With fixed.persistentWorkspace it has no
+// dot either, because Kubernetes refuses a dot in a StatefulSet's name: its
+// pods take their host names from it.
+// +kubebuilder:validation:XValidation:rule="size(self.metadata.name) <= 63",message="metadata.name must be at most 63 characters: the operator labels every object it creates with claude.cloudeng.ps/environment=<name>, and a label value is at most 63 characters"
+// +kubebuilder:validation:XValidation:rule="!has(self.spec) || !has(self.spec.fixed) || !has(self.spec.fixed.persistentWorkspace) || size(self.metadata.name) <= 45",message="metadata.name must be at most 45 characters with fixed.persistentWorkspace: the operator names the StatefulSet <name>-runner, and Kubernetes labels its pods with <name>-runner-<revision hash of up to 10 characters>, which must fit in 63 characters"
+// +kubebuilder:validation:XValidation:rule="!has(self.spec) || !has(self.spec.fixed) || !has(self.spec.fixed.persistentWorkspace) || !self.metadata.name.contains('.')",message="metadata.name must not contain a dot with fixed.persistentWorkspace: the operator names the StatefulSet <name>-runner, and Kubernetes refuses a dot in a StatefulSet's name because its pods take their host names from it"
 type ClaudeEnvironment struct {
 	metav1.TypeMeta   `json:",inline"`
 	metav1.ObjectMeta `json:"metadata,omitempty"`
-	Spec              ClaudeEnvironmentSpec   `json:"spec,omitempty"`
-	Status            ClaudeEnvironmentStatus `json:"status,omitempty"`
+	// +required
+	Spec   ClaudeEnvironmentSpec   `json:"spec"`
+	Status ClaudeEnvironmentStatus `json:"status,omitempty"`
 }
 
 // +kubebuilder:object:root=true

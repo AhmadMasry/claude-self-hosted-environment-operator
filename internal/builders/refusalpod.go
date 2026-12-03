@@ -98,22 +98,14 @@ func RefusalRunnerPod(env *selfhostedv1alpha1.ClaudeEnvironment, runner *selfhos
 
 	// The installer comes from the operator's image, which the orchestrator
 	// pulls with its own pull secrets: the refusal pod gets those too.
-	var installer *selfhostedv1alpha1.HookInstallerSpec
-	if env.Spec.OnDemand != nil {
-		installer = env.Spec.OnDemand.Orchestrator.HookInstaller
-		for _, ref := range env.Spec.OnDemand.Orchestrator.PodTemplate.ImagePullSecrets {
-			if !slices.Contains(pod.Spec.ImagePullSecrets, ref) {
-				pod.Spec.ImagePullSecrets = append(pod.Spec.ImagePullSecrets, ref)
-			}
-		}
-	}
+	resources := orchestratorInstaller(env, &pod.Spec)
 	pod.Spec.InitContainers = append([]corev1.Container{{
 		Name:            RefusalInitContainerName,
 		Image:           hookImage,
 		Command:         []string{HookBinaryPath},
 		Args:            []string{"--install-refusal", RefusalInstallDir, message},
 		VolumeMounts:    []corev1.VolumeMount{{Name: volRefusal, MountPath: RefusalInstallDir}},
-		Resources:       hookInstallerResources(installer),
+		Resources:       resources,
 		SecurityContext: restrictedContainerSecurityContext(),
 	}}, pod.Spec.InitContainers...)
 

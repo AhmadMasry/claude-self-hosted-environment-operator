@@ -18,8 +18,12 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/netip"
+	"reflect"
+	"strings"
+	"testing"
 	"time"
 
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -34,10 +38,16 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	selfhostedv1alpha1 "github.com/AhmadMasry/claude-self-hosted-environment-operator/api/v1alpha1"
 	"github.com/AhmadMasry/claude-self-hosted-environment-operator/internal/builders"
@@ -277,6 +287,95 @@ var _ = Describe("ClaudeEnvironment fixed mode", func() {
 			corev1.VolumeMount{Name: hostConfigVolume, MountPath: builders.HostConfigMountPath + "/" + settingsKey, SubPath: settingsKey, ReadOnly: true},
 		))
 		Expect(dep.Spec.Template.Spec.Containers[0].VolumeMounts).NotTo(ContainElement(HaveField("MountPath", builders.HostConfigMountPath)))
+	})
+
+	namesNoServiceAccount := And(HaveField("Spec.ServiceAccountName", BeEmpty()), HaveField("Spec.DeprecatedServiceAccount", BeEmpty()))
+
+	It("removes the pod template's ServiceAccount from the fleet when the environment no longer names it", func() {
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, envSecret(ns, "environment-secret"))).To(Succeed())
+		env := fixedEnv(ns)
+		sa := "fleet-sa"
+		env.Spec.Runner.PodTemplate.ServiceAccountName = sa
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		key := client.ObjectKeyFromObject(env)
+		Eventually(fleetTemplate(ctx, ns), timeout, interval).Should(HaveField("Spec.ServiceAccountName", sa))
+
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) { e.Spec.Runner.PodTemplate.ServiceAccountName = "" })
+		Eventually(fleetTemplate(ctx, ns), timeout, interval).Should(namesNoServiceAccount)
+	})
+
+	It("clears the ServiceAccount an earlier version left in the fleet's pod template", func() {
+		ns := newNamespace(ctx)
+		env := fixedEnv(ns)
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		key := client.ObjectKeyFromObject(env)
+		By("holding the operator back from the workload until the leftover is in place")
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionSecretFound), timeout, interval).Should(
+			haveReason(metav1.ConditionFalse, selfhostedv1alpha1.ReasonSecretMissing))
+
+		By("applying the fleet as earlier versions did: the name with a ServiceAccount, then without, never the alias")
+		oldApply := func(sa string) *appsv1.Deployment {
+			old := env.DeepCopy()
+			old.Spec.Runner.PodTemplate.ServiceAccountName = sa
+			dep := builders.FixedDeployment(old, "old", nil)
+			dep.Spec.Template.Spec.DeprecatedServiceAccount = "" //nolint:staticcheck // the earlier versions left it unset
+			ExpectWithOffset(1, controllerutil.SetControllerReference(env, dep, k8sClient.Scheme())).To(Succeed())
+			//nolint:staticcheck // typed-object server-side apply, as the operator does
+			ExpectWithOffset(1, k8sClient.Patch(ctx, dep, client.Apply, client.ForceOwnership,
+				client.FieldOwner(selfhostedv1alpha1.FieldOwner))).To(Succeed())
+			return dep
+		}
+		sa := "fleet-sa"
+		oldApply(sa)
+		left := oldApply("")
+		Expect(left.Spec.Template.Spec).To(And(HaveField("ServiceAccountName", sa), HaveField("DeprecatedServiceAccount", sa)),
+			"the alias the API server filled in survives the apply and is read back as the name")
+
+		Expect(k8sClient.Create(ctx, envSecret(ns, "environment-secret"))).To(Succeed())
+		Eventually(fleetTemplate(ctx, ns), timeout, interval).Should(And(namesNoServiceAccount,
+			HaveField("Annotations", HaveKeyWithValue(selfhostedv1alpha1.AnnotationConfigHash, Not(Equal("old"))))))
+		Consistently(fleetTemplate(ctx, ns), "2s", interval).Should(namesNoServiceAccount)
+	})
+
+	It("keeps a ServiceAccount another field manager set on a fleet whose environment names none", func() {
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, envSecret(ns, "environment-secret"))).To(Succeed())
+		env := fixedEnv(ns)
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		key := client.ObjectKeyFromObject(env)
+		Eventually(fleetTemplate(ctx, ns), timeout, interval).Should(namesNoServiceAccount)
+
+		By("setting the name as kubectl set serviceaccount would")
+		dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: runnerName, Namespace: ns}}
+		Expect(k8sClient.Patch(ctx, dep, client.RawPatch(types.StrategicMergePatchType,
+			[]byte(`{"spec":{"template":{"spec":{"serviceAccountName":"team-sa"}}}}`)), client.FieldOwner("kubectl-set"))).To(Succeed())
+		generation := dep.Generation
+
+		for _, pass := range []string{"1", "2"} {
+			poke(ctx, key, pass)
+			Consistently(fleetTemplate(ctx, ns), "2s", interval).Should(HaveField("Spec.ServiceAccountName", "team-sa"))
+		}
+		Expect(fleetGeneration(ctx, ns)()).To(Equal(generation))
+	})
+
+	It("removes a ServiceAccount the operator's own field manager set by an update on a fleet whose environment names none", func() {
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, envSecret(ns, "environment-secret"))).To(Succeed())
+		env := fixedEnv(ns)
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		key := client.ObjectKeyFromObject(env)
+		Eventually(fleetTemplate(ctx, ns), timeout, interval).Should(namesNoServiceAccount)
+
+		By("setting the name by an update under the operator's own manager name")
+		dep := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: runnerName, Namespace: ns}}
+		Expect(k8sClient.Patch(ctx, dep, client.RawPatch(types.StrategicMergePatchType,
+			[]byte(`{"spec":{"template":{"spec":{"serviceAccountName":"team-sa"}}}}`)),
+			client.FieldOwner(selfhostedv1alpha1.FieldOwner))).To(Succeed())
+		Expect(dep.Spec.Template.Spec.ServiceAccountName).To(Equal("team-sa"))
+
+		poke(ctx, key, "1")
+		Eventually(fleetTemplate(ctx, ns), timeout, interval).Should(namesNoServiceAccount)
 	})
 
 	It("keeps a user grace period that is too short and flags it as Degraded", func() {
@@ -539,7 +638,7 @@ var _ = Describe("ClaudeEnvironment fixed mode", func() {
 		}, timeout, interval).Should(Succeed())
 	})
 
-	It("reports a NetworkPolicy delete failure as WorkloadApplyFailed", func() {
+	It("reports a NetworkPolicy delete failure as WorkloadDeleteFailed", func() {
 		ns := newNamespace(ctx)
 		Expect(k8sClient.Create(ctx, envSecret(ns, "environment-secret"))).To(Succeed())
 		env := fixedEnv(ns)
@@ -562,7 +661,8 @@ var _ = Describe("ClaudeEnvironment fixed mode", func() {
 			c, err := condition(ctx, key, selfhostedv1alpha1.ConditionFleetAvailable)()
 			g.Expect(err).NotTo(HaveOccurred())
 			g.Expect(c.Status).To(Equal(metav1.ConditionFalse))
-			g.Expect(c.Reason).To(Equal(selfhostedv1alpha1.ReasonWorkloadApplyFailed))
+			g.Expect(c.Reason).To(Equal(selfhostedv1alpha1.ReasonWorkloadDeleteFailed))
+			g.Expect(c.Message).To(HavePrefix("could not delete NetworkPolicy"))
 			g.Expect(c.Message).To(ContainSubstring("injected NetworkPolicy delete failure"))
 		}, timeout, interval).Should(Succeed())
 		Expect(k8sClient.Get(ctx, npKey, &networkingv1.NetworkPolicy{})).To(Succeed())
@@ -601,6 +701,171 @@ var _ = Describe("ClaudeEnvironment fixed mode", func() {
 })
 
 func mustQuantity(s string) resource.Quantity { return resource.MustParse(s) }
+
+func TestDeleteFailureIsReported(t *testing.T) {
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, rbacv1.AddToScheme, networkingv1.AddToScheme, selfhostedv1alpha1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The environment has neither an access list nor a network policy, so its
+	// runner Role and egress NetworkPolicy are no longer needed; deleting them fails.
+	env := fixedEnv("delete-fails")
+	env.UID = "00000000-0000-4000-8000-0000000000ee"
+	cases := []struct {
+		obj       client.Object
+		reconcile func(*ClaudeEnvironmentReconciler, *selfhostedv1alpha1.ClaudeEnvironment, *statusPass) error
+	}{
+		{&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: builders.RunnerRBACName(env), Namespace: env.Namespace}},
+			func(r *ClaudeEnvironmentReconciler, e *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass) error {
+				return r.reconcileRunnerRBAC(context.Background(), e, pass)
+			}},
+		{&networkingv1.NetworkPolicy{ObjectMeta: metav1.ObjectMeta{Name: builders.EnvironmentNetworkPolicy(env).Name, Namespace: env.Namespace}},
+			func(r *ClaudeEnvironmentReconciler, e *selfhostedv1alpha1.ClaudeEnvironment, pass *statusPass) error {
+				return r.reconcileNetworkPolicy(context.Background(), e, pass)
+			}},
+	}
+	for _, tc := range cases {
+		kind := reflect.TypeOf(tc.obj).Elem().Name()
+		t.Run(kind, func(t *testing.T) {
+			if err := controllerutil.SetControllerReference(env, tc.obj, scheme); err != nil {
+				t.Fatal(err)
+			}
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(env.DeepCopy(), tc.obj).WithInterceptorFuncs(interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if reflect.TypeOf(obj) == reflect.TypeOf(tc.obj) && obj.GetName() == tc.obj.GetName() {
+						return apierrors.NewForbidden(schema.GroupResource{}, obj.GetName(), errors.New("injected"))
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+			}).Build()
+			rec := record.NewFakeRecorder(10)
+			r := &ClaudeEnvironmentReconciler{Client: c, Reader: c, Scheme: scheme, Recorder: rec}
+			e := env.DeepCopy()
+			pass := newStatusPass(e)
+
+			if err := tc.reconcile(r, e, pass); !apierrors.IsForbidden(err) {
+				t.Fatalf("reconcile = %v, want the failed delete", err)
+			}
+			want := "could not delete " + kind + " (Forbidden)"
+			if c := meta.FindStatusCondition(e.Status.Conditions, selfhostedv1alpha1.ConditionFleetAvailable); c == nil ||
+				c.Status != metav1.ConditionFalse || c.Reason != selfhostedv1alpha1.ReasonWorkloadDeleteFailed || !strings.HasPrefix(c.Message, want) {
+				t.Errorf("FleetAvailable = %+v, want False, reason %s, with a message that starts %q", c, selfhostedv1alpha1.ReasonWorkloadDeleteFailed, want)
+			}
+			close(rec.Events)
+			var events []string
+			for ev := range rec.Events {
+				events = append(events, ev)
+			}
+			if len(events) != 1 || !strings.HasPrefix(events[0], corev1.EventTypeWarning+" "+selfhostedv1alpha1.ReasonWorkloadDeleteFailed+" "+want) {
+				t.Errorf("events = %q, want one Warning that names the %s", events, kind)
+			}
+		})
+	}
+}
+
+// A protected fleet without the operator's image reconciles its runner RBAC
+// before it reports HookImageUnset, so a failed apply is what FleetAvailable
+// shows, and the image is reported only once the RBAC is in place.
+func TestHookImageUnsetComesAfterTheRunnerRBAC(t *testing.T) {
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, appsv1.AddToScheme, rbacv1.AddToScheme, selfhostedv1alpha1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := context.Background()
+	env := protectedFleet("hook-unset-rbac")
+	env.UID = "00000000-0000-4000-8000-0000000000ef"
+	failing := true
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(env.DeepCopy()).WithInterceptorFuncs(interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if _, ok := obj.(*corev1.ServiceAccount); ok && failing {
+				return apierrors.NewForbidden(schema.GroupResource{Resource: "serviceaccounts"}, obj.GetName(), errors.New("injected"))
+			}
+			return c.Patch(ctx, obj, patch, opts...)
+		},
+	}).Build()
+	r := &ClaudeEnvironmentReconciler{Client: c, Reader: c, Scheme: scheme, Recorder: record.NewFakeRecorder(10)}
+	reasons := func(pass *statusPass) []string {
+		out := make([]string, 0, len(pass.events))
+		for _, ev := range pass.events {
+			out = append(out, ev.reason)
+		}
+		return out
+	}
+
+	e := env.DeepCopy()
+	pass := newStatusPass(e)
+	if _, err := r.reconcileFixed(ctx, e, pass, nil, nil); !apierrors.IsForbidden(err) {
+		t.Fatalf("reconcileFixed = %v, want the failed apply", err)
+	}
+	if got := meta.FindStatusCondition(e.Status.Conditions, selfhostedv1alpha1.ConditionFleetAvailable); got == nil ||
+		got.Reason != selfhostedv1alpha1.ReasonWorkloadApplyFailed || !strings.HasPrefix(got.Message, "could not apply ServiceAccount") {
+		t.Errorf("FleetAvailable = %+v, want WorkloadApplyFailed for the ServiceAccount", got)
+	}
+	if got := reasons(pass); len(got) != 0 {
+		t.Errorf("queued events %q on a pass whose RBAC failed, want none", got)
+	}
+
+	failing = false
+	e = env.DeepCopy()
+	pass = newStatusPass(e)
+	if _, err := r.reconcileFixed(ctx, e, pass, nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := meta.FindStatusCondition(e.Status.Conditions, selfhostedv1alpha1.ConditionFleetAvailable); got == nil ||
+		got.Reason != selfhostedv1alpha1.ReasonHookImageUnset {
+		t.Errorf("FleetAvailable = %+v, want HookImageUnset", got)
+	}
+	if got := reasons(pass); len(got) != 1 || got[0] != selfhostedv1alpha1.ReasonHookImageUnset {
+		t.Errorf("queued events %q, want one HookImageUnset", got)
+	}
+	key := types.NamespacedName{Name: builders.RunnerRBACName(env), Namespace: env.Namespace}
+	for _, obj := range []client.Object{&corev1.ServiceAccount{}, &rbacv1.Role{}, &rbacv1.RoleBinding{}} {
+		if err := c.Get(ctx, key, obj); err != nil {
+			t.Errorf("runner %T: %v", obj, err)
+		}
+	}
+}
+
+func TestTemplateServiceAccountOwned(t *testing.T) {
+	entry := func(manager string, op metav1.ManagedFieldsOperationType, fields string) metav1.ManagedFieldsEntry {
+		return metav1.ManagedFieldsEntry{Manager: manager, Operation: op, FieldsType: "FieldsV1",
+			FieldsV1: metav1.NewFieldsV1(fields)}
+	}
+	const owns = `{"f:spec":{"f:template":{"f:spec":{"f:serviceAccountName":{}}}}}`
+	const ownsAlias = `{"f:spec":{"f:template":{"f:spec":{"f:serviceAccount":{}}}}}`
+	const other = `{"f:spec":{"f:template":{"f:spec":{"f:containers":{}}}}}`
+	cases := []struct {
+		name    string
+		entries []metav1.ManagedFieldsEntry
+		want    bool
+	}{
+		{"no entries", nil, false},
+		{"another manager owns the name", []metav1.ManagedFieldsEntry{entry("kubectl-set", metav1.ManagedFieldsOperationUpdate, owns)}, true},
+		{"another manager owns the alias", []metav1.ManagedFieldsEntry{entry("kubectl-set", metav1.ManagedFieldsOperationUpdate, ownsAlias)}, true},
+		{"another manager owns other fields", []metav1.ManagedFieldsEntry{entry("kubectl-set", metav1.ManagedFieldsOperationUpdate, other)}, false},
+		{"the operator owns the name by an update", []metav1.ManagedFieldsEntry{
+			entry(selfhostedv1alpha1.FieldOwner, metav1.ManagedFieldsOperationUpdate, owns)}, false},
+		{"the operator owns the name by an apply", []metav1.ManagedFieldsEntry{
+			entry(selfhostedv1alpha1.FieldOwner, metav1.ManagedFieldsOperationApply, owns)}, false},
+		{"the operator and another manager own the name", []metav1.ManagedFieldsEntry{
+			entry(selfhostedv1alpha1.FieldOwner, metav1.ManagedFieldsOperationUpdate, owns),
+			entry("kubectl-set", metav1.ManagedFieldsOperationUpdate, owns)}, true},
+		{"another manager's entry cannot be read", []metav1.ManagedFieldsEntry{entry("kubectl-set", metav1.ManagedFieldsOperationUpdate, `{`)}, true},
+		{"the operator's own entry cannot be read", []metav1.ManagedFieldsEntry{
+			entry(selfhostedv1alpha1.FieldOwner, metav1.ManagedFieldsOperationUpdate, `{`)}, false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := templateServiceAccountOwned(tc.entries); got != tc.want {
+				t.Errorf("templateServiceAccountOwned = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
 
 // protectedFleet is a fixed fleet of two runners with an access list in
 // Enforce mode.
@@ -702,6 +967,25 @@ var _ = Describe("ClaudeEnvironment protected fixed fleet", func() {
 		Expect(binding.Subjects).To(Equal([]rbacv1.Subject{{Kind: rbacv1.ServiceAccountKind, Name: om.Name, Namespace: env.Namespace}}))
 	})
 
+	It("gives the access-check installer the resources fixed.accessCheckInstaller sets", func() {
+		env := protectedFleet(newNamespace(ctx))
+		want := corev1.ResourceRequirements{
+			Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m"), corev1.ResourceMemory: resource.MustParse("64Mi")},
+			Limits:   corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("64Mi")},
+		}
+		env.Spec.Fixed.AccessCheckInstaller = &selfhostedv1alpha1.HookInstallerSpec{Resources: want}
+		start(env)
+
+		tpl, err := fleetTemplate(ctx, env.Namespace)()
+		Expect(err).NotTo(HaveOccurred())
+		Expect(tpl.Spec.InitContainers[0].Name).To(Equal(builders.AccessCheckInitContainerName))
+		got := tpl.Spec.InitContainers[0].Resources
+		Expect(got.Requests.Cpu().Equal(want.Requests[corev1.ResourceCPU])).To(BeTrue(), "requests: %v", got.Requests)
+		Expect(got.Requests.Memory().Equal(want.Requests[corev1.ResourceMemory])).To(BeTrue(), "requests: %v", got.Requests)
+		Expect(got.Limits).To(HaveLen(1))
+		Expect(got.Limits.Memory().Equal(want.Limits[corev1.ResourceMemory])).To(BeTrue(), "limits: %v", got.Limits)
+	})
+
 	It("does not start a protected fleet without a hook image", func() {
 		envReconciler.SetHookImage("")
 		DeferCleanup(func() { envReconciler.SetHookImage(testHookImage) })
@@ -719,6 +1003,31 @@ var _ = Describe("ClaudeEnvironment protected fixed fleet", func() {
 		Consistently(func() bool {
 			return apierrors.IsNotFound(k8sClient.Get(ctx, types.NamespacedName{Name: runnerName, Namespace: ns}, &appsv1.Deployment{}))
 		}, 2*time.Second, interval).Should(BeTrue())
+	})
+
+	It("keeps the runner RBAC and the AccessRestricted text right without a hook image", func() {
+		env := protectedFleet(newNamespace(ctx))
+		key := start(env)
+		rbacKey := types.NamespacedName{Name: builders.RunnerRBACName(env), Namespace: env.Namespace}
+		Expect(k8sClient.Get(ctx, rbacKey, &corev1.ServiceAccount{})).To(Succeed())
+
+		envReconciler.SetHookImage("")
+		DeferCleanup(func() { envReconciler.SetHookImage(testHookImage) })
+		poke(ctx, key, "unset")
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionFleetAvailable), timeout, interval).Should(
+			haveReason(metav1.ConditionFalse, selfhostedv1alpha1.ReasonHookImageUnset))
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), timeout, interval).Should(And(
+			haveReason(metav1.ConditionTrue, selfhostedv1alpha1.ReasonAccessListEnforced),
+			HaveField("Message", HaveSuffix("; no new pod starts with the check until the operator's hook image is set"))))
+
+		By("removing the operator's ServiceAccount once the pod template names its own")
+		const teamSA = "fleet-team-sa"
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) { e.Spec.Runner.PodTemplate.ServiceAccountName = teamSA })
+		Eventually(func() bool { return apierrors.IsNotFound(k8sClient.Get(ctx, rbacKey, &corev1.ServiceAccount{})) }, timeout, interval).Should(BeTrue())
+		Eventually(func() ([]rbacv1.Subject, error) {
+			got := &rbacv1.RoleBinding{}
+			return got.Subjects, k8sClient.Get(ctx, rbacKey, got)
+		}, timeout, interval).Should(ConsistOf(rbacv1.Subject{Kind: rbacv1.ServiceAccountKind, Name: teamSA, Namespace: env.Namespace}))
 	})
 
 	It("removes a running fleet when a list is added and there is no hook image", func() {
@@ -842,6 +1151,18 @@ var _ = Describe("ClaudeEnvironment protected fixed fleet", func() {
 			HaveField("Message", HaveSuffix("; the check runs in the runner pods"))))
 	})
 
+	It("does not count a ClaudeRunner's pod left from a warm pool as a pod without the check", func() {
+		env := protectedFleet(newNamespace(ctx))
+		key := start(env)
+		fleetPod(ctx, env, "platform-runner-checked", true)
+		leftoverStandbyPod(ctx, env, "platform-standby-a", false)
+		poke(ctx, key, "1")
+		enforced := And(haveReason(metav1.ConditionTrue, selfhostedv1alpha1.ReasonAccessListEnforced),
+			HaveField("Message", HaveSuffix("; the check runs in the runner pods")))
+		Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), timeout, interval).Should(enforced)
+		Consistently(condition(ctx, key, selfhostedv1alpha1.ConditionAccessRestricted), 2*time.Second, interval).Should(enforced)
+	})
+
 	It("does not say refusals are shown in the session on a fixed fleet", func() {
 		env := protectedFleet(newNamespace(ctx))
 		env.Spec.Authorization.Refusal = selfhostedv1alpha1.RefusalInSession
@@ -868,7 +1189,9 @@ var _ = Describe("ClaudeEnvironment protected fixed fleet", func() {
 
 		By("reporting True once the pods run the check with the current mode")
 		Eventually(fleetTemplate(ctx, env.Namespace), timeout, interval).Should(
-			HaveField("Spec.InitContainers", ContainElement(HaveField("Args", ContainElement(Not(ContainSubstring(`"audit":true`)))))))
+			HaveField("Spec.InitContainers", ContainElement(And(
+				HaveField("Name", builders.AccessCheckInitContainerName),
+				HaveField("Args", Not(ContainElement(ContainSubstring(`"audit":true`))))))))
 		Expect(k8sClient.Delete(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "platform-runner-audit", Namespace: env.Namespace}})).To(Succeed())
 		fleetPod(ctx, env, "platform-runner-enforce", true)
 		poke(ctx, key, "1")
@@ -937,6 +1260,22 @@ var _ = Describe("ClaudeEnvironment protected fixed fleet", func() {
 			haveReason(metav1.ConditionTrue, bypassed),
 			HaveField("Message", And(ContainSubstring("SELF_HOSTED_RUNNER_EXEC_PATH"), ContainSubstring("ignored"),
 				ContainSubstring("runner.wrapperScript")))))
+	})
+
+	It("degrades with AccessCheckBypassed for a command lifecycle hook on a warm pool", func() {
+		// The lifecycle-hooks key the runner ignores once --exec-path is set.
+		const commandHook = "command"
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, envSecret(ns, "environment-secret"))).To(Succeed())
+		Expect(k8sClient.Create(ctx, accessList(ns, alice))).To(Succeed())
+		Expect(k8sClient.Create(ctx, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: hooksName, Namespace: ns},
+			Data: map[string]string{commandHook: "#!/bin/sh\nexec \"$@\"\n"}})).To(Succeed())
+		env := protectedPool(ns)
+		env.Spec.Runner.LifecycleHooks = &selfhostedv1alpha1.ConfigMapRef{Name: hooksName}
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		Eventually(condition(ctx, client.ObjectKeyFromObject(env), selfhostedv1alpha1.ConditionDegraded), timeout, interval).Should(And(
+			haveReason(metav1.ConditionTrue, bypassed),
+			HaveField("Message", And(ContainSubstring("ignored"), ContainSubstring("runner.wrapperScript")))))
 	})
 
 	It("reports neither on an on-demand environment without a pool", func() {

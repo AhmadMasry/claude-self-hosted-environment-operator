@@ -20,12 +20,19 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
+	apimeta "k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/version"
+	"k8s.io/client-go/discovery"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -57,16 +64,40 @@ func withOnDemandAccessList(e *selfhostedv1alpha1.ClaudeEnvironment) {
 		ConfigMapKeyRef: selfhostedv1alpha1.ConfigMapKeyRef{Name: "allowed", Key: "accounts"}}}
 }
 
+const (
+	accessListRefPath    = "spec.authorization.allowedAccountsFrom.configMapKeyRef"
+	wrapperRefPath       = "spec.runner.wrapperScript"
+	wrapperName          = "wrapper"
+	wrapperKey           = "wrap.sh"
+	configMapNameMessage = "name must be a ConfigMap name: lower-case letters, digits, '-' and '.', " +
+		"each part between dots starting and ending with a letter or digit"
+	configMapKeyMessage = "key must be a ConfigMap key: letters, digits, '-', '_' and '.'; it must not be '.' and must not start with '..'"
+)
+
+// withConfigMapRefs gives e, a fixed fleet, an access list in ConfigMap name
+// under key.
+func withConfigMapRefs(e *selfhostedv1alpha1.ClaudeEnvironment, name, key string) {
+	e.Spec.Authorization = &selfhostedv1alpha1.AuthorizationSpec{AllowedAccountsFrom: selfhostedv1alpha1.AccountListSource{
+		ConfigMapKeyRef: selfhostedv1alpha1.ConfigMapKeyRef{Name: name, Key: key}}}
+}
+
 var _ = Describe("ClaudeEnvironment CEL validation", func() {
 	ctx := context.Background()
 
 	DescribeTable("rejects invalid specs",
-		func(mutate func(*selfhostedv1alpha1.ClaudeEnvironment), substr string) {
+		func(mutate func(*selfhostedv1alpha1.ClaudeEnvironment), substrs ...string) {
 			env := baseEnv("invalid")
 			mutate(env)
 			err := k8sClient.Create(ctx, env)
+			if err == nil {
+				// Every entry uses the name "invalid": remove an object accepted
+				// by mistake so that it does not fail the entries after this one.
+				Expect(k8sClient.Delete(ctx, env)).To(Succeed())
+			}
 			Expect(err).To(HaveOccurred())
-			Expect(err.Error()).To(ContainSubstring(substr))
+			for _, substr := range substrs {
+				Expect(err.Error()).To(ContainSubstring(substr))
+			}
 		},
 		Entry("both modes", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
 			e.Spec.OnDemand = &selfhostedv1alpha1.OnDemandSpec{}
@@ -173,6 +204,27 @@ var _ = Describe("ClaudeEnvironment CEL validation", func() {
 			e.Spec.Authorization = accessListSpec(selfhostedv1alpha1.AuthorizationEnforce)
 			e.Spec.Authorization.AllowedAccountsFrom.ConfigMapKeyRef.Name = ""
 		}, "spec.authorization.allowedAccountsFrom.configMapKeyRef.name"),
+		Entry("access list ConfigMap name of one space", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			withConfigMapRefs(e, " ", "accounts")
+		}, accessListRefPath+".name", configMapNameMessage),
+		Entry("access list ConfigMap name with an inner space", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			withConfigMapRefs(e, "platform access", "accounts")
+		}, accessListRefPath+".name", configMapNameMessage),
+		Entry("wrapper script ConfigMap name in upper case", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Runner.WrapperScript = &selfhostedv1alpha1.ConfigMapKeyRef{Name: "Platform-Access", Key: wrapperKey}
+		}, wrapperRefPath+".name", configMapNameMessage),
+		Entry("access list ConfigMap name over 253 characters", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			withConfigMapRefs(e, strings.Repeat("a", 254), "accounts")
+		}, accessListRefPath+".name", "Too long", "253"),
+		Entry("wrapper script key of one space", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Runner.WrapperScript = &selfhostedv1alpha1.ConfigMapKeyRef{Name: wrapperName, Key: " "}
+		}, wrapperRefPath+".key", configMapKeyMessage),
+		Entry("access list key with an inner space", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			withConfigMapRefs(e, "platform-access", "my key")
+		}, accessListRefPath+".key", configMapKeyMessage),
+		Entry("wrapper script key starting with two dots", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Runner.WrapperScript = &selfhostedv1alpha1.ConfigMapKeyRef{Name: wrapperName, Key: ".." + wrapperKey}
+		}, wrapperRefPath+".key", configMapKeyMessage),
 		Entry("access list with settings.lockToAccount", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
 			withOnDemandAccessList(e)
 			e.Spec.Runner.Settings.LockToAccount = exampleLockAccount
@@ -220,6 +272,159 @@ var _ = Describe("ClaudeEnvironment CEL validation", func() {
 		}
 	})
 
+	It("refuses an object without a spec with the API server's own message", func() {
+		obj := &unstructured.Unstructured{}
+		obj.SetGroupVersionKind(selfhostedv1alpha1.GroupVersion.WithKind("ClaudeEnvironment"))
+		// Longer than 45 and with a dot: were the name rules evaluated, the guards of the
+		// persistentWorkspace rules would keep them from failing on the missing spec.
+		obj.SetName("team." + nameOfLength(maxStatefulEnvName+1))
+		obj.SetNamespace("default")
+		err := k8sClient.Create(ctx, obj)
+		if err == nil {
+			DeferCleanup(func() { _ = k8sClient.Delete(ctx, obj) })
+		}
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(ContainSubstring("spec: Required value"))
+		Expect(err.Error()).NotTo(ContainSubstring("no such key"))
+	})
+
+	It("handles an environment stored with a ConfigMap reference the new rules refuse", func() {
+		// Store the environment as an earlier CRD would have: without the rules on
+		// the access list's ConfigMap name and the wrapper script's key.
+		crdKey := types.NamespacedName{Name: "claudeenvironments." + selfhostedv1alpha1.GroupVersion.Group}
+		crdKind := schema.GroupVersionKind{Group: "apiextensions.k8s.io", Version: "v1", Kind: "CustomResourceDefinition"}
+		fields := [][]string{
+			strings.Split(accessListRefPath+".name", "."),
+			strings.Split(wrapperRefPath+".key", "."),
+		}
+		// setRules sets the x-kubernetes-validations and maxLength of each field to
+		// the values in rules; a missing value removes them.
+		setRules := func(rules []map[string]any) {
+			EventuallyWithOffset(1, func() error {
+				crd := &unstructured.Unstructured{}
+				crd.SetGroupVersionKind(crdKind)
+				if err := k8sClient.Get(ctx, crdKey, crd); err != nil {
+					return err
+				}
+				versions, _, _ := unstructured.NestedSlice(crd.Object, "spec", "versions")
+				for i, path := range fields {
+					node := versions[0].(map[string]any)["schema"].(map[string]any)["openAPIV3Schema"].(map[string]any)
+					for _, p := range path {
+						node = node["properties"].(map[string]any)[p].(map[string]any)
+					}
+					for _, k := range []string{"x-kubernetes-validations", "maxLength"} {
+						if v, ok := rules[i][k]; ok {
+							node[k] = v
+						} else {
+							delete(node, k)
+						}
+					}
+				}
+				if err := unstructured.SetNestedSlice(crd.Object, versions, "spec", "versions"); err != nil {
+					return err
+				}
+				return k8sClient.Update(ctx, crd)
+			}, timeout, interval).Should(Succeed())
+		}
+		crd := &unstructured.Unstructured{}
+		crd.SetGroupVersionKind(crdKind)
+		Expect(k8sClient.Get(ctx, crdKey, crd)).To(Succeed())
+		versions, _, _ := unstructured.NestedSlice(crd.Object, "spec", "versions")
+		saved := make([]map[string]any, len(fields))
+		for i, path := range fields {
+			node := versions[0].(map[string]any)["schema"].(map[string]any)["openAPIV3Schema"].(map[string]any)
+			for _, p := range path {
+				node = node["properties"].(map[string]any)[p].(map[string]any)
+			}
+			saved[i] = map[string]any{"x-kubernetes-validations": node["x-kubernetes-validations"], "maxLength": node["maxLength"]}
+			Expect(saved[i]["x-kubernetes-validations"]).NotTo(BeNil(), strings.Join(path, "."))
+		}
+		setRules([]map[string]any{{}, {}})
+		DeferCleanup(func() {
+			setRules(saved)
+			// Wait until the API server enforces the rules again, as the passing path does.
+			Eventually(func() error {
+				probe := fixedEnv("default")
+				probe.Name = "probe"
+				withConfigMapRefs(probe, "Platform-Access", "accounts")
+				return k8sClient.Create(ctx, probe, client.DryRunAll)
+			}, timeout, interval).Should(MatchError(ContainSubstring(configMapNameMessage)))
+		})
+
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, envSecret(ns, "environment-secret"))).To(Succeed())
+		env := fixedEnv(ns)
+		withConfigMapRefs(env, "Platform-Access", "accounts")
+		env.Spec.Runner.WrapperScript = &selfhostedv1alpha1.ConfigMapKeyRef{Name: wrapperName, Key: "wrap sh"}
+		Eventually(func() error { return k8sClient.Create(ctx, env.DeepCopy()) }, timeout, interval).Should(Succeed())
+		key := client.ObjectKeyFromObject(env)
+
+		By("upgrading the CRD to one with the rules")
+		setRules(saved)
+		Eventually(func() error {
+			// A dry run: the probe is never stored, whether or not the rules are in force yet.
+			probe := fixedEnv(ns)
+			probe.Name = "probe"
+			withConfigMapRefs(probe, "Platform-Access", "accounts")
+			return k8sClient.Create(ctx, probe, client.DryRunAll)
+		}, timeout, interval).Should(MatchError(ContainSubstring(configMapNameMessage)))
+
+		// Kubernetes 1.33 is the first release whose API server ratchets these rules
+		// on the status subresource; earlier ones refuse every status update.
+		info, err := discovery.NewDiscoveryClientForConfigOrDie(cfg).ServerVersion()
+		Expect(err).NotTo(HaveOccurred())
+		statusRatchets := version.MustParseGeneric(info.GitVersion).AtLeast(version.MajorMinor(1, 33))
+		observedGeneration := func() (int64, error) {
+			e := &selfhostedv1alpha1.ClaudeEnvironment{}
+			err := k8sClient.Get(ctx, key, e)
+			return e.Status.ObservedGeneration, err
+		}
+		got := &selfhostedv1alpha1.ClaudeEnvironment{}
+
+		By(fmt.Sprintf("applying the rules to a status update on Kubernetes %s only before 1.33", info.GitVersion))
+		err = retry.RetryOnConflict(retry.DefaultRetry, func() error {
+			if err := k8sClient.Get(ctx, key, got); err != nil {
+				return err
+			}
+			apimeta.SetStatusCondition(&got.Status.Conditions, metav1.Condition{Type: "ProbeRef", Status: metav1.ConditionTrue, Reason: "ProbeRef"})
+			return k8sClient.Status().Update(ctx, got)
+		})
+		if statusRatchets {
+			Expect(err).NotTo(HaveOccurred())
+		} else {
+			Expect(err).To(HaveOccurred())
+			Expect(err.Error()).To(And(ContainSubstring(accessListRefPath+".name"), ContainSubstring(configMapNameMessage),
+				ContainSubstring(wrapperRefPath+".key"), ContainSubstring(configMapKeyMessage)))
+		}
+
+		By("accepting an edit that leaves the references as they are")
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) { e.Spec.Runner.Image = "registry.local/runner:2.1.281" })
+		Expect(k8sClient.Get(ctx, key, got)).To(Succeed())
+		if statusRatchets {
+			Eventually(observedGeneration, timeout, interval).Should(Equal(got.Generation))
+			Eventually(condition(ctx, key, selfhostedv1alpha1.ConditionDegraded), timeout, interval).Should(
+				haveReason(metav1.ConditionTrue, selfhostedv1alpha1.ReasonAccessListMissing))
+		} else {
+			Consistently(observedGeneration, 2*time.Second, interval).Should(BeNumerically("<", got.Generation),
+				"the operator's status update is refused")
+		}
+
+		By("refusing an edit that changes a reference to another value the rules refuse")
+		Expect(k8sClient.Get(ctx, key, got)).To(Succeed())
+		got.Spec.Runner.WrapperScript.Key = "wrap  sh"
+		err = k8sClient.Update(ctx, got)
+		Expect(err).To(HaveOccurred())
+		Expect(err.Error()).To(And(ContainSubstring(wrapperRefPath+".key"), ContainSubstring(configMapKeyMessage)))
+
+		By("accepting an edit that corrects the references, after which the operator's status updates again")
+		updateEnv(ctx, key, func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Authorization.AllowedAccountsFrom.ConfigMapKeyRef.Name = "platform-access"
+			e.Spec.Runner.WrapperScript.Key = wrapperKey
+		})
+		Expect(k8sClient.Get(ctx, key, got)).To(Succeed())
+		Eventually(observedGeneration, timeout, interval).Should(Equal(got.Generation))
+	})
+
 	DescribeTable("accepts valid specs and applies defaults",
 		func(mutate func(*selfhostedv1alpha1.ClaudeEnvironment)) {
 			env := baseEnv("valid")
@@ -261,6 +466,18 @@ var _ = Describe("ClaudeEnvironment CEL validation", func() {
 			e.Spec.Fixed = nil
 			e.Spec.OnDemand = &selfhostedv1alpha1.OnDemandSpec{}
 			e.Spec.Runner.Settings.LockToAccount = exampleLockAccount
+		}),
+		Entry("access list in ConfigMap platform-access, key accounts", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			withConfigMapRefs(e, "platform-access", "accounts")
+		}),
+		Entry("access list under a dotted ConfigMap name and the key my_key", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			withConfigMapRefs(e, "team.platform-access", "my_key")
+		}),
+		Entry("access list under a ConfigMap name of 253 characters and the key Accounts", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			withConfigMapRefs(e, strings.Repeat("a", 253), "Accounts")
+		}),
+		Entry("wrapper script under a dotted ConfigMap name and the key wrap.sh", func(e *selfhostedv1alpha1.ClaudeEnvironment) {
+			e.Spec.Runner.WrapperScript = &selfhostedv1alpha1.ConfigMapKeyRef{Name: "team." + wrapperName, Key: wrapperKey}
 		}),
 	)
 })

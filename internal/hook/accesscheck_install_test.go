@@ -171,6 +171,20 @@ func TestInstallAccessCheck(t *testing.T) {
 		}
 	})
 
+	t.Run("leaves no check without its settings", func(t *testing.T) {
+		dir := t.TempDir()
+		// A directory where settings.json goes makes writing the settings fail.
+		if err := os.Mkdir(filepath.Join(dir, builders.AccessCheckSettingsName), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := InstallAccessCheck(dir, asJSON(t, installSettings), clusterEnv("10.0.0.1", "443")); err == nil {
+			t.Fatal("the install must fail when the settings cannot be written")
+		}
+		if _, err := os.Stat(filepath.Join(dir, builders.AccessCheckName)); !os.IsNotExist(err) {
+			t.Fatalf("check exists without its settings (stat: %v)", err)
+		}
+	})
+
 	t.Run("IsAccessCheckCommand", func(t *testing.T) {
 		if !IsAccessCheckCommand("/etc/claude/access-check/check") {
 			t.Fatal("the installed check must be recognised")

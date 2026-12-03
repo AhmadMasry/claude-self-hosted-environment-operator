@@ -67,11 +67,22 @@ type ClaudeRunnerReconciler struct {
 	HookImage string
 	// Clock is the time source; nil means time.Now.
 	Clock Clock
+	// AccessCheck adds the access check to a standby runner's pod; nil means
+	// builders.WithAccessCheck.
+	AccessCheck func(*metav1.ObjectMeta, *corev1.PodSpec, *selfhostedv1alpha1.ClaudeEnvironment, string) error
 
 	mu sync.RWMutex // guards HookImage after construction
 }
 
 func (r *ClaudeRunnerReconciler) now() time.Time { return tick(r.Clock) }
+
+func (r *ClaudeRunnerReconciler) withAccessCheck(objMeta *metav1.ObjectMeta, spec *corev1.PodSpec,
+	env *selfhostedv1alpha1.ClaudeEnvironment, hookImage string) error {
+	if r.AccessCheck != nil {
+		return r.AccessCheck(objMeta, spec, env, hookImage)
+	}
+	return builders.WithAccessCheck(objMeta, spec, env, hookImage)
+}
 
 // SetHookImage replaces the hook image at runtime; tests use it.
 func (r *ClaudeRunnerReconciler) SetHookImage(image string) {
@@ -139,19 +150,21 @@ func (r *ClaudeRunnerReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			}
 			return ctrl.Result{}, client.IgnoreNotFound(uerr)
 		}
+		if before.Phase != selfhostedv1alpha1.RunnerRunning && runner.Status.Phase == selfhostedv1alpha1.RunnerRunning {
+			// Only the RunnerRunning case of reconcile records Running. The spawn
+			// is observed once that is stored, so a pass whose update is refused
+			// observes nothing and the next pass observes it once. The pass
+			// recorded the pod's start time in status.startedAt.
+			started := &corev1.Pod{Status: corev1.PodStatus{StartTime: runner.Status.StartedAt}}
+			metrics.ObserveSpawn(runner.Namespace, runner.Spec.EnvironmentRef.Name, spawnDuration(runner, started, r.now()))
+		}
 	}
 	return res, err
 }
 
 func (r *ClaudeRunnerReconciler) reconcile(ctx context.Context, runner *selfhostedv1alpha1.ClaudeRunner) (ctrl.Result, error) {
 	if runner.Status.Phase.IsTerminal() {
-		if r.stopped(ctx, runner) {
-			// The pass that stopped the runner may have failed to delete the pod.
-			if _, err := r.deleteOwnPod(ctx, runner); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-		return r.expire(ctx, runner)
+		return r.reconcileTerminal(ctx, runner)
 	}
 
 	env, err := r.environment(ctx, runner)
@@ -169,6 +182,12 @@ func (r *ClaudeRunnerReconciler) reconcile(ctx context.Context, runner *selfhost
 		return res, err
 	}
 	ph := derivePhase(pod, r.now())
+	if !runner.Spec.Refused && deletedBeforeFinished(pod) {
+		// Someone else cut the session. A refusal pod has none: however it
+		// ends, the branch for Spec.Refused below ends its runner
+		// Unauthorized. A pod being deleted needs no access stop.
+		return r.concludePodLost(ctx, runner, pod, ph, wasRunning)
+	}
 	if hadPod && !ph.Phase.IsTerminal() && !runner.Spec.Refused && !runner.Spec.Standby {
 		// A session that is still running ends when its account leaves the
 		// list. A pod that has already finished keeps its own outcome. A
@@ -222,9 +241,7 @@ func (r *ClaudeRunnerReconciler) reconcile(ctx context.Context, runner *selfhost
 		logf.FromContext(ctx).Info("Runner spawn timed out", "pod", pod.Name)
 		return r.conclude(ctx, runner, selfhostedv1alpha1.ReasonSpawnTimeout, msg, metrics.OutcomeSpawnTimeout, true)
 	case selfhostedv1alpha1.RunnerRunning:
-		if !wasRunning {
-			metrics.ObserveSpawn(runner.Namespace, runner.Spec.EnvironmentRef.Name, spawnDuration(runner, pod, r.now()))
-		}
+		// Reconcile observes the spawn once the status that records Running is stored.
 		r.setReady(runner, metav1.ConditionTrue, ph.Reason, "")
 		return ctrl.Result{}, nil
 	default: // Succeeded; a failed pod went through fail above
@@ -236,21 +253,39 @@ func (r *ClaudeRunnerReconciler) reconcile(ctx context.Context, runner *selfhost
 	}
 }
 
+// reconcileTerminal deletes the pod of a terminal runner the controller
+// stopped, which the pass that stopped it may have failed to delete, and
+// expires the runner.
+func (r *ClaudeRunnerReconciler) reconcileTerminal(ctx context.Context, runner *selfhostedv1alpha1.ClaudeRunner) (ctrl.Result, error) {
+	stopped, err := r.stopped(ctx, runner)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if stopped {
+		if _, err := r.deleteOwnPod(ctx, runner); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	return r.expire(ctx, runner)
+}
+
 // stopped reports whether the controller stopped the terminal runner, so its
-// pod is deleted rather than kept until the TTL.
-func (r *ClaudeRunnerReconciler) stopped(ctx context.Context, runner *selfhostedv1alpha1.ClaudeRunner) bool {
+// pod is deleted rather than kept until the TTL. A pod read that fails is
+// returned as err, and the caller deletes nothing.
+func (r *ClaudeRunnerReconciler) stopped(ctx context.Context, runner *selfhostedv1alpha1.ClaudeRunner) (bool, error) {
 	switch {
 	case runner.Status.Reason == selfhostedv1alpha1.ReasonSpawnTimeout:
-		return true
+		return true, nil
 	case runner.Status.Reason != selfhostedv1alpha1.ReasonUnauthorized || runner.Spec.Refused:
 		// A refused runner's pod ended by itself and is kept until the TTL.
-		return false
+		return false, nil
 	case runner.Spec.Standby:
 		// A standby runner whose pod refused a session and then finished
 		// keeps its pod, as a refused runner does.
-		return !r.podFinished(ctx, runner)
+		finished, err := r.podFinished(ctx, runner)
+		return !finished, err
 	}
-	return true
+	return true, nil
 }
 
 // podFor returns the runner's pod: the one recorded in its status, or a new
@@ -304,11 +339,45 @@ func (r *ClaudeRunnerReconciler) podFor(ctx context.Context, env *selfhostedv1al
 	return pod, ctrl.Result{}, err
 }
 
+// concludePodLost ends a runner whose pod is being deleted before it
+// finished as PodLost. The controller stores a runner as terminal before it
+// deletes its pod, so a pass that reads such a runner from a cache that does
+// not show that yet fails to store this outcome in conclude, and so counts
+// and reports nothing. A pod that started keeps its start time. Its spawn is
+// observed once the outcome is stored, by the test the normal path uses
+// (Reconcile, once Running is stored): only while the pod still runs in this
+// pass, and only when no earlier pass saw it running (wasRunning) and
+// observed it then.
+func (r *ClaudeRunnerReconciler) concludePodLost(ctx context.Context, runner *selfhostedv1alpha1.ClaudeRunner, pod *corev1.Pod,
+	ph phaseResult, wasRunning bool) (ctrl.Result, error) {
+	runner.Status.PodName = runner.Name
+	if ph.StartedAt != nil {
+		runner.Status.StartedAt = ph.StartedAt
+	}
+	var observeSpawn func()
+	if ph.Phase == selfhostedv1alpha1.RunnerRunning && !wasRunning {
+		observeSpawn = func() {
+			metrics.ObserveSpawn(runner.Namespace, runner.Spec.EnvironmentRef.Name, spawnDuration(runner, pod, r.now()))
+		}
+	}
+	return r.concludeThen(ctx, runner, selfhostedv1alpha1.ReasonPodLost,
+		fmt.Sprintf("runner pod %s was deleted before it finished", pod.Name), metrics.OutcomeFailed, false, observeSpawn)
+}
+
 // conclude fails the runner with reason, counting outcome next to the
 // failure, and deletes its pod when deletePod is set. Failed is stored before
 // anything else and counted only once stored, so a lost update never counts
-// it twice: every later pass sees a terminal runner.
+// it twice: every later pass sees a terminal runner. An outcome of
+// metrics.OutcomeFailed counts the failure alone.
 func (r *ClaudeRunnerReconciler) conclude(ctx context.Context, runner *selfhostedv1alpha1.ClaudeRunner, reason, msg, outcome string, deletePod bool) (ctrl.Result, error) {
+	return r.concludeThen(ctx, runner, reason, msg, outcome, deletePod, nil)
+}
+
+// concludeThen is conclude that also calls stored, when it is not nil, once
+// the outcome is stored and before it is counted, so a pass that loses the
+// update does not call it either.
+func (r *ClaudeRunnerReconciler) concludeThen(ctx context.Context, runner *selfhostedv1alpha1.ClaudeRunner, reason, msg, outcome string,
+	deletePod bool, stored func()) (ctrl.Result, error) {
 	r.markFailed(runner, reason, msg)
 	if err := r.Status().Update(ctx, runner); err != nil {
 		if apierrors.IsConflict(err) {
@@ -316,8 +385,13 @@ func (r *ClaudeRunnerReconciler) conclude(ctx context.Context, runner *selfhoste
 		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+	if stored != nil {
+		stored()
+	}
 	metrics.CountRunner(runner.Namespace, runner.Spec.EnvironmentRef.Name, metrics.OutcomeFailed)
-	metrics.CountRunner(runner.Namespace, runner.Spec.EnvironmentRef.Name, outcome)
+	if outcome != metrics.OutcomeFailed {
+		metrics.CountRunner(runner.Namespace, runner.Spec.EnvironmentRef.Name, outcome)
+	}
 	r.Recorder.Event(runner, corev1.EventTypeWarning, reason, msg)
 	if deletePod {
 		if _, err := r.deleteOwnPod(ctx, runner); err != nil {
@@ -345,9 +419,18 @@ func (r *ClaudeRunnerReconciler) checkAccess(ctx context.Context, env *selfhoste
 	if !refused {
 		return ctrl.Result{}, false, nil
 	}
-	logf.FromContext(ctx).Info("Access list refuses the runner",
-		"accountID", redact.String(account), "podExists", runner.Status.PodName != "")
-	res, err = r.conclude(ctx, runner, selfhostedv1alpha1.ReasonUnauthorized, d.Message, metrics.OutcomeUnauthorized, true)
+	msg := d.Message
+	if prewarmedBeforeList(runner) {
+		// The list judged an empty account; the runner's own reason is that
+		// nothing checks the session it would serve.
+		msg = prewarmedBeforeListReason + "; it was stopped so that it serves no session unchecked"
+		logf.FromContext(ctx).Info("Stopping a pre-warmed runner requested before the access list applied",
+			"podExists", runner.Status.PodName != "")
+	} else {
+		logf.FromContext(ctx).Info("Access list refuses the runner",
+			"accountID", redact.String(account), "podExists", runner.Status.PodName != "")
+	}
+	res, err = r.conclude(ctx, runner, selfhostedv1alpha1.ReasonUnauthorized, msg, metrics.OutcomeUnauthorized, true)
 	return res, true, err
 }
 
@@ -364,6 +447,9 @@ func (r *ClaudeRunnerReconciler) auditAccess(ctx context.Context, env *selfhoste
 	switch {
 	case err != nil:
 		log.Error(err, "Failed to read the access list, audit mode starts the runner")
+	case !d.Allowed && prewarmedBeforeList(runner):
+		log.Info("Enforce mode would stop the pre-warmed runner requested before the access list applied, audit mode starts it")
+		r.Recorder.Event(runner, corev1.EventTypeWarning, selfhostedv1alpha1.ReasonUnauthorizedAudit, prewarmedBeforeListReason)
 	case !d.Allowed:
 		log.Info("Access list would refuse the runner, audit mode starts it")
 		r.Recorder.Event(runner, corev1.EventTypeWarning, selfhostedv1alpha1.ReasonUnauthorizedAudit, d.Message)
@@ -515,7 +601,14 @@ func (r *ClaudeRunnerReconciler) createPod(ctx context.Context, env *selfhostedv
 		// Keyed on the runner and the list, not on minIdle: a standby runner
 		// the hook let through unchecked never gets a pod without the check.
 		if runner.Spec.Standby && env.Spec.Authorization != nil {
-			builders.WithAccessCheck(&pod.ObjectMeta, &pod.Spec, env, r.hookImage())
+			if err := r.withAccessCheck(&pod.ObjectMeta, &pod.Spec, env, r.hookImage()); err != nil {
+				// A defect in the operator, not a setting: say so on the runner,
+				// and retry with backoff rather than end it, since a replacement
+				// would fail the same way. The builder's error holds no argument.
+				err = fmt.Errorf("could not build the runner's pod: %w", err)
+				r.Recorder.Event(runner, corev1.EventTypeWarning, selfhostedv1alpha1.ReasonPodBuildFailed, err.Error())
+				return nil, err
+			}
 		}
 	}
 	if err := controllerutil.SetControllerReference(runner, pod, r.Scheme); err != nil {

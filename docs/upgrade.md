@@ -43,6 +43,12 @@ Helm does not upgrade CRDs placed in a chart's `crds/` directory. This chart ren
 `helm.sh/resource-policy: keep` while `crd.keep` is `true` (the default), so `helm uninstall` leaves the CRDs
 and your ClaudeEnvironments in place.
 
+In 0.7.0 the ClaudeRunnerLock CRD gains a field, `spec.runnerStartTicks`, with which the
+access check tells one runner in a pod from the next. Until the CRDs are updated the API server drops that
+field from the locks the pods write, and the check falls back to comparing times, as in 0.6.0. The operator
+of 0.7.0, unlike that of 0.6.0, counts a runner restarted within the second its lock was written as gone, so
+such a runner gets its session started and then its pod replaced (see [authorization](authorization.md)).
+
 Check `dist/chart/values.yaml` of the new version for new values before reusing old ones. The values the
 operator adds to the plugin's defaults are `admissionPolicy.enabled`, `watchNamespaces`,
 `tracing.endpoint` and `tracing.sampleRatio`; the hook image (`--hook-image`) always follows
@@ -55,8 +61,63 @@ env names, `hookTimeoutSeconds` at least 15, IPv4 `egressCIDRs`). Kubernetes doe
 objects when a CRD changes: existing ClaudeEnvironments stay in place, keep reconciling and stay `Ready`.
 The new rules apply when an object is created or updated. With CRD validation ratcheting (on by default
 since Kubernetes 1.30) an update that leaves an offending field unchanged is still accepted; an update that
-touches it must satisfy the new rule. Fix such objects at your next edit; `kubectl apply --dry-run=server`
-shows the CEL message without changing anything.
+touches it must satisfy the new rule. On Kubernetes 1.30 to 1.32 the API server does not ratchet CEL rules
+(all of the above but `hookTimeoutSeconds`) on status updates: it refuses the operator's status updates of
+such an object, so its status and conditions stop updating until the field is fixed. Fix such objects at
+your next edit; `kubectl apply --dry-run=server` shows the CEL message without changing anything.
+
+**A missing `spec`.** Release 0.7.0 makes `spec` required on a ClaudeEnvironment. Ratcheting does
+not cover a missing required field: an environment stored without `spec` keeps getting the operator's status
+updates and can be deleted, but any edit that does not add `spec`, such as a label or an annotation, is
+refused with `spec: Required value`. Such an environment never worked (the operator reported a missing
+Secret); delete it, or give it a complete `spec`.
+
+**ConfigMap references.** Release 0.7.0 refuses a
+`spec.authorization.allowedAccountsFrom.configMapKeyRef` or `spec.runner.wrapperScript` whose `name` cannot
+be a ConfigMap's name (lower-case letters, digits, `-` and `.`, each part between dots starting and ending
+with a letter or digit, at most 253 characters) or whose `key` cannot be a key in a ConfigMap (letters,
+digits, `-`, `_` and `.`, at most 253 characters, not `.` and not starting with `..`). Such an environment
+never worked: with the access list it showed `AccessListMissing`, with the wrapper script its runner pods
+could not start. On Kubernetes 1.30 to 1.32 the API server applies the character rules, not the length
+limit, to status updates too: from the moment the CRD is upgraded the operator's status updates of an
+environment whose reference breaks them are refused. The operator keeps applying the
+environment's objects, but its status and conditions stop updating, and with them the events the operator
+sends when a status changes; events it sends directly still appear, and the manager logs the rule's message
+on every retry. Edits that leave the reference unchanged are still accepted. From Kubernetes 1.33 the status
+keeps updating, and only an edit that changes the reference to another value the rule refuses is refused.
+The remedy is to correct the reference: that edit is accepted on every version, and from then on the status
+updates again. List the affected environments before upgrading:
+
+    kubectl get claudeenvironments -A -o json | jq -r '
+        def name_ok: length <= 253
+          and test("^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$");
+        def key_ok: length <= 253 and test("^[-._a-zA-Z0-9]+$") and . != "." and (startswith("..") | not);
+        .items[] | select(any(.spec.authorization.allowedAccountsFrom.configMapKeyRef,
+              .spec.runner.wrapperScript | select(. != null);
+            (.name | name_ok | not) or (.key | key_ok | not)))
+        | "\(.metadata.namespace)/\(.metadata.name)"'
+
+**The exception: the name rules of 0.7.0.** That release limits an environment's name to
+63 characters, and with `spec.fixed.persistentWorkspace` to 45 characters without a dot. These rules look
+at the whole object, so ratcheting never applies to them: from the moment the CRD is upgraded, every write to
+an environment with such a name is refused, the operator's own status updates included. The operator keeps
+applying the environment's objects, but its status and conditions stop updating, and with them the events the
+operator sends when a status changes; events it sends directly, such as a failed apply, still appear. The
+manager logs the rule's message on every retry, and no edit is accepted. An environment named over 63
+characters could not create its objects. One with a persistent workspace and a name of 46 to 54 characters
+could create its pods only while its StatefulSet's revision hash happened to be short, which gets rarer with
+every extra character; with 55 characters or more it never could, whatever the hash, because the pods' label
+`<name>-runner-<hash>` would be longer than 63 characters. One with a persistent workspace and a dot in its
+name never had its StatefulSet: Kubernetes refuses a dot in a StatefulSet's name, and the operator reported
+`WorkloadApplyFailed`. The only remedy is to delete it and create it again under a shorter name, or one
+without a dot; deleting it is still accepted. With a persistent workspace the volume claims are named after
+the old name (`workspace-<name>-runner-<n>`): the StatefulSet leaves them in place, and their data does not
+follow to the new environment's claims by itself. List the affected environments before upgrading:
+
+    kubectl get claudeenvironments -A -o json | jq -r '.items[] | select((.metadata.name | length) > 63 or
+        (.spec.fixed.persistentWorkspace != null
+          and ((.metadata.name | length) > 45 or (.metadata.name | contains(".")))))
+        | "\(.metadata.namespace)/\(.metadata.name)"'
 
 The operator re-renders its workloads after an upgrade. A change in the rendered pod template (new flags,
 labels or defaults) rolls the runner Deployment or StatefulSet and the orchestrator Deployment once, under
@@ -66,6 +127,11 @@ operator image; the rollout surges one pod and retires an old one only after the
 belong to their ClaudeRunner, not to the orchestrator, and sessions in progress keep running. The manager
 releases its leader lease on shutdown, so the new manager pod takes over without waiting out the lease;
 ClaudeRunners created during the handover get their pods as soon as it is in.
+
+A fixed fleet with an access list rolls whenever an upgrade changes the operator image, because the
+`install-access-check` init container of its pods runs that image. From 0.7.0 that roll
+also gives its runner container a readiness probe that starts one second after the runner and runs every two
+seconds; a fleet without an access list keeps its probe and does not roll for it.
 
 ### Notes for the hardening release
 
@@ -99,7 +165,9 @@ ClaudeRunners created during the handover get their pods as soon as it is in.
   `runner.settings.lockToAccount`, `--lock-to-account` in `runner.extraArgs` and
   `SELF_HOSTED_RUNNER_LOCK_TO_ACCOUNT` in `runner.env`. Kubernetes does not re-validate a stored object, so
   such an environment keeps running. From Kubernetes 1.30, validation ratcheting lets the API server accept
-  an update that leaves the `spec` unchanged, and the object is refused at its next `spec` edit with
+  an update that leaves the `spec` unchanged; on 1.30 to 1.32 it still refuses the operator's status updates,
+  so the environment's status and conditions stop updating. The object is refused at its next `spec` edit
+  with
   `authorization cannot be combined with --lock-to-account (...)`. On older clusters every update to it can
   be refused. Find them with:
 

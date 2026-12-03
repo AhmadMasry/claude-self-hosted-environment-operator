@@ -2,7 +2,7 @@
 
 Date: 2026-12-01
 Status: approved by the user on 2026-12-01; built with the refinements listed in section 15;
-released in 0.6.0. The real-environment run of section 10 has not been done yet.
+released in 0.6.0. The real-environment run of section 10 was done on 2026-12-02; `docs/authorization.md` records what it showed.
 Extends: `docs/authorization.md` (access lists as shipped in v0.4.0, v0.4.1 and v0.5.0) and
 `docs/superpowers/specs/2026-10-02-claude-selfhosted-operator-design.md`
 
@@ -166,24 +166,47 @@ What the check prints. "Access denied" is used only for a verdict:
 | List missing (no ConfigMap or key) | refused | starts | `Access denied: this self-hosted environment's access list is unavailable, ...` |
 | Token not verified, or claims wrong | not started | not started | `Access check failed: this session's identity could not be verified on this self-hosted environment` |
 | List or lock could not be read or written | not started | starts | `Access check failed: this self-hosted environment could not check its access list just now; try again` |
-| Pod's lock names another account, or is a refusal, or was written before this runner started | held, then not started | same | `Access check failed: this runner is being replaced; the session is retried on another runner` |
-| Pod's lock was written by an earlier check and this runner's start time cannot be read | not started | starts | `Access check failed: this self-hosted environment could not check its access list just now; try again` |
+| Pod's lock is a refusal, or was written by an earlier runner in the pod, or names another account and the check cannot tell which runner wrote it | held, then not started | same | `Access check failed: this runner is being replaced; the session is retried on another runner` |
+| Pod's lock names another account, and the runner that wrote it is still running | not started | not started | `Access check failed: this runner is busy with another person's session; your session is retried on another runner` |
+| Pod's lock of the same account was written by an earlier check and the check cannot tell which runner wrote it | not started | starts | `Access check failed: this self-hosted environment could not check its access list just now; try again` |
 
 The first three lines are the existing messages of `internal/authz`, unchanged.
 
 The `held` row is the first rule of section 3. When the check finds that its pod already has a lock
-for another account, or a lock that records a refusal, or a lock written before the runner that
-started this check was itself started, the pod is one the operator is about to replace. The check
-then waits, without starting Claude, for the pod to be deleted: the runner hands the session back and
-Anthropic gives it to another runner, with no failure shown. If the pod is still there after 60
-seconds, the check fails with the line above.
+that records a refusal, or a lock written by an earlier runner in the pod, the pod is one the
+operator is about to replace. The check then waits, without starting
+Claude, for the pod to be deleted: the runner hands the session back and Anthropic gives it to
+another runner, with no failure shown. If the pod is still there after 60 seconds, the check fails
+with the line above. A lock for another account that the runner of this check wrote itself means
+that runner still serves that account (with `runner.capacity` above 1), and the operator does not
+replace the pod while it does: the check fails the session at once with the `busy` line, in both
+modes, and leaves the lock as it is (diagnostic result `runner_busy`). When the check cannot tell
+which runner wrote the lock, the two cases cannot be told apart and the session is held.
 
-"Started before" is one runner life per lock. The runner's start is that of the container's first
-process (PID 1, the runner or the init that started it): field 22 of `/proc/1/stat`, in clock ticks
-since boot, plus `btime` from `/proc/stat`. It is compared with the stored lock's `checkedAt` in whole
-seconds, as the lock stores them; the same second counts as the same life. A lock the check has just
-created carries the check's own time, which no runner start can be after, so the start is read only
-for a lock written in an earlier second. A refusal is still refused with its own line first.
+"Written by this runner" is one runner life per lock. The runner's start is that of the container's first
+process (PID 1, the runner or the init that started it): field 22 of `/proc/1/stat`, in clock ticks since
+boot. The check reads it before it writes the lock and records it in the lock as `runnerStartTicks`; a value
+it cannot read is left out. When both the stored lock and this check have the value, the lock is taken for
+this runner's when the two are equal; within one boot of the node two runners never share it, also when both
+started within one second, and no clock takes part. Different ticks are a later runner; the check then also
+reads its start time, and when that is more than a second before the lock's `checkedAt`, the node's clock
+was set back since the lock was written, the operator cannot see the restart, and the check answers as the
+times alone would. A clock set back after a restart and before that runner's first check makes the check
+start one session of the lock's account, which the operator, having recorded the restart before the step,
+then cuts when it replaces the pod; the outcome is that of a repeated tick value. Otherwise the start is
+turned into a time with `btime` from `/proc/stat` and compared with the stored lock's `checkedAt` in whole
+seconds, as the lock stores them; the same second counts as the same life. A lock the check has just created
+carries the check's own time, which no runner start can be after, so the start is read only for a lock
+written in an earlier second. After a reboot that the pod survives, the tick count starts again and a
+restarted runner's value can, rarely, equal the stored one; a session of the lock's account then starts and
+the operator replaces the pod. The operator's rule (section 4.6) was extended to agree with the check: a
+running runner also counts as gone when its previous run ended at or after the lock's `checkedAt`, so a
+runner restarted within the lock's second, which the check holds, gets its pod replaced once it is ready. A
+cluster whose lock CRD predates the field stores the lock without it. The lock a check has just created
+still carries the ticks it sent, because the create response does not clear them, so it is judged by equal
+ticks; a lock read back later carries none, and the times decide. The outcome is that of the times either
+way, and the check compares only the account and the refusal of the lock stored with the lock it wanted, so
+the missing field never makes it someone else's lock. A refusal is still refused with its own line first.
 
 The check gives itself 30 seconds for steps 1 to 4.
 
@@ -210,6 +233,7 @@ spec:
   sessionID: cse_01EXAMPLE0000000000000001       # the first session, for reference only
   refused: false
   checkedAt: "2026-12-01T10:00:00Z"              # the pod's clock when the check wrote the lock
+  runnerStartTicks: 4242                         # the runner's start, clock ticks since boot; optional
 ```
 
 - **One per pod, named after the pod's UID.** A UID is never reused, so a new pod never meets the
@@ -224,6 +248,10 @@ spec:
   compares it with the start and exit times of the runner container, which the same node's clock
   sets, to tell whether the runner that wrote the lock has exited (section 4.6). No clock of another
   machine takes part in that comparison.
+- `runnerStartTicks` is the start of the container's first process, the runner that wrote the lock, in
+  clock ticks since the node booted (at least 1). The check compares it with its own runner's to tell
+  a runner life from the next (section 4.1). It is absent when the check could not read it. The
+  operator does not read it: it cannot read the pod's `/proc`.
 - The `claude.cloudeng.ps/environment` label names the environment, so each controller finds the
   locks of its own environment. It is not trusted: a lock counts only when its name and
   `podName` match a live runner pod of that environment.
@@ -231,7 +259,8 @@ spec:
 When the lock already exists, the check reads it. Same account, not a refusal, and written by the
 runner that started this check: the session starts (a second session of the same owner, for example
 at `capacity` above 1). Written before this runner started, which on a fixed fleet means the kubelet
-restarted the runner in the same pod: the session is held. Anything else: the held row of the table
+restarted the runner in the same pod: the session is held. "Written by" and "before" are decided as
+section 4.1 says. Anything else: the held row of the table
 in section 4.1.
 
 ### 4.3 Who may write a lock: RBAC and admission policy
@@ -332,7 +361,8 @@ refused.
 | Standby runner; its pod finished and its lock is a refusal | Runner ends Failed/`Unauthorized` with the refusal's reason, not Succeeded | ClaudeRunner |
 | Standby runner in a protected pool whose pod lacks the `access-check` label (started before the list applied), in Enforce mode | Runner ends Failed/`Unauthorized`, pod deleted | ClaudeRunner |
 | Fleet pod; its lock records a started session for an account that is not listed (Enforce) | Pod deleted | ClaudeEnvironment |
-| Fleet pod that has a lock, of either kind, and whose runner has exited since the lock was written: the runner container was started after the lock's `checkedAt`, or its last exit is not older than `checkedAt` | Pod deleted; the Deployment starts a fresh one | ClaudeEnvironment |
+| Fleet pod that has a lock, of either kind, and whose runner has exited since the lock was written: the runner container was started after the lock's `checkedAt`, or its last exit is not older than `checkedAt` | Pod deleted once the runner container is running and ready, or waiting; the Deployment starts a fresh one | ClaudeEnvironment |
+| Runner pod of a fixed fleet's environment that a ClaudeRunner controls (left by a warm pool or on-demand mode before the switch to `fixed`) | Nothing from the ClaudeEnvironment controller: it is not a fleet pod, is not counted for `AccessCheckPending`, and its lock is kept while it lives. The ClaudeRunner controller handles it as above | ClaudeRunner |
 | Lock that matches no live runner pod by name and UID | Lock deleted (for a pod that is gone, the owner reference has normally done it) | ClaudeEnvironment |
 | Lock of an environment that no longer has an access list | Lock deleted | ClaudeEnvironment |
 
@@ -369,13 +399,20 @@ The operator decides this from times in every state, never from the state alone.
 reports a container's state with a delay, so a pod can still show the back-off of an earlier
 failure when its lock appears. A container that is not running counts as exited only when its
 last exit is not older than `checkedAt`. When a time is missing the pod is kept until its next
-status update; the check in the pod keeps the first rule of section 3 meanwhile.
+status update; the check in the pod keeps the first rule of section 3 meanwhile. These times come from
+the node's clock in whole seconds, which makes the decision wrong in two cases. A lock written in the
+very second in which the runner's previous run ended makes the operator replace the pod while a session
+runs; the runner registers, takes a session and clones first, so in practice this cannot happen. A node
+clock set back after the lock was written hides the restart from the operator; the check notices it
+(section 4.1) and lets the pod go on serving the lock's account. Only when the restarted runner's start,
+by the set-back clock, falls in the second before the lock's `checkedAt` or in that second itself is a
+session held; it fails after 60 seconds, and the next restart falls outside that window.
 
-The kubelet restarts the container about a second after the runner exits, before the pod is gone.
-A session the restarted runner takes reaches the check, which finds the lock written before this
-runner started and holds the session, whatever its account, as described in section 4.1: no session
-starts in a pod whose runner has already served one, so the delete interrupts none. Anthropic then
-gives it to another runner; a session moved after a delete in 7 s in the spike.
+The kubelet restarts the container about a second after the runner exits, before the pod is gone. A
+session the restarted runner takes reaches the check, which finds the lock written by an earlier runner
+in the pod and holds the session, whatever its account, as described in section 4.1: apart from the
+cases above, no session starts in a pod whose runner has already served one, so the delete interrupts
+none. Anthropic then gives it to another runner; a session moved after a delete in 7 s in the spike.
 
 ### 4.7 API and validation
 
@@ -478,7 +515,7 @@ without edits, and the real-environment on-demand test is re-run before release.
 | Listed member's session code | Change or delete its own lock, so a later removal is missed | The lock is immutable and written before Claude starts; the `<env>-runner` token has no update or delete right | Nothing, unless a ServiceAccount named in the pod template holds such a right through another binding |
 | Listed member's session code | Use any other right of the pod's token | With `<env>-runner`, the token has no other right | A ServiceAccount the pod template names brings every right bound to it, since the check mounts its token: give it no other Kubernetes rights (section 4.3) |
 | Listed member's session code | Read the access list | Allowed: it holds the right the check needs | Sessions can see the listed account IDs. They are not email addresses |
-| Listed member's session code | Leave something in the pod for the next owner | One pod, one account; a fleet pod is replaced after its runner exits, and the check starts no session in a runner started after the pod's lock was written | Sessions of the same account share a pod within one runner life (`capacity` above 1) |
+| Listed member's session code | Leave something in the pod for the next owner | One pod, one account; a fleet pod is replaced after its runner exits, and the check starts no session in a pod whose lock was written by an earlier runner in the pod | Sessions of the same account share a pod within one runner life (`capacity` above 1) |
 | Listed member, fixed fleet | Copy the environment key and run a runner elsewhere | Nothing. A fixed fleet keeps the key in the pod (`SecretOnRunners` reports it) | Removing them from the list does not undo it: rotate the key. A warm pool does not have this problem; its pods hold a single-use work order |
 | Removed member | Keep a running session | The operator deletes the pod; the next runner's check refuses | The seconds until the operator acts |
 | Anyone with another runner on the same key | Run refused sessions there | `EnvironmentKeyShared`, within the namespace | A copy of the key elsewhere is not detected (existing limit) |
@@ -509,9 +546,10 @@ Other limits:
   old pod is held, not started, until the pod is gone (section 4.6).
 - `fixed.persistentWorkspace` cannot be combined with an access list.
 - A `command` lifecycle hook is not run in pods that run the check (section 4.8).
-- On a fixed fleet the installer uses the operator's default resources (requests 10m and 16Mi,
-  limits 50m and 32Mi); a namespace LimitRange with higher minimums rejects the pod. A warm pool
-  uses `onDemand.orchestrator.hookInstaller`, as refusal pods do.
+- The installer uses the operator's default resources (requests 10m and 16Mi, limits 50m and
+  32Mi) unless the environment replaces them; a namespace LimitRange with higher minimums rejects
+  a pod with the defaults. A fixed fleet replaces them with `fixed.accessCheckInstaller`; a warm
+  pool uses `onDemand.orchestrator.hookInstaller`, as refusal pods do.
 - Agent (Claude Tag) sessions are refused in Enforce mode, as on on-demand.
 
 ## 9. Failure handling
@@ -669,12 +707,21 @@ text; this list says what changed and why, for review.
 | 4.3 | A pod template that names the `default` ServiceAccount counts as naming none; its pods run as `<env>-runner` | "never given these rights" has to hold when a template names `default` explicitly |
 | 4.3, 4.4 | The runner ServiceAccount, Role, RoleBinding and the check's NetworkPolicy are kept while a standby runner of the environment has not ended | Scaling a protected pool to `minIdle` 0 removed them from standby pods that were still running, so sessions of listed accounts failed there |
 | 4.6 | The stop of a standby pod without the `access-check` label applies in Enforce mode only | Audit mode stops nobody |
+| 4.6 | In Enforce mode, a standby pod without a lock whose `install-access-check` installed the check in Audit mode is stopped too | Audit mode starts a session whose lock could not be written (`unrecorded=true`); after a switch to Enforce that session would have kept running for an account nobody checked against the list |
+| 4.6 | A runner pre-warmed before the list applied (no session, no account, not marked standby) is stopped with its own message, and reported with it in Audit mode | It was stopped with the text of a session without a user account ID, which sent the reader to the wrong cause |
 | 4.6 | "The runner has exited" is decided from the runner container's times in every state; a missing time keeps the pod | The kubelet reports state with a delay; a pod that still showed an earlier back-off when its lock appeared would have been deleted in the middle of a listed person's session |
 | 4.6 | On a pass that cannot read the list, an Enforce-mode fleet deletes no pod | The report of a delete needs the verdict, and the check in the pod cannot start a session without the list either |
 | 4.6 | The locks of an environment whose access list was removed are deleted | Nothing reads them any more |
+| 4.6, 4.8 | A runner pod that a ClaudeRunner controls is never a fleet pod: the ClaudeEnvironment controller neither deletes nor reports it, and `AccessCheckPending` does not count it | Such pods carry the fleet's selector labels. After a switch from `onDemand` to `fixed`, the environment controller deleted a finished standby pod before the ClaudeRunner controller had recorded its outcome, reported its refusal a second time, and counted it as a fleet pod without the check |
 | 4.8 | `AccessRestricted` is False with reason `AccessCheckPending` until the pods have been counted on that pass | A pass that stopped early, for example on a missing Secret, reported True while pods without the check were still serving |
 | 4.1 | The diagnostic line ends with `unrecorded=true` when Audit mode started a session without a lock | Section 9 asks for the missing record to show |
 | 4.7 | The `--lock-to-account` rule cannot see a variable set through `podTemplate` `envFrom` | CRD validation does not read ConfigMaps or Secrets; the docs say so |
 | 4.3, 7 | A ServiceAccount the pod template names keeps its other bindings, and the check mounts its token into the pod: it should hold no other Kubernetes rights | The first design counted only the Role's rights, which are the token's whole rights only for the `<env>-runner` ServiceAccount the operator creates |
 | 4.3 | The policy `runner-locks` also rejects a lock that carries finalizers; decided by the project owner on 2026-12-02 after the whole-branch review | Such a lock is never removed: the pod's token can only create and read locks, garbage collection waits for the finalizer, and a delete by the operator only marks it; session code that reaches the token before the check has written the pod's lock could so leave a lock that outlives its pod |
 | 4.1, 4.2, 4.6, 7 | One runner life per lock: the check holds a session whose runner was started after the stored lock's `checkedAt` (from `/proc/1/stat` and `btime`, in whole seconds), in both modes; when that start cannot be read, Enforce does not start the session and Audit does | A session of the same account that reached a fleet runner the kubelet had restarted started, and the operator's delete then interrupted it; it also ran in a pod an earlier session had used |
+| 4.6 | A fleet pod whose runner has exited is deleted only once the restarted runner container is running and ready, or waiting; while it is terminated, or running and not ready, nothing is done and the readiness change reconciles the environment again | Measured on 2026-12-02: the runner installs its SIGTERM handler when it registers, 0.55 to 0.69 seconds after the container starts, and the kernel drops a signal sent to a first process without a handler. The delete that followed the exit at once reached the restarted runner before that, so the runner stayed registered for the pod's termination grace period, took a queued session, and the session failed and waited five minutes or more for Anthropic's retry. The readiness probe on `/healthz` answers from the same moment as the handler |
+| 4.6 | The readiness wait was run against a real environment on 2026-12-02, with Anthropic's runner on kind, a one-pod protected fleet in Enforce mode and three sessions queued | All three sessions were served; none failed and none showed `this runner is being replaced`. Each time the restarted runner took the next waiting session about half a second after it registered, the check held it, the operator deleted the pod 10 to 11 seconds after the runner had restarted, and the runner handed the session back within half a second of the stop signal. The fresh pod's runner took the session 3 to 4 seconds after the hand-back, and the session started about 21 seconds after the previous runner had exited. In one of the starts the runner needed 1.7 seconds before it could act on a stop signal, against about 0.5 seconds in the others |
+| 4.6 | The readiness wait was run again against a real environment on 2026-12-02 with the faster readiness probe on protected fleet pods (first probe one second after the runner container starts, then every two seconds), with the same setup | All three sessions were served; none failed and none showed `this runner is being replaced`. Each time the kubelet restarted the runner after its session, the restarted runner took the next waiting session about half a second after it registered, and the operator deleted the pod 2 to 4 seconds after the runner had restarted. The runner acted on the stop signal each time and handed the session back; where the logs show it, the hand-back came before the session's repository was cloned, so the check had not started for that session in the old pod. The fresh pod's runner took the session about one second after the hand-back, and each session started 10 to 12 seconds after the previous runner had exited, against about 21 seconds in the earlier run. In one of the starts the runner needed about 1.8 seconds before it could act on a stop signal, against about half a second in the others; the delete, which waits for the readiness probe, came after that, and the signal was acted on |
+| 4.1 | A session of another account than the lock's, in the runner life that wrote the lock, fails at once with `Access check failed: this runner is busy with another person's session; your session is retried on another runner` (diagnostic result `runner_busy`), in both modes; it is held only when the runner was restarted since the lock or its start cannot be read | With `runner.capacity` above 1 the operator deletes nothing while the lock's account is served, so the held session waited the full 60 seconds and then failed with a line that said the runner was being replaced, which it was not |
+| 4.1, 4.2 | The lock records the runner that wrote it, `runnerStartTicks` (field 22 of `/proc/1/stat`), and the check compares it with its own runner's; equal is the same runner life. Comparing the start time with `checkedAt` in whole seconds remains for a lock or a check without the value, which includes a cluster whose lock CRD predates the field. The operator's `runnerGone` also counts a running runner as gone when its previous run ended at or after the lock's `checkedAt`, so the check and the operator agree on a restart within the lock's second | A runner restarted within the second in which the lock was written counted as the same life, for the check and the operator alike: the pod was not replaced and went on serving, a session of the lock's account started in it, and one of another account got the busy line. The comparison also rested on the node's clock and boot time, which a clock step can move across the lock's second |
+| 4.1, 4.6 | With different ticks, the check also reads its runner's start time; when it is more than a second before the lock's `checkedAt`, the node's clock was set back since the lock was written, and the check answers as the times alone would: a session of the lock's account starts, another account gets the busy line. A start that cannot be read, or one at most a second before the lock, is still held | The operator decides from the container's times on the node's clock; after a clock set back it never saw the restart, so every session held there failed after 60 seconds until the clock passed `checkedAt`. Before the ticks, check and operator read the same clock and the pod went on serving the lock's account |

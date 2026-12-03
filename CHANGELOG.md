@@ -5,6 +5,200 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-03
+
+### Added
+
+- `spec.fixed.accessCheckInstaller.resources` sets the resources of the `install-access-check` init container
+  on a fixed fleet with an access list, in place of the defaults (requests 10m CPU and 16Mi memory, limits
+  50m and 32Mi), so a namespace `LimitRange` with higher minimums no longer rejects every fleet pod. A fleet
+  that does not set it keeps its pod template; setting or changing it replaces the fleet's pods.
+- A ClaudeRunner whose pod the operator cannot build gets a Warning event `PodBuildFailed`, `could not build
+  the runner's pod: <error>`, instead of staying `Pending` with nothing on it that says why; no setting causes
+  it, it is a defect in the operator to report.
+- A ClaudeRunnerLock records the runner that wrote it in a new optional field, `spec.runnerStartTicks`: the
+  start of the runner container's first process, in clock ticks since the node booted. The access check
+  compares it with its own runner's to tell whether the runner that took a session is the one that wrote
+  the pod's lock. A lock without the field is judged by the times, as before: the check writes one when it
+  cannot read the value, and the API server stores every lock without it until its lock CRD is updated
+  (see [upgrade](docs/upgrade.md)).
+
+### Changed
+
+- On a fixed fleet with an access list, the runner container's readiness probe starts one second after the
+  runner and runs every two seconds (`initialDelaySeconds: 1`, `periodSeconds: 2`), instead of after five
+  and every ten. The operator replaces such a pod once its restarted runner is ready, so the pod goes, and a
+  session waiting for it starts, sooner. `failureThreshold: 15` keeps a failing runner reported not ready
+  after about 30 seconds, as before. The fleet gets the probe when it next rolls: a fleet with an access
+  list rolls whenever an upgrade changes the operator image. Other pods, an unprotected fleet's included,
+  keep their probes and do not roll.
+- The API server rejects a ClaudeEnvironment whose name is longer than 63 characters, or longer than 45 with
+  `fixed.persistentWorkspace`, with `metadata.name must be at most 63 characters: ...` or `metadata.name must
+  be at most 45 characters with fixed.persistentWorkspace: ...`. Such a name was accepted before, and then the
+  objects named or labelled after it failed one by one with errors that did not name the cause: past 63
+  characters every object, because each carries the name in the label `claude.cloudeng.ps/environment`; past
+  45 with a persistent workspace the StatefulSet's pods, whenever their revision label
+  `<name>-runner-<hash>`, whose hash has up to 10 characters, came out longer than the 63 characters
+  Kubernetes allows. With `fixed.persistentWorkspace` it also rejects a name that contains a dot, with
+  `metadata.name must not contain a dot with fixed.persistentWorkspace: ...`: Kubernetes refuses a dot in
+  the name of the StatefulSet `<name>-runner`, so such an environment was accepted and then never got its
+  StatefulSet, with `FleetAvailable` `False`, reason `WorkloadApplyFailed`.
+
+  The rules also apply to an environment that already exists with such a name, from the moment the CRD is
+  upgraded: a name longer than 63 characters in any mode, or, with a persistent workspace, longer than 45 or
+  with a dot. An environment with a dot in its name and a persistent workspace never had its StatefulSet. An
+  environment named over 63 characters could not create its objects; one with a persistent workspace and a
+  name of 46 to 54 characters could create its pods only while its StatefulSet's revision hash happened
+  to be short, which gets rarer with every extra character; with 55 characters or more it never could,
+  whatever the hash. The operator keeps applying its objects, but its
+  status and conditions stop updating, and with them the events the operator sends when a status changes;
+  events it sends directly, such as a failed apply, still appear. The manager logs the rule's message on
+  every retry, and no edit to it is accepted. The remedy is to delete it and create it
+  again under a shorter name, or one without a dot. With a persistent workspace the volume claims are named
+  after the old name
+  (`workspace-<name>-runner-<n>`): the StatefulSet leaves them in place, and their data does not follow to
+  the new environment's claims by itself. See [upgrade](docs/upgrade.md#when-the-crd-schema-gets-stricter)
+  for a command that lists such environments before upgrading.
+- The API server rejects a ClaudeEnvironment without `spec` with `spec: Required value`; it was accepted
+  before, and the operator then reported a missing Secret. Such an environment never worked; one stored
+  before the upgrade keeps getting its status updates and can be deleted, but any edit that does not add
+  `spec`, such as a label or an annotation, is refused.
+- The API server rejects a ClaudeEnvironment whose `spec.authorization.allowedAccountsFrom.configMapKeyRef`
+  or `spec.runner.wrapperScript` has a `name` that cannot be a ConfigMap's name (lower-case letters, digits,
+  `-` and `.`, each part between dots starting and ending with a letter or digit) or a `key` that cannot be
+  a key in a ConfigMap (letters, digits, `-`, `_` and `.`, not `.` and not starting with `..`), with `name
+  must be a ConfigMap name: ...` or `key must be a ConfigMap key: ...`, and a name or key over 253
+  characters with the API server's `Too long` message. Such a reference never worked: the access list showed
+  `AccessListMissing`, the wrapper script's runner pods could not start. On Kubernetes 1.30 to 1.32 an
+  environment stored with one that breaks the character rules stops getting status updates until the
+  reference is corrected; see
+  [upgrade](docs/upgrade.md#when-the-crd-schema-gets-stricter).
+- A failed delete of an object an environment no longer needs (an egress NetworkPolicy) is reported with
+  the new reason `WorkloadDeleteFailed` instead of `WorkloadApplyFailed`, on `FleetAvailable` and the Warning
+  event, and its message says `could not delete NetworkPolicy` instead of `could not apply NetworkPolicy`;
+  alerts keyed on `WorkloadApplyFailed` no longer see it. `WorkloadApplyFailed` means a failed apply.
+- `make lint` also lints the kind suite (`test/e2e`) and the chart contract test (`test/chart`), which build
+  only with the `e2e` and `chart` tags and were skipped before.
+
+### Fixed
+
+- An on-demand runner whose environment name is cut to fit 63 characters next to the order ID was named
+  `<cut name>.-<orderID>` when the cut landed just after a dot, which is not a valid object name, so its
+  ClaudeRunner and pod could not be created. The cut now drops trailing dots as well as dashes.
+- On a fixed fleet with an access list, a session that waited in the queue while a pod was being replaced
+  failed once with `Access check failed: this runner is being replaced; the session is retried on another
+  runner`, or lost its runner, and then waited five minutes or more for Anthropic's retry. The operator
+  deleted the pod as soon as its runner had exited, and the stop signal reached the runner the kubelet had
+  just restarted before that runner could act on it, so the runner stayed registered and took the session.
+  The operator now deletes the pod once the restarted runner's readiness probe has passed: the runner hands
+  such a session back, and another runner starts it with no failure shown. Against a real environment, with
+  the faster readiness probe described in the entry on it under Changed, three sessions queued behind a
+  one-pod fleet were all served with no failure, each starting 10 to 12 seconds after the previous person's
+  runner had exited.
+- A session that reached a runner busy with another account's session (a pod that runs the access check,
+  with `runner.capacity` above 1) waited 60 seconds and then failed with `this runner is being replaced`,
+  which it was not. It now fails at once with `Access check failed: this runner is busy with another
+  person's session; your session is retried on another runner`, in Enforce and Audit mode alike, and the
+  runner container's log says `result=runner_busy`. Anthropic retries the session on another runner.
+- A warm pool switched from `Audit` to `Enforce` now stops each standby runner whose pod runs the access
+  check in Audit mode and has no lock, as `Failed` with reason `Unauthorized`. Audit mode can start a
+  session whose lock could not be written, and that session kept running under `Enforce` for an account
+  nobody had checked against the list. An idle pod stopped this way is replaced by a new pre-warmed one.
+- A runner that a warm pool pre-warmed before its environment got an access list is stopped in Enforce
+  mode with a message that names the reason: `this pre-warmed runner was requested before the access list
+  applied, so its pod does not run the access check; it was stopped so that it serves no session
+  unchecked`. It was stopped before too, but with the message of a session without a user account ID.
+  The Audit-mode event for such a runner carries the same reason.
+- An environment switched from `onDemand` to a protected fixed fleet while runner pods of its
+  ClaudeRunners were still running treated those pods as fleet pods. The environment controller could
+  delete a finished standby pod before the ClaudeRunner controller had recorded the runner's outcome,
+  reported a refusal on the environment that the ClaudeRunner controller also reported, and counted the
+  pods in `AccessCheckPending`. A pod a ClaudeRunner controls is now left to the ClaudeRunner controller.
+- A ClaudeRunner whose pod is deleted while its runner is still running (`kubectl delete pod`, an
+  eviction, a node drain) now ends `Failed` with reason `PodLost` and the message `runner pod <pod> was
+  deleted before it finished`, as soon as the pod is marked for deletion. It ended `Succeeded`, because
+  the runner hands the session back on SIGTERM and exits 0. A runner that had finished before the
+  deletion was requested keeps its own outcome. A pod that had started gives the runner its
+  `status.startedAt`, and its spawn duration once the operator sees it running, also when it first sees it
+  running as it is deleted.
+  A refusal runner (`authorization.refusal: InSession`) whose pod is deleted still ends `Unauthorized` once
+  the operator sees its pod finished, and counts as `unauthorized`, as before; a refusal pod that is gone
+  before the operator sees it finished still ends the runner `PodLost`, as in 0.6.0.
+- Removing `runner.podTemplate.serviceAccountName` from a fixed fleet without an access list left the pods
+  running as the removed ServiceAccount: the API server copies the name into the deprecated field
+  `serviceAccount`, which the operator's apply did not own, and read it back as the name. The operator now
+  applies both fields with the same value, so removing the name clears both, and on its next pass it
+  clears a ServiceAccount that earlier versions left in a fleet's pod template this way.
+- The access check read a token's claims without regard to case and kept the last of two equal keys, so
+  `ISS` counted as `iss` and a repeated `iss` was decided by its last value. It now reads `iss`,
+  `ccr:role`, `ccr:account_id`, `ccr:session_id`, `act` and `act.sub` by their exact names, ignores a key
+  in another case like any unknown key, and refuses a token that repeats one of them, as an identity that
+  could not be verified.
+- A runner image that set `CLAUDE_RUNNER_CLAUDE_BIN` to a bare name, such as `claude`, had the session's
+  token verified and then failed every session with `could not start Claude after the access check`: the
+  verifier was looked up in `PATH`, the hand-over to Claude was not. The access check now looks the name up
+  in `PATH` once and uses that file for both; a name it cannot find fails the session as an identity that
+  could not be verified, before anything is started.
+- When the access check let a session start but Claude, or the environment's wrapper script, could not be
+  started, the person saw `could not start Claude after the access check` while the runner container's log
+  said only `result=allowed`. The check now writes a second line for the session, `result=start_failed`
+  with the operating system's error text (for example `error="no such file or directory"`).
+- On a fixed fleet with an access list, one runner lock that could not be handled (a pod whose delete
+  failed, or whose cached copy was out of date, or a lock that could not be removed) put off every later
+  lock of the environment to the retried pass, including the pod of a person just taken off the list. The
+  operator now handles the other locks on the same pass and retries the failed ones. A list or an
+  environment that cannot be read still ends the pass at once.
+- A standby runner that refused a session and finished keeps its pod until its TTL; a pod read that failed
+  for a moment made the operator take the runner for one it had stopped and delete that pod early. A read
+  that fails for any reason other than "not found" is now retried, and nothing is deleted on that pass.
+- When the operator could not delete the runner ServiceAccount, Role or RoleBinding of an environment that
+  no longer needs them, it retried without saying why. It now sets `FleetAvailable` to `False` with reason
+  `WorkloadDeleteFailed` and the message `could not delete <Kind>`, and emits a Warning event, as it does
+  for a failed apply.
+- An operator without its hook image (`--hook-image`) left an environment's runner ServiceAccount, Role and
+  RoleBinding as they were until the image was set, so the ones of an access list removed in the meantime
+  stayed. They now follow the environment on every pass. The `AccessRestricted` message of a protected
+  fixed fleet or warm pool no longer says that the check runs in the runner pods while no new pod can be
+  given it; it ends with `no new pod starts with the check until the operator's hook image is set`.
+- On a fixed fleet with an access list, a runner the kubelet restarted within the second in which the
+  pod's lock was written was taken for the runner that wrote the lock, by the access check and by the
+  operator alike. The pod was not replaced and went on serving: a session of the lock's account started in
+  it, and a session of another account failed with `this runner is busy with another person's session`.
+  The comparison also rested on the node's clock and boot time, so a clock step could move a runner's start
+  across the lock's second. Now the lock records the runner's start in clock ticks since the node booted,
+  and the check compares it with its own runner's; that comparison does not depend on the clock (within
+  one boot of the node two runners never share the value), while the operator still decides from the
+  container's times on the node's clock. The operator also counts a running runner as gone when its
+  previous run ended at or after the lock was written. So a session that reaches such a runner is held, and
+  the operator replaces the pod once the restarted runner is ready; when the node's clock was set back since
+  the lock was written, which the operator cannot see, the check answers by the times, as before.
+- `claude_operator_runner_spawn_duration_seconds` could count one on-demand runner twice, when the operator's
+  write of its `Running` status failed and was retried; a runner now gives at most one sample, taken once
+  the operator has stored the status of the pass that first saw its pod running.
+
+### Security
+
+- The ServiceAccount `<env>-runner` that the operator creates for the pods that run the access check sets
+  `automountServiceAccountToken: false`, so another pod that names it gets no token mounted unless that pod
+  asks for one. The operator's own pods are unchanged: they set the field themselves and get the check's
+  token from their projected volume.
+
+### Docs
+
+- The access check on fixed fleets and warm pools was run against a real Anthropic environment on
+  2026-12-02; `docs/authorization.md` records what was seen. The run found the problem described under Fixed,
+  a session queued while a fleet pod was being replaced that failed once or lost its runner, which this
+  release fixes.
+- The fixed-fleet cases were run again on 2026-12-03 with this release's operator and two accounts of one
+  organization: the account that was not on the list was refused at each of Anthropic's attempts, and its
+  next session started once the account was on the list. `docs/authorization.md` records what was seen.
+- The `runner-locks` admission policy and the installation of the CRDs were run once against the API servers
+  of Kubernetes 1.30 to 1.36 (envtest).
+- New limit in `docs/authorization.md`: keep `shareProcessNamespace` off on pods that run the access check.
+- `docs/authorization.md` says how long stopping a session can take: the deleted pod has its whole
+  termination grace period, and `runner.settings.drainWaitSeconds` and `deferShutdownMaxMinutes` lengthen
+  it, so a removed person's session can go on for up to that long.
+
 ## [0.6.0] - 2026-12-02
 
 The access check on fixed fleets and warm pools is tested on envtest and on kind with a stand-in runner. It
@@ -315,7 +509,8 @@ section for what that promises.
 
 - The manager's `--zap-*` flags; use `--log-level` and `--log-format`.
 
-[Unreleased]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.4.0...v0.4.1

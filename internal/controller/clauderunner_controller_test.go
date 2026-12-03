@@ -105,6 +105,21 @@ func setPodPhase(ctx context.Context, key types.NamespacedName, phase corev1.Pod
 	ExpectWithOffset(1, k8sClient.Status().Update(ctx, pod)).To(Succeed())
 }
 
+// holdDeletion makes pod behave as it would on a node, which envtest has not:
+// bound, so a delete keeps its grace period, and held by a finalizer, so it
+// stays visible with a deletionTimestamp, as until the kubelet has stopped it.
+func holdDeletion(ctx context.Context, pod *corev1.Pod) {
+	ExpectWithOffset(1, k8sClient.Patch(ctx, pod, client.RawPatch(types.MergePatchType,
+		[]byte(`{"metadata":{"finalizers":["example.com/keep"]}}`)))).To(Succeed())
+	DeferCleanup(func(ctx context.Context) {
+		Expect(client.IgnoreNotFound(k8sClient.Patch(ctx, pod, client.RawPatch(types.MergePatchType,
+			[]byte(`{"metadata":{"finalizers":null}}`))))).To(Succeed())
+	})
+	ExpectWithOffset(1, k8sClient.SubResource("binding").Create(ctx, pod, &corev1.Binding{
+		ObjectMeta: metav1.ObjectMeta{Name: pod.Name, Namespace: pod.Namespace},
+		Target:     corev1.ObjectReference{Kind: "Node", Name: "node-a"}})).To(Succeed())
+}
+
 var _ = Describe("ClaudeRunner controller", func() {
 	ctx := context.Background()
 
@@ -289,6 +304,40 @@ var _ = Describe("ClaudeRunner controller", func() {
 		Consistently(func() bool { return apierrors.IsNotFound(k8sClient.Get(ctx, key, &corev1.Pod{})) }, 3*time.Second, interval).Should(BeTrue())
 	})
 
+	It("fails a runner whose pod is deleted while it runs, whatever the runner reports afterwards", func() {
+		ns := newNamespace(ctx)
+		env := onDemandEnvObj(ns)
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		Expect(k8sClient.Create(ctx, hookWorkOrder(env, "order-deleted"))).To(Succeed())
+		r := ownedBy(runnerObj(ns, "order-deleted"), env)
+		Expect(k8sClient.Create(ctx, r)).To(Succeed())
+		key := client.ObjectKeyFromObject(r)
+		pod := &corev1.Pod{}
+		Eventually(func() error { return k8sClient.Get(ctx, key, pod) }, timeout, interval).Should(Succeed())
+		holdDeletion(ctx, pod)
+		setPodPhase(ctx, key, corev1.PodRunning, nil)
+		Eventually(runnerPhase(ctx, key), timeout, interval).Should(Equal(selfhostedv1alpha1.RunnerRunning))
+
+		Expect(k8sClient.Delete(ctx, pod, client.GracePeriodSeconds(30))).To(Succeed())
+		Expect(k8sClient.Get(ctx, key, pod)).To(Succeed())
+		Expect(pod.DeletionGracePeriodSeconds).To(HaveValue(Equal(int64(30))), "the bound pod keeps its grace period")
+		want := "runner pod " + pod.Name + " was deleted before it finished"
+		Eventually(runnerPhase(ctx, key), timeout, interval).Should(Equal(selfhostedv1alpha1.RunnerFailed))
+		got := &selfhostedv1alpha1.ClaudeRunner{}
+		Expect(k8sClient.Get(ctx, key, got)).To(Succeed())
+		Expect(got.Status.Reason).To(Equal(selfhostedv1alpha1.ReasonPodLost))
+		Expect(got.Status.Message).To(Equal(want))
+		Eventually(eventMessages(ctx, ns, selfhostedv1alpha1.ReasonPodLost), timeout, interval).Should(ConsistOf(want))
+
+		By("keeping the outcome when the runner then hands the session back and exits 0")
+		setPodPhase(ctx, key, corev1.PodSucceeded, &corev1.ContainerStateTerminated{ExitCode: 0, FinishedAt: metav1.Now()})
+		Consistently(func() string {
+			cur := &selfhostedv1alpha1.ClaudeRunner{}
+			_ = k8sClient.Get(ctx, key, cur)
+			return string(cur.Status.Phase) + "/" + cur.Status.Reason
+		}, "2s", interval).Should(Equal(string(selfhostedv1alpha1.RunnerFailed) + "/" + selfhostedv1alpha1.ReasonPodLost))
+	})
+
 	It("refuses a runner whose controller owner is not the environment it names", func() {
 		ns := newNamespace(ctx)
 		owner := onDemandEnvObj(ns)
@@ -452,7 +501,11 @@ var _ = Describe("ClaudeRunner controller", func() {
 		Expect(k8sClient.Create(ctx, s)).To(Succeed())
 
 		Eventually(func() error { return k8sClient.Get(ctx, key, &corev1.Pod{}) }, timeout, interval).Should(Succeed())
-		Expect(runnerPhase(ctx, key)()).NotTo(Equal(selfhostedv1alpha1.RunnerFailed))
+		Eventually(func() (string, error) {
+			got := &selfhostedv1alpha1.ClaudeRunner{}
+			return got.Status.PodName, k8sClient.Get(ctx, key, got)
+		}, timeout, interval).Should(Equal("order-18"))
+		Consistently(runnerPhase(ctx, key), "2s", interval).ShouldNot(Equal(selfhostedv1alpha1.RunnerFailed))
 	})
 
 	It("counts a spawn timeout once when the status update after the pod delete conflicts", func() {
@@ -533,10 +586,16 @@ var _ = Describe("ClaudeRunner controller", func() {
 		Expect(k8sClient.Create(ctx, r)).To(Succeed())
 		key := client.ObjectKeyFromObject(r)
 		Eventually(func() error { return k8sClient.Get(ctx, key, &corev1.Pod{}) }, timeout, interval).Should(Succeed())
-		got := &selfhostedv1alpha1.ClaudeRunner{}
-		Expect(k8sClient.Get(ctx, key, got)).To(Succeed())
-		Expect(got.Status.Phase.IsTerminal()).To(BeFalse())
-		Expect(got.Status.Reason).NotTo(Equal(selfhostedv1alpha1.ReasonEnvironmentMissing))
+		Eventually(func() (string, error) {
+			got := &selfhostedv1alpha1.ClaudeRunner{}
+			return got.Status.PodName, k8sClient.Get(ctx, key, got)
+		}, timeout, interval).Should(Equal("order-19"))
+		Consistently(func() (*selfhostedv1alpha1.ClaudeRunnerStatus, error) {
+			got := &selfhostedv1alpha1.ClaudeRunner{}
+			return &got.Status, k8sClient.Get(ctx, key, got)
+		}, "2s", interval).Should(And(
+			WithTransform(func(s *selfhostedv1alpha1.ClaudeRunnerStatus) bool { return s.Phase.IsTerminal() }, BeFalse()),
+			HaveField("Reason", Not(Equal(selfhostedv1alpha1.ReasonEnvironmentMissing)))))
 	})
 
 	It("deletes the pod before the runner object disappears", func() {
@@ -715,6 +774,6 @@ var _ = Describe("ClaudeRunner controller on a protected warm pool", func() {
 		pod := &corev1.Pod{}
 		Eventually(func() error { return k8sClient.Get(ctx, key, pod) }, timeout, interval).Should(Succeed())
 		Expect(pod.Labels).To(HaveKeyWithValue(selfhostedv1alpha1.LabelAccessCheck, "true"))
-		Expect(runnerPhase(ctx, key)()).NotTo(Equal(selfhostedv1alpha1.RunnerFailed))
+		Consistently(runnerPhase(ctx, key), "2s", interval).ShouldNot(Equal(selfhostedv1alpha1.RunnerFailed))
 	})
 })

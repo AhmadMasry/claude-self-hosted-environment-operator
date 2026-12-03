@@ -156,6 +156,34 @@ var _ = Describe("Access list", func() {
 		Expect(k8sClient.Get(ctx, bobRunner, &corev1.Pod{})).To(Succeed())
 	})
 
+	It("reports a stopped session as Unauthorized only, while its pod is still being deleted", func() {
+		ns := newNamespace(ctx)
+		Expect(k8sClient.Create(ctx, accessList(ns, alice))).To(Succeed())
+		env := restrictedEnv(ns, selfhostedv1alpha1.AuthorizationEnforce)
+		Expect(k8sClient.Create(ctx, env)).To(Succeed())
+		key := startRunner(ctx, env, "order-held", alice)
+		pod := &corev1.Pod{}
+		Eventually(func() error { return k8sClient.Get(ctx, key, pod) }, timeout, interval).Should(Succeed())
+		holdDeletion(ctx, pod)
+		setPodPhase(ctx, key, corev1.PodRunning, nil)
+		Eventually(runnerPhase(ctx, key), timeout, interval).Should(Equal(selfhostedv1alpha1.RunnerRunning))
+
+		setAccessList(ctx, ns, bob)
+		Eventually(runnerPhase(ctx, key), timeout, interval).Should(Equal(selfhostedv1alpha1.RunnerFailed))
+		Eventually(func() *metav1.Time {
+			cur := &corev1.Pod{}
+			_ = k8sClient.Get(ctx, key, cur)
+			return cur.DeletionTimestamp
+		}, timeout, interval).ShouldNot(BeNil())
+		Consistently(func() string {
+			cur := &selfhostedv1alpha1.ClaudeRunner{}
+			_ = k8sClient.Get(ctx, key, cur)
+			return cur.Status.Reason
+		}, "2s", interval).Should(Equal(selfhostedv1alpha1.ReasonUnauthorized))
+		Expect(eventMessages(ctx, ns, selfhostedv1alpha1.ReasonPodLost)()).To(BeEmpty())
+		Expect(metricstest.RunnersTotal(ns, envName, metrics.OutcomeFailed)).To(Equal(1.0))
+	})
+
 	It("stops a runner that names the environment without carrying its label", func() {
 		ns := newNamespace(ctx)
 		Expect(k8sClient.Create(ctx, accessList(ns, alice))).To(Succeed())

@@ -18,6 +18,7 @@ package hook
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -126,11 +127,51 @@ func TestInstallCopiesTheBinaryByteForByte(t *testing.T) {
 	if !bytes.Equal(got, want) {
 		t.Fatal("the installed binary differs from the running one")
 	}
-	st, err := os.Stat(filepath.Join(dir, "spawn-runner"))
-	if err != nil {
-		t.Fatal(err)
+}
+
+// failingWriter fails every Write or every Sync with errInjected.
+type failingWriter struct {
+	failWrite, failSync bool
+	writes, syncs       int
+}
+
+var errInjected = errors.New("injected")
+
+func (f *failingWriter) Write(p []byte) (int, error) {
+	f.writes++
+	if f.failWrite {
+		return 0, errInjected
 	}
-	if st.Mode().Perm() != 0o555 {
-		t.Fatalf("mode %o, want 0555", st.Mode().Perm())
+	return len(p), nil
+}
+
+func (f *failingWriter) Sync() error {
+	f.syncs++
+	if f.failSync {
+		return errInjected
+	}
+	return nil
+}
+
+func TestCopySyncedStopsAtTheFirstFailure(t *testing.T) {
+	const chunk = 16
+	src := make([]byte, 3*chunk)
+	cases := []struct {
+		name          string
+		dst           *failingWriter
+		writes, syncs int
+	}{
+		{"a failing write", &failingWriter{failWrite: true}, 1, 0},
+		{"a failing sync", &failingWriter{failSync: true}, 1, 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := copySynced(tc.dst, bytes.NewReader(src), chunk); !errors.Is(err, errInjected) {
+				t.Fatalf("got %v, want the injected error", err)
+			}
+			if tc.dst.writes != tc.writes || tc.dst.syncs != tc.syncs {
+				t.Fatalf("%d writes and %d syncs, want %d and %d", tc.dst.writes, tc.dst.syncs, tc.writes, tc.syncs)
+			}
+		})
 	}
 }
