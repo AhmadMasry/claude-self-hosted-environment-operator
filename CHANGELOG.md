@@ -5,6 +5,14 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- Dependencies: `k8s.io/*` 0.37.4, OpenTelemetry 1.48.0, Ginkgo 2.36.0 and Gomega 1.45.0; golangci-lint
+  2.16.0; Helm 4.3.3 in the test and release workflows; the indirect `golang.org/x/*`, gRPC 1.86.0,
+  `google.golang.org/genproto` and `github.com/go-openapi` modules refreshed; the reply-sink build image
+  digest refreshed. `golang.org/x/exp` moves again: its newest revision requires a tagged
+  `golang.org/x/tools`. No behaviour change.
+
 ## [0.7.0] - 2026-12-03
 
 ### Added
