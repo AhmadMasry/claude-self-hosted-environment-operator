@@ -284,7 +284,7 @@ ENVTEST_K8S_VERSION ?= $(shell v='$(call gomodver,k8s.io/api)'; \
 print-envtest-version: ## Print the envtest Kubernetes version (used by CI).
 	@echo $(ENVTEST_K8S_VERSION)
 
-GOLANGCI_LINT_VERSION ?= v2.15.0
+GOLANGCI_LINT_VERSION ?= v2.16.0
 KUBEBUILDER_VERSION ?= v4.16.0
 HELM_DOCS_VERSION ?= v1.15.1
 .PHONY: kustomize
