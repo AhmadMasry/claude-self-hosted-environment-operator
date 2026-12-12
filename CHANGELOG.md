@@ -5,6 +5,8 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-12
+
 ### Changed
 
 - Dependencies: `k8s.io/*` 0.37.4, OpenTelemetry 1.48.0, Ginkgo 2.36.0 and Gomega 1.45.0; golangci-lint
@@ -517,7 +519,8 @@ section for what that promises.
 
 - The manager's `--zap-*` flags; use `--log-level` and `--log-format`.
 
-[Unreleased]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.7.0...HEAD
+[Unreleased]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.4.1...v0.5.0
