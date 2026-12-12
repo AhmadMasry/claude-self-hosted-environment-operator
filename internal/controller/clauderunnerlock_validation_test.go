@@ -35,11 +35,13 @@ import (
 var _ = Describe("ClaudeRunnerLock validation", func() {
 	ctx := context.Background()
 
-	valid := func(name string) *selfhostedv1alpha1.ClaudeRunnerLock {
+	const lockName = "prod-runner-abc"
+
+	valid := func() *selfhostedv1alpha1.ClaudeRunnerLock {
 		return &selfhostedv1alpha1.ClaudeRunnerLock{
-			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: newNamespace(ctx)},
+			ObjectMeta: metav1.ObjectMeta{Name: lockName, Namespace: newNamespace(ctx)},
 			Spec: selfhostedv1alpha1.ClaudeRunnerLockSpec{
-				PodName:   "prod-runner-abc",
+				PodName:   lockName,
 				AccountID: "user_01EXAMPLE0000000000000001",
 				SessionID: "cse_01EXAMPLE0000000000000001",
 				CheckedAt: metav1.Now(),
@@ -48,18 +50,18 @@ var _ = Describe("ClaudeRunnerLock validation", func() {
 	}
 
 	It("accepts a lock", func() {
-		Expect(k8sClient.Create(ctx, valid("prod-runner-abc"))).To(Succeed())
+		Expect(k8sClient.Create(ctx, valid())).To(Succeed())
 	})
 
 	It("accepts a lock without an account", func() {
-		lock := valid("prod-runner-abc")
+		lock := valid()
 		lock.Spec.AccountID = ""
 		lock.Spec.Refused = true
 		Expect(k8sClient.Create(ctx, lock)).To(Succeed())
 	})
 
 	It("accepts a lock with the runner's start in clock ticks", func() {
-		lock := valid("prod-runner-abc")
+		lock := valid()
 		lock.Spec.RunnerStartTicks = ptr.To[int64](4242)
 		Expect(k8sClient.Create(ctx, lock)).To(Succeed())
 
@@ -70,7 +72,7 @@ var _ = Describe("ClaudeRunnerLock validation", func() {
 
 	It("rejects runner start ticks below 1", func() {
 		for _, ticks := range []*int64{ptr.To[int64](0), ptr.To[int64](-1)} {
-			lock := valid("prod-runner-abc")
+			lock := valid()
 			lock.Spec.RunnerStartTicks = ticks
 			err := k8sClient.Create(ctx, lock)
 			Expect(err).To(HaveOccurred(), "ticks %d", *ticks)
@@ -79,7 +81,7 @@ var _ = Describe("ClaudeRunnerLock validation", func() {
 	})
 
 	It("rejects an account that is not an account ID", func() {
-		lock := valid("prod-runner-abc")
+		lock := valid()
 		lock.Spec.AccountID = "person@example.com"
 		err := k8sClient.Create(ctx, lock)
 		Expect(err).To(HaveOccurred())
@@ -87,7 +89,7 @@ var _ = Describe("ClaudeRunnerLock validation", func() {
 	})
 
 	It("rejects a lock without a pod name", func() {
-		lock := valid("prod-runner-abc")
+		lock := valid()
 		lock.Spec.PodName = ""
 		err := k8sClient.Create(ctx, lock)
 		Expect(err).To(HaveOccurred())
@@ -97,7 +99,7 @@ var _ = Describe("ClaudeRunnerLock validation", func() {
 	It("rejects a lock without a spec", func() {
 		lock := &unstructured.Unstructured{}
 		lock.SetGroupVersionKind(selfhostedv1alpha1.GroupVersion.WithKind("ClaudeRunnerLock"))
-		lock.SetName("prod-runner-abc")
+		lock.SetName(lockName)
 		lock.SetNamespace(newNamespace(ctx))
 		err := k8sClient.Create(ctx, lock)
 		Expect(err).To(HaveOccurred())
@@ -105,7 +107,7 @@ var _ = Describe("ClaudeRunnerLock validation", func() {
 	})
 
 	It("rejects a lock without checkedAt", func() {
-		typed := valid("prod-runner-abc")
+		typed := valid()
 		typed.SetGroupVersionKind(selfhostedv1alpha1.GroupVersion.WithKind("ClaudeRunnerLock"))
 		obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(typed)
 		Expect(err).NotTo(HaveOccurred())
@@ -121,7 +123,7 @@ var _ = Describe("ClaudeRunnerLock validation", func() {
 	// sessionID at most 253 characters, accountID "user_" and at most 128.
 	DescribeTable("rejects a field over its length limit",
 		func(field string, mutate func(*selfhostedv1alpha1.ClaudeRunnerLockSpec)) {
-			lock := valid("prod-runner-abc")
+			lock := valid()
 			mutate(&lock.Spec)
 			err := k8sClient.Create(ctx, lock)
 			Expect(err).To(HaveOccurred())
@@ -139,7 +141,7 @@ var _ = Describe("ClaudeRunnerLock validation", func() {
 	)
 
 	It("accepts each field at its length limit", func() {
-		lock := valid("prod-runner-abc")
+		lock := valid()
 		lock.Spec.PodName = strings.Repeat("a", 253)
 		lock.Spec.AccountID = "user_" + strings.Repeat("A", 128)
 		lock.Spec.SessionID = "cse_" + strings.Repeat("0", 249)
@@ -148,7 +150,7 @@ var _ = Describe("ClaudeRunnerLock validation", func() {
 
 	DescribeTable("rejects any change to spec",
 		func(mutate func(*selfhostedv1alpha1.ClaudeRunnerLockSpec)) {
-			lock := valid("prod-runner-abc")
+			lock := valid()
 			Expect(k8sClient.Create(ctx, lock)).To(Succeed())
 
 			latest := &selfhostedv1alpha1.ClaudeRunnerLock{}
@@ -173,7 +175,7 @@ var _ = Describe("ClaudeRunnerLock validation", func() {
 	)
 
 	It("rejects a change to runnerStartTicks, and its removal", func() {
-		lock := valid("prod-runner-abc")
+		lock := valid()
 		lock.Spec.RunnerStartTicks = ptr.To[int64](4242)
 		Expect(k8sClient.Create(ctx, lock)).To(Succeed())
 
