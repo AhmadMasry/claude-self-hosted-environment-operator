@@ -5,6 +5,16 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-26
+
+### Changed
+
+- Dependencies: Ginkgo 2.40.4 and Gomega 1.47.5; the release workflow's `action-gh-release` 3.1.1; helm-docs
+  1.16.1; the indirect `github.com/go-openapi/swag` modules 0.31.0, `prometheus/common` 0.75.0, grpc-gateway
+  2.35.0, `cenkalti/backoff` 7.1.3, `golang.org/x/exp` and `google.golang.org/genproto` modules refreshed;
+  the reply-sink build image digest refreshed. `k8s.io/*` stays at 0.37.4: no controller-runtime release
+  supports Kubernetes 0.38 yet. No behaviour change.
+
 ## [0.7.1] - 2026-12-12
 
 ### Changed
@@ -519,7 +529,8 @@ section for what that promises.
 
 - The manager's `--zap-*` flags; use `--log-level` and `--log-format`.
 
-[Unreleased]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.7.1...HEAD
+[Unreleased]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.7.2...HEAD
+[0.7.2]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.7.1...v0.7.2
 [0.7.1]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.7.0...v0.7.1
 [0.7.0]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/AhmadMasry/claude-self-hosted-environment-operator/compare/v0.5.0...v0.6.0
